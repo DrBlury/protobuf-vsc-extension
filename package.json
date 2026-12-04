@@ -1073,7 +1073,8 @@
   },
   "overrides": {
     "baseline-browser-mapping": "2.11.20",
-    "minimatch": "11.0.5",
+    "dompurify": "3.5.1",
+    "minimatch": "11.0.10",
     "vscode-tmgrammar-test": {
       "glob": {
         "minimatch": "3.1.5"
