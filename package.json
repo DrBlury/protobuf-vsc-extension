@@ -1052,7 +1052,7 @@
     "jest": "^30.5.2",
     "jest-util": "^30.5.1",
     "ovsx": "1.4.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "tree-sitter-cli": "^0.27.2",
     "ts-jest": "^29.4.15",
     "ts-node": "^10.9.2",
