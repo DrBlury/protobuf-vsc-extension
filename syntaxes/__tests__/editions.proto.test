@@ -2,6 +2,16 @@
 
 edition = "2023";
 
+import option "patch/go.proto";
+// <-- keyword.control.import.proto
+//     ^^^^^^ keyword.control.import.modifier.proto
+//            ^^^^^^^^^^^^^^^^ string.quoted.double.proto
+//                            ^ punctuation.terminator.proto
+
+import 'api.proto';
+//     ^^^^^^^^^^^ string.quoted.single.proto
+//                ^ punctuation.terminator.proto
+
 message EditionMessage {
   string name = 1;
 //^^^^^^ storage.type.proto

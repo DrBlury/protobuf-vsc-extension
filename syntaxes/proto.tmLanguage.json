@@ -66,12 +66,13 @@
       }
     },
     "import": {
-      "match": "\\b(import)\\s+(weak|public)?\\s*(\"[^\"]+\")\\s*(;)",
+      "match": "\\b(import)\\s+(?:(weak|public|option)\\s+)?(?:(\"[^\"]+\")|('[^']+'))\\s*(;)",
       "captures": {
         "1": { "name": "keyword.control.import.proto" },
         "2": { "name": "keyword.control.import.modifier.proto" },
         "3": { "name": "string.quoted.double.proto" },
-        "4": { "name": "punctuation.terminator.proto" }
+        "4": { "name": "string.quoted.single.proto" },
+        "5": { "name": "punctuation.terminator.proto" }
       }
     },
     "option": {

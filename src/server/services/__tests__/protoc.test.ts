@@ -1425,6 +1425,27 @@ describe('ProtocCompiler', () => {
       expect(protoPathArgs.some(arg => arg.includes('common'))).toBe(true);
     });
 
+    it('resolves split, relative and virtual include paths against the workspace (#132, #82)', () => {
+      compiler.setWorkspaceRoot('/my workspace');
+      compiler.updateSettings({
+        options: [
+          '-I',
+          'googleapis',
+          '--proto_path',
+          'protos',
+          '-I=googleapis',
+          '-Iexample.com/${workspaceFolderBasename}=vendor',
+        ],
+      });
+      const args: string[] = (compiler as any).buildArgs('/my workspace/protos/service.proto');
+      expect(args.map(arg => normalizePath(arg.replace(/^--proto_path=/, '')).replace(/=[A-Z]:/i, '='))).toEqual([
+        '/my workspace/googleapis',
+        '/my workspace/protos',
+        'example.com/my workspace=/my workspace/vendor',
+        'service.proto',
+      ]);
+    });
+
     it('should handle multiple files from different directories', async () => {
       // Access the private buildArgs method for testing
       const buildArgs = (compiler as any).buildArgs.bind(compiler);

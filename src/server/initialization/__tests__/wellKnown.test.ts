@@ -172,6 +172,21 @@ describe('wellKnown', () => {
       mockedFs.writeFileSync.mockReturnValue(undefined);
     });
 
+    it('prefers the installed api.proto and loads its companion files (#99)', () => {
+      const base = '/protoc/include';
+      const files = ['api', 'source_context', 'type'].map(name => path.join(base, 'google/protobuf', name + '.proto'));
+      mockedFs.existsSync.mockImplementation(file => files.includes(String(file)));
+      const parser = { parse: jest.fn().mockReturnValue({}) };
+      const analyzer = { updateFile: jest.fn() };
+      jest.isolateModules(() => {
+        const { preloadGoogleWellKnownProtos } = require('../wellKnown');
+        preloadGoogleWellKnownProtos(base, parser, analyzer);
+      });
+      for (const file of files) {
+        expect(mockedFs.readFileSync).toHaveBeenCalledWith(file, 'utf-8');
+      }
+    });
+
     it('should handle case when all sources are unavailable', () => {
       const parser = { parse: jest.fn().mockReturnValue({}) };
       const analyzer = { updateFile: jest.fn() };

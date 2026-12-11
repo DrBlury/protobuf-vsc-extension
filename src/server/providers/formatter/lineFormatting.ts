@@ -40,7 +40,7 @@ export function formatLine(
 
   // Handle multi-line field declaration start (e.g., "float value =" or "float value = // comment")
   // When preserveMultiLineFields is enabled, these should be preserved
-  const multiLineFieldStart = line.match(/^(optional|required|repeated)?\s*(\S+)\s+(\w+)\s*=\s*(\/\/.*)?$/);
+  const multiLineFieldStart = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\/\/.*)?$/);
   if (multiLineFieldStart) {
     const [, modifier, type, name, comment] = multiLineFieldStart;
     const commentPart = comment ? ` ${comment}` : '';
@@ -61,7 +61,7 @@ export function formatLine(
   }
 
   // Format field definitions with alignment
-  const fieldMatch = line.match(/^(optional|required|repeated)?\s*(\S+)\s+(\w+)\s*=\s*(\d+)(.*)$/);
+  const fieldMatch = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\d+)(.*)$/);
   if (fieldMatch) {
     const [, modifier, type, name, number, rest] = fieldMatch;
     if (modifier) {
@@ -146,7 +146,7 @@ export function formatLineWithAlignment(
   }
 
   // Handle multi-line field declaration start (e.g., "float value =" or "float value = // comment")
-  const multiLineFieldStart = line.match(/^(optional|required|repeated)?\s*(\S+)\s+(\w+)\s*=\s*(\/\/.*)?$/);
+  const multiLineFieldStart = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\/\/.*)?$/);
   if (multiLineFieldStart) {
     const [, modifier, type, name, comment] = multiLineFieldStart;
     const commentPart = comment ? ` ${comment}` : '';
@@ -165,7 +165,7 @@ export function formatLineWithAlignment(
   }
 
   // Format field definitions with alignment
-  const fieldMatch = line.match(/^(optional|required|repeated)?\s*(\S+)\s+(\w+)\s*=\s*(\d+)(.*)$/);
+  const fieldMatch = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\d+)(.*)$/);
   if (fieldMatch) {
     const [, modifier, type, name, number, rest] = fieldMatch;
     const typeWithModifier = modifier ? `${modifier} ${type}` : type!;

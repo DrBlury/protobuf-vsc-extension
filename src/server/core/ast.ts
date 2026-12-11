@@ -104,6 +104,7 @@ export interface MapFieldDefinition extends ProtoNode {
   name: string;
   nameRange: Range;
   number: number;
+  options?: FieldOption[];
 }
 
 export interface GroupFieldDefinition extends ProtoNode {
@@ -134,6 +135,7 @@ export interface OneofDefinition extends ProtoNode {
   name: string;
   nameRange: Range;
   fields: FieldDefinition[];
+  options?: OptionStatement[];
 }
 
 export interface EnumDefinition extends ProtoNode {

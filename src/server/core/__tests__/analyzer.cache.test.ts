@@ -11,6 +11,23 @@ describe('semantic cache invalidation', () => {
     parser = new ProtoParser();
   });
 
+  it('uses exact normalized paths across many roots, including escaped paths and a removed alias', () => {
+    for (let i = 0; i < 80; i++) {
+      add(`file:///workspace/p${i}/types.proto`, 'syntax = "proto3";');
+    }
+    const target = 'file:///workspace/my%20root/shared/types.proto';
+    const alias = target.replace('%20', ' ');
+    add(target, 'syntax = "proto3";');
+    add(alias, 'syntax = "proto3";');
+    const uri = 'file:///workspace/main.proto';
+    analyzer.setImportPaths([...analyzer.getProtoRoots(), '/workspace/my root']);
+    const normalize = jest.spyOn(analyzer as unknown as { normalizeUri(uri: string): string }, 'normalizeUri');
+    expect(analyzer.resolveImportToUri(uri, 'shared/types.proto')).toBe(target);
+    expect(normalize.mock.calls.length).toBeLessThan(10);
+    analyzer.removeFile(target);
+    expect(analyzer.resolveImportToUri(uri, 'shared/types.proto')).toBe(alias);
+  });
+
   it('does not rescan workspace URIs for every field when an import is missing', () => {
     for (let i = 0; i < 60; i++) {
       add(`file:///workspace/p${i}/types.proto`, `syntax = "proto3"; message Value${i} {}`);

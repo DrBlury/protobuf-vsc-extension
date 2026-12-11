@@ -34,7 +34,7 @@ import type { ProviderRegistry } from '../utils';
 import type { DiagnosticsSettings, TextDiagnostic } from './diagnostics/index';
 import { DEFAULT_DIAGNOSTICS_SETTINGS, isExternalDependencyFile, Severity } from './diagnostics/index';
 import { isPascalCase, isSnakeCase, isScreamingSnakeCase } from './diagnostics/index';
-import { maskComments, maskNonCode } from './sourceTokens';
+import { missingSemicolonEdits } from './semicolons';
 
 const TEXT_FORMAT_EXTENSIONS = [
   FILE_EXTENSIONS.TEXTPROTO,
@@ -161,9 +161,6 @@ export class DiagnosticsProvider {
       this.validatePackagePathConsistency(uri, file, diagnostics);
     }
 
-    // Collect type usages for downstream checks (imports, unused imports, numbering continuity helpers)
-    const usedTypeUris = this.collectUsedTypeUris(file, uri);
-
     logger.verbose(
       `Validating file ${uri}: ${file.messages.length} messages, ${file.enums.length} enums, ${file.services.length} services`
     );
@@ -189,7 +186,7 @@ export class DiagnosticsProvider {
 
     // Validate imports
     if (this.settings.importChecks) {
-      this.validateImports(uri, file, diagnostics, usedTypeUris);
+      this.validateImports(uri, file, diagnostics);
     }
 
     // File-level options
@@ -197,7 +194,7 @@ export class DiagnosticsProvider {
 
     // Heuristic: detect field-like lines missing semicolons to drive quick fixes
     if (documentText) {
-      this.validateMissingSemicolons(uri, documentText, diagnostics);
+      this.validateMissingSemicolons(documentText, diagnostics);
     }
 
     // Check for deprecated field/enum usage
@@ -289,158 +286,11 @@ export class DiagnosticsProvider {
     }
   }
 
-  private validateMissingSemicolons(_uri: string, text: string, diagnostics: Diagnostic[]): void {
-    const lines = text.split('\n');
-
-    const fieldLike = /^(?:optional|required|repeated)?\s*([A-Za-z_][\w<>.,]*)\s+([A-Za-z_][\w]*)(?:\s*=\s*\d+)?/;
-    const mapLike = /^\s*map\s*<[^>]+>\s+[A-Za-z_][\w]*(?:\s*=\s*\d+)?/;
-    const enumValueLike = /^(?:[A-Za-z_][\w]*)\s*=\s*-?\d+(?:\s*\[.*\])?/;
-    // Pattern for continuation lines of multi-line field declarations (just a number followed by optional stuff and semicolon)
-    const fieldContinuation = /^\d+\s*(?:\[.*\])?\s*;/;
-
-    // Track multi-line inline options (braces/brackets inside field options [...])
-    // This is separate from message/enum structural braces
-    let inlineOptionDepth = 0;
-    let inBlockComment = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const trimmed = line.trim();
-
-      // Handle block comments
-      if (inBlockComment) {
-        if (trimmed.includes('*/')) {
-          inBlockComment = false;
-        }
-        continue;
-      }
-
-      if (trimmed.startsWith('/*') && !trimmed.includes('*/')) {
-        inBlockComment = true;
-        continue;
-      }
-
-      if (trimmed === '' || trimmed.startsWith('//')) {
-        continue;
-      }
-
-      // Skip lines if we're inside a multi-line inline option from a previous line
-      if (inlineOptionDepth > 0) {
-        // Count brackets and braces to track when we exit the multi-line option
-        const lineWithoutComments = maskNonCode(trimmed);
-
-        const openBraces = (lineWithoutComments.match(/\{/g) || []).length;
-        const closeBraces = (lineWithoutComments.match(/\}/g) || []).length;
-        const openBrackets = (lineWithoutComments.match(/\[/g) || []).length;
-        const closeBrackets = (lineWithoutComments.match(/\]/g) || []).length;
-
-        inlineOptionDepth += openBraces - closeBraces + (openBrackets - closeBrackets);
-        continue;
-      }
-
-      if (
-        /^(message|enum|service|oneof|extend)\b/.test(trimmed) ||
-        trimmed.startsWith('option') ||
-        trimmed.startsWith('import') ||
-        trimmed.startsWith('syntax') ||
-        trimmed.startsWith('edition') ||
-        trimmed.startsWith('reserved') ||
-        trimmed.startsWith('rpc') ||
-        trimmed.startsWith('package')
-      ) {
-        continue;
-      }
-
-      // Allow inline comments after a semicolon: `... = 1; // comment`
-      const withoutComments = maskComments(trimmed).trim();
-      if (withoutComments.endsWith(';') || withoutComments.endsWith('{') || withoutComments.endsWith('}')) {
-        continue;
-      }
-
-      // Skip continuation lines of multi-line field declarations (e.g., "    1;  // comment")
-      // These are lines that are just a field number with semicolon, continuing from a previous line
-      if (fieldContinuation.test(withoutComments)) {
-        continue;
-      }
-
-      // Check if this line starts a multi-line inline option
-      // Pattern: field definition with `[` followed by `{` but not closed on same line
-      if (trimmed.includes('[') && trimmed.includes('{')) {
-        const lineWithoutComments = maskNonCode(trimmed);
-
-        const openBraces = (lineWithoutComments.match(/\{/g) || []).length;
-        const closeBraces = (lineWithoutComments.match(/\}/g) || []).length;
-        const openBrackets = (lineWithoutComments.match(/\[/g) || []).length;
-        const closeBrackets = (lineWithoutComments.match(/\]/g) || []).length;
-
-        const netOpen = openBraces - closeBraces + (openBrackets - closeBrackets);
-        if (netOpen > 0) {
-          // This line starts a multi-line inline option - skip it
-          inlineOptionDepth = netOpen;
-          continue;
-        }
-      }
-
-      // Also check for multi-line bracket options like `field = 1 [\n  option\n];`
-      if (trimmed.includes('[') && !trimmed.includes(']')) {
-        const lineWithoutComments = maskNonCode(trimmed);
-
-        const openBrackets = (lineWithoutComments.match(/\[/g) || []).length;
-        const closeBrackets = (lineWithoutComments.match(/\]/g) || []).length;
-
-        if (openBrackets > closeBrackets) {
-          inlineOptionDepth = openBrackets - closeBrackets;
-          continue;
-        }
-      }
-
-      const looksLikeField =
-        fieldLike.test(trimmed) ||
-        mapLike.test(trimmed) ||
-        // Enum values inside enum blocks: NAME = NUMBER [options]
-        enumValueLike.test(trimmed);
-      if (!looksLikeField) {
-        continue;
-      }
-
-      // Check if this line ends with '=' (possibly followed by comment), indicating a multi-line field declaration
-      // This handles cases like:
-      //   float value =
-      //       1;  // comment
-      // Or with inline comments:
-      //   bool valid = // test
-      //       2;
-      if (withoutComments.endsWith('=')) {
-        // This is a multi-line field declaration - skip it, the semicolon is on a subsequent line
-        continue;
-      }
-
-      // Look ahead: check if the next non-empty, non-comment line starts with '[' or contains the field number
-      // This handles cases like:
-      //   string name = 2 // comment
-      //       [(option) = {...}];
-      let nextLineContinuesField = false;
-      for (let j = i + 1; j < lines.length; j++) {
-        const nextLine = lines[j]!.trim();
-        if (nextLine === '' || nextLine.startsWith('//')) {
-          continue; // Skip empty lines and comments
-        }
-        if (nextLine.startsWith('[')) {
-          nextLineContinuesField = true;
-          // Don't pre-count here - let the main loop handle it when it processes that line
-        }
-        break; // Only check the first non-empty, non-comment line
-      }
-      if (nextLineContinuesField) {
-        continue;
-      }
-
+  private validateMissingSemicolons(text: string, diagnostics: Diagnostic[]): void {
+    for (const { range } of missingSemicolonEdits(text).values()) {
       diagnostics.push({
         severity: DiagnosticSeverity.Warning,
-        range: {
-          start: { line: i, character: 0 },
-          end: { line: i, character: line!.length },
-        },
+        range,
         message: 'Missing semicolon',
         source: DIAGNOSTIC_SOURCE,
       });
@@ -1238,7 +1088,7 @@ export class DiagnosticsProvider {
     }
   }
 
-  private validateImports(uri: string, file: ProtoFile, diagnostics: Diagnostic[], usedTypeUris: Set<string>): void {
+  private validateImports(uri: string, file: ProtoFile, diagnostics: Diagnostic[]): void {
     // Basic import validation - check for empty paths
     for (const imp of file.imports) {
       if (!imp.path || imp.path.trim() === '') {
@@ -1304,6 +1154,7 @@ export class DiagnosticsProvider {
 
     // Unused imports (resolved, not public, not referenced)
     if (this.settings.unusedSymbols) {
+      const usedTypeUris = this.collectUsedTypeUris(file, uri);
       for (const imp of importsWithResolutions) {
         if (!imp.resolvedUri) {
           continue;
@@ -1620,8 +1471,7 @@ export class DiagnosticsProvider {
 
   private collectOptionExtensionUris(file: ProtoFile, uri: string, bucket: Set<string>): void {
     const packageName = file.package?.name || '';
-    const importedUris = this.analyzer.getImportedFileUris(uri);
-    const extensionIndex = this.buildExtensionIndex([uri, ...importedUris]);
+    const extensionIndex = this.buildExtensionIndex(this.analyzer.getVisibleFileUris(uri));
 
     const markOption = (name: string): void => {
       const extensionName = this.getExtensionNameFromOption(name, packageName);
@@ -1651,10 +1501,11 @@ export class DiagnosticsProvider {
 
     const visitMessageOptions = (message: MessageDefinition): void => {
       visitOptions(message.options);
-      for (const field of message.fields) {
+      for (const field of [...message.fields, ...message.maps]) {
         visitFieldOptions(field.options);
       }
       for (const oneof of message.oneofs) {
+        visitOptions(oneof.options ?? []);
         for (const field of oneof.fields) {
           visitFieldOptions(field.options);
         }
@@ -1672,10 +1523,11 @@ export class DiagnosticsProvider {
 
     const visitGroupOptions = (group: GroupFieldDefinition): void => {
       visitOptions(group.options);
-      for (const field of group.fields) {
+      for (const field of [...group.fields, ...group.maps]) {
         visitFieldOptions(field.options);
       }
       for (const oneof of group.oneofs) {
+        visitOptions(oneof.options ?? []);
         for (const field of oneof.fields) {
           visitFieldOptions(field.options);
         }

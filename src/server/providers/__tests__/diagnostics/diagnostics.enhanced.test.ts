@@ -352,6 +352,36 @@ message Container {
   });
 
   describe('Unused Imports with Options and Extends', () => {
+    it.each([
+      'map<string, int32> values = 1 [(opts.map_tag) = true];',
+      'oneof choice { option (opts.choice) = true; string name = 1; }',
+    ])('recognizes public re-exports used only in %s (#55)', async declaration => {
+      providers.diagnostics.updateSettings({ unusedSymbols: true });
+      const files = {
+        'options.proto': `syntax = "proto2";
+package opts;
+extend google.protobuf.FieldOptions { optional bool map_tag = 50001; }
+extend google.protobuf.OneofOptions { optional bool choice = 50002; }`,
+        'api.proto': 'syntax = "proto3"; import public "options.proto";',
+        'unused.proto': 'syntax = "proto3"; message Unused {}',
+      };
+      for (const [name, content] of Object.entries(files)) {
+        const uri = 'file:///workspace/' + name;
+        providers.analyzer.updateFile(uri, providers.parser.parse(content, uri));
+      }
+      const text = `syntax = "proto3";
+import "api.proto";
+import "unused.proto";
+message Example { ${declaration} }`;
+      const uri = 'file:///workspace/main.proto';
+      const file = providers.parser.parse(text, uri);
+      providers.analyzer.updateFile(uri, file);
+      const diags = await providers.diagnostics.validate(uri, file, providers, text);
+      expect(diags.filter(d => d.message.startsWith('Unused import')).map(d => d.message)).toEqual([
+        "Unused import 'unused.proto'",
+      ]);
+    });
+
     it('should treat custom option references as import usage', async () => {
       const gorumsContent = `syntax = "proto3";
 package gorums;

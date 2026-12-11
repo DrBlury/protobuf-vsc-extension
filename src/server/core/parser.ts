@@ -731,6 +731,16 @@ export class ProtoParser {
         break;
       }
 
+      // Edition visibility keywords are also legal type names in a field.
+      if (
+        (token.value === 'export' || token.value === 'local') &&
+        ['message', 'enum'].includes(this.tokens[this.pos + 1]?.value ?? '') &&
+        this.tokens[this.pos + 2]?.type === 'identifier'
+      ) {
+        this.advance();
+        continue;
+      }
+
       switch (token.value) {
         case 'message':
           message.nestedMessages.push(this.parseMessage());
@@ -877,12 +887,7 @@ export class ProtoParser {
       const optionStart = this.peek()?.range.start || startBracket.range.start;
       if (this.match('punctuation', '(')) {
         this.advance();
-        // Handle qualified names like buf.validate.field
-        let qualifiedName = this.expect('identifier').value;
-        while (this.match('punctuation', '.')) {
-          this.advance();
-          qualifiedName += '.' + this.expect('identifier').value;
-        }
+        const qualifiedName = this.parseQualifiedIdentifier().value;
         name = `(${qualifiedName})`;
         this.expect('punctuation', ')');
 
@@ -968,12 +973,13 @@ export class ProtoParser {
     const nameToken = this.expect('identifier');
     this.expect('punctuation', '=');
     const numberToken = this.expect('number');
-    this.parseFieldOptions(); // Consume but ignore for map
+    const options = this.parseFieldOptions();
     const semicolon = this.expect('punctuation', ';');
 
     const node: MapFieldDefinition = {
       type: 'map',
       keyType: keyTypeToken.value,
+      options,
       valueType: valueTypeInfo.value,
       valueTypeRange: valueTypeInfo.range,
       name: nameToken.value,
@@ -1012,7 +1018,7 @@ export class ProtoParser {
       }
 
       if (token.value === 'option') {
-        this.parseOption(); // Consume but don't store
+        (oneof.options ??= []).push(this.parseOption());
       } else if (token.type === 'identifier' || (token.type === 'punctuation' && token.value === '.')) {
         // Handle fields - type can start with '.' for fully-qualified names
         oneof.fields.push(this.parseField());
@@ -1298,6 +1304,11 @@ export class ProtoParser {
       if (this.match('punctuation', ',')) {
         this.advance();
         continue;
+      }
+
+      if (this.match('punctuation', '[')) {
+        this.parseFieldOptions();
+        break;
       }
 
       if (this.match('number')) {

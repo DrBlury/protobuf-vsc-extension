@@ -9,6 +9,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as crypto from 'crypto';
+import { parsePathMapping, splitProtoPathOptions } from '../utils/protoPaths';
 
 /**
  * Maximum command line length to stay safely below OS limits.
@@ -547,36 +548,18 @@ export class ProtocCompiler {
    * Returns separated proto paths and other options.
    */
   private parseProtoPaths(options: string[]): { protoPaths: Set<string>; otherOptions: string[] } {
+    const { paths, other } = splitProtoPathOptions(options);
     const protoPaths = new Set<string>();
-    const otherOptions: string[] = [];
-
-    for (const option of options) {
-      if (!option || option.trim() === '') {
+    for (const raw of paths) {
+      const expanded = this.expandVariables(raw).trim();
+      if (!expanded) {
         continue;
       }
-      const expanded = this.expandVariables(option);
-      // Support both --proto_path (correct) and --proto-path (common typo)
-      if (expanded.startsWith('--proto_path=') || expanded.startsWith('--proto-path=')) {
-        const prefix = expanded.startsWith('--proto_path=') ? '--proto_path=' : '--proto-path=';
-        const protoPath = this.normalizePath(expanded.substring(prefix.length));
-        if (protoPath) {
-          protoPaths.add(protoPath);
-        }
-      } else if (expanded.startsWith('-I=')) {
-        const protoPath = this.normalizePath(expanded.substring('-I='.length));
-        if (protoPath) {
-          protoPaths.add(protoPath);
-        }
-      } else if (expanded.startsWith('-I') && expanded.length > 2) {
-        const protoPath = this.normalizePath(expanded.substring(2));
-        if (protoPath) {
-          protoPaths.add(protoPath);
-        }
-      } else {
-        otherOptions.push(expanded);
-      }
+      const mapping = parsePathMapping(expanded);
+      const actual = this.normalizePath(path.resolve(this.workspaceRoot, mapping?.actual ?? expanded));
+      protoPaths.add(mapping ? `${mapping.virtual}=${actual}` : actual);
     }
-
+    const otherOptions = other.map(option => this.expandVariables(option));
     return { protoPaths, otherOptions };
   }
 
@@ -788,7 +771,10 @@ export class ProtocCompiler {
     let normalized = path.resolve(inputPath);
 
     // Remove trailing slashes (but keep root slash on Unix or drive root on Windows)
-    while (normalized.length > 1 && (normalized.endsWith('/') || normalized.endsWith('\\'))) {
+    while (
+      normalized.length > path.parse(normalized).root.length &&
+      (normalized.endsWith('/') || normalized.endsWith('\\'))
+    ) {
       normalized = normalized.slice(0, -1);
     }
 
@@ -804,7 +790,8 @@ export class ProtocCompiler {
     return value
       .replace(/\$\{workspaceRoot\}/g, this.workspaceRoot)
       .replace(/\$\{workspaceFolder\}/g, this.workspaceRoot)
-      .replace(/\$\{env\.(\w+)\}/g, (_: string, name: string) => process.env[name] || '')
+      .replace(/\$\{workspaceFolderBasename\}/g, path.basename(this.workspaceRoot))
+      .replace(/\$\{env[.:](\w+)\}/g, (_: string, name: string) => process.env[name] || '')
       .replace(/\$\{config\.(\w+)\}/g, () => ''); // Config variables would need VS Code context
   }
 

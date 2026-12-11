@@ -34,7 +34,9 @@ message HttpRule {
     string post = 4;
   }
   string body = 7;
+  Custom custom = 8;
 }
+message Custom { string body = 1; }
 `;
 
     const googleAnnotationsProto = `syntax = "proto3";
@@ -110,6 +112,25 @@ message CreateDemoRequest {}
 
     return demoProto;
   }
+
+  it('follows nested fields in multiline option declarations and ignores braces in comments (#98)', () => {
+    const text = loadWorkspaceFiles().replace(
+      'option (google.api.http) = {',
+      `option(google.api.http) =
+    { /* } */
+      custom {
+        body: "nested"
+      }`
+    );
+    const uri = 'file:///api/demo.proto';
+    analyzer.updateFile(uri, parser.parse(text, uri));
+    const line = text.split('\n').findIndex(value => value.includes('"nested"'));
+    const definition = provider.getDefinition(uri, { line, character: 9 }, text.split('\n')[line], text);
+    expect(definition).toMatchObject({
+      uri: 'file:///third_party/google/api/http.proto',
+      range: { start: { line: 11 } },
+    });
+  });
 
   it('should resolve post to google.api.HttpRule.post (issue #98)', () => {
     const demoProto = loadWorkspaceFiles();

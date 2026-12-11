@@ -43,6 +43,9 @@ export class RenumberProvider {
 
   updateSettings(settings: Partial<RenumberSettings>): void {
     this.settings = { ...this.settings, ...settings };
+    if (!Number.isSafeInteger(this.settings.increment) || this.settings.increment < 1) {
+      this.settings.increment = DEFAULT_SETTINGS.increment;
+    }
   }
 
   /**
@@ -56,7 +59,7 @@ export class RenumberProvider {
       return [];
     }
 
-    return this.renumberMessageFields(text, message);
+    return this.renumberMessageFields(text.split('\n'), message);
   }
 
   /**
@@ -66,15 +69,16 @@ export class RenumberProvider {
     const file = this.parser.parse(text, uri);
     const edits: TextEdit[] = [];
 
+    const lines = text.split('\n');
     // Renumber all messages
     for (const message of file.messages) {
-      edits.push(...this.renumberMessageFieldsRecursive(text, message, includeEnums));
+      edits.push(...this.renumberMessageFieldsRecursive(lines, message, includeEnums));
     }
 
     // Renumber all enums
     if (includeEnums) {
       for (const enumDef of file.enums) {
-        edits.push(...this.renumberEnumValues(text, enumDef));
+        edits.push(...this.renumberEnumValues(lines, enumDef));
       }
     }
 
@@ -130,11 +134,15 @@ export class RenumberProvider {
 
     // Get reserved numbers to skip
     const reservedRanges = this.getReservedRanges(message);
+    const taken = new Set(fieldsBefore.map(field => field.number));
 
     const edits: TextEdit[] = [];
 
     for (const field of fieldsToRenumber) {
       nextNumber = this.skipReservedNumbers(nextNumber, reservedRanges);
+      while (taken.has(nextNumber)) {
+        nextNumber = this.skipReservedNumbers(nextNumber + this.settings.increment, reservedRanges);
+      }
 
       if (field.number !== nextNumber) {
         const edit = this.createFieldNumberEdit(lines, field, nextNumber);
@@ -160,7 +168,7 @@ export class RenumberProvider {
       return [];
     }
 
-    return this.renumberEnumValues(text, enumDef);
+    return this.renumberEnumValues(text.split('\n'), enumDef);
   }
 
   /**
@@ -188,16 +196,14 @@ export class RenumberProvider {
     const file = this.parser.parse(text, uri);
     const enumDef = this.findEnum(file, enumName);
 
-    if (!enumDef || enumDef.values.length === 0) {
+    if (!enumDef) {
       return 0;
     }
-
-    const maxNumber = Math.max(...enumDef.values.map(v => v.number));
-    return maxNumber + this.settings.increment;
+    const next = enumDef.values.length ? Math.max(...enumDef.values.map(v => v.number)) + this.settings.increment : 0;
+    return this.skipReservedNumbers(next, this.getEnumReservedRanges(enumDef), true);
   }
 
-  private renumberMessageFields(text: string, message: MessageDefinition): TextEdit[] {
-    const lines = text.split('\n');
+  private renumberMessageFields(lines: string[], message: MessageDefinition): TextEdit[] {
     const edits: TextEdit[] = [];
 
     const allFields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)];
@@ -229,28 +235,27 @@ export class RenumberProvider {
     return edits;
   }
 
-  private renumberMessageFieldsRecursive(text: string, message: MessageDefinition, includeEnums = true): TextEdit[] {
+  private renumberMessageFieldsRecursive(lines: string[], message: MessageDefinition, includeEnums = true): TextEdit[] {
     const edits: TextEdit[] = [];
 
-    edits.push(...this.renumberMessageFields(text, message));
+    edits.push(...this.renumberMessageFields(lines, message));
 
     // Recurse into nested messages
     for (const nested of message.nestedMessages) {
-      edits.push(...this.renumberMessageFieldsRecursive(text, nested, includeEnums));
+      edits.push(...this.renumberMessageFieldsRecursive(lines, nested, includeEnums));
     }
 
     // Renumber nested enums
     if (includeEnums) {
       for (const nested of message.nestedEnums) {
-        edits.push(...this.renumberEnumValues(text, nested));
+        edits.push(...this.renumberEnumValues(lines, nested));
       }
     }
 
     return edits;
   }
 
-  private renumberEnumValues(text: string, enumDef: EnumDefinition): TextEdit[] {
-    const lines = text.split('\n');
+  private renumberEnumValues(lines: string[], enumDef: EnumDefinition): TextEdit[] {
     const edits: TextEdit[] = [];
 
     // Sort values by their position in the document
@@ -264,26 +269,10 @@ export class RenumberProvider {
     // First value should be 0 in proto3. Enum reservations apply independently
     // of the field-only 19000-19999 reserved range.
     let nextNumber = 0;
-    const reserved = this.settings.preserveReserved
-      ? enumDef.reserved
-          .flatMap(statement =>
-            statement.ranges.map(range => ({
-              start: range.start,
-              end: range.end === 'max' ? 2147483647 : range.end,
-            }))
-          )
-          .sort((left, right) => left.start - right.start)
-      : [];
+    const reserved = this.getEnumReservedRanges(enumDef);
 
     for (const value of sortedValues) {
-      for (const range of reserved) {
-        if (nextNumber >= range.start && nextNumber <= range.end) {
-          nextNumber += Math.ceil((range.end + 1 - nextNumber) / this.settings.increment) * this.settings.increment;
-        }
-      }
-      if (!Number.isSafeInteger(nextNumber) || nextNumber < 0 || nextNumber > 2147483647) {
-        throw new Error('No available enum number remains within the valid protobuf range.');
-      }
+      nextNumber = this.skipReservedNumbers(nextNumber, reserved, true);
       if (value.number !== nextNumber) {
         const edit = this.createEnumValueEdit(lines, value, nextNumber);
         if (edit) {
@@ -346,6 +335,19 @@ export class RenumberProvider {
     };
   }
 
+  private getEnumReservedRanges(enumDef: EnumDefinition): Array<{ start: number; end: number }> {
+    return this.settings.preserveReserved
+      ? enumDef.reserved
+          .flatMap(statement =>
+            statement.ranges.map(range => ({
+              start: range.start,
+              end: range.end === 'max' ? 2147483647 : range.end,
+            }))
+          )
+          .sort((left, right) => left.start - right.start)
+      : [];
+  }
+
   private getReservedRanges(message: MessageDefinition): Array<{ start: number; end: number }> {
     const ranges = this.settings.preserveReserved
       ? message.reserved.flatMap(reserved =>
@@ -355,13 +357,26 @@ export class RenumberProvider {
           }))
         )
       : [];
+    // Groups keep their own tags, and extension numbers belong to other declarations.
+    for (const group of message.groups) {
+      ranges.push({ start: group.number, end: group.number });
+    }
+    for (const statement of message.extensions) {
+      for (const range of statement.ranges) {
+        ranges.push({ start: range.start, end: range.end === 'max' ? MAX_FIELD_NUMBER : range.end });
+      }
+    }
     if (this.settings.skipReservedRange) {
       ranges.push({ start: FIELD_NUMBER.RESERVED_RANGE_START, end: FIELD_NUMBER.RESERVED_RANGE_END });
     }
     return ranges.sort((left, right) => left.start - right.start);
   }
 
-  private skipReservedNumbers(nextNumber: number, ranges: Array<{ start: number; end: number }>): number {
+  private skipReservedNumbers(
+    nextNumber: number,
+    ranges: Array<{ start: number; end: number }>,
+    isEnum = false
+  ): number {
     for (const range of ranges) {
       if (nextNumber >= range.start && nextNumber <= range.end) {
         // Jump over intervals without expanding potentially hundreds of
@@ -369,7 +384,11 @@ export class RenumberProvider {
         nextNumber += Math.ceil((range.end + 1 - nextNumber) / this.settings.increment) * this.settings.increment;
       }
     }
-    if (!Number.isSafeInteger(nextNumber) || nextNumber < 1 || nextNumber > MAX_FIELD_NUMBER) {
+    if (isEnum) {
+      if (!Number.isSafeInteger(nextNumber) || nextNumber < -2147483648 || nextNumber > 2147483647) {
+        throw new Error('No available enum number remains within the valid protobuf range.');
+      }
+    } else if (!Number.isSafeInteger(nextNumber) || nextNumber < 1 || nextNumber > MAX_FIELD_NUMBER) {
       throw new Error('No available field number remains within the valid protobuf range.');
     }
     return nextNumber;

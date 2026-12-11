@@ -272,7 +272,7 @@ message User {
 
 - **Type**: `string[]`
 - **Default**: `[]`
-- **Description**: Additional paths to search for imports. These override/augment the automatically detected roots described below and are useful for ad-hoc directories that are not part of any Buf workspace or protoc option.
+- The language server and `protoc` both search these directories for imports. Relative paths resolve from the workspace folder. Explicit `--proto_path` or `-I` flags in `protobuf.protoc.options` take precedence over these paths during compilation and validation.
 
 **Example:**
 

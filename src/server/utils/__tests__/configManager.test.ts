@@ -394,6 +394,42 @@ describe('ConfigManager', () => {
     expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/well-known']);
   });
 
+  it('passes explicit includes to protoc after its own options, excluding internal stubs (#132, #82)', () => {
+    const settings = {
+      protobuf: {
+        ...defaultSettings.protobuf,
+        includes: ['${workspaceFolder}/googleapis', 'example.com/repo=protos'],
+        protoc: { ...defaultSettings.protobuf.protoc, options: ['-I', 'first'] },
+      },
+    };
+    const root = path.resolve('project');
+    updateProvidersWithSettings(
+      settings,
+      diagnosticsProvider,
+      formatter,
+      renumberProvider,
+      analyzer,
+      protocCompiler,
+      breakingChangeDetector,
+      externalLinter,
+      clangFormat,
+      '/protoc/include',
+      '/stubs',
+      [root]
+    );
+    expect(protocCompiler.updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        options: [
+          '-I',
+          'first',
+          '--proto_path=' + path.join(root, 'googleapis'),
+          '--proto_path=example.com/repo=' + path.join(root, 'protos'),
+        ],
+      })
+    );
+    expect(settings.protobuf.protoc.options).toEqual(['-I', 'first']);
+  });
+
   it('should update protoc compiler settings', () => {
     const settings: Settings = defaultSettings;
     updateProvidersWithSettings(

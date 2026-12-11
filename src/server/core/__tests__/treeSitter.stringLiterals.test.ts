@@ -34,7 +34,7 @@ if (isStale) {
 
 const describeWithWasm = hasWasm && !isStale ? describe : describe.skip;
 
-describeWithWasm('Tree-sitter string literals containing comment markers (issue #208)', () => {
+describeWithWasm('Tree-sitter grammar integration', () => {
   let parser: TreeSitterProtoParser;
 
   beforeAll(async () => {
@@ -50,6 +50,69 @@ describeWithWasm('Tree-sitter string literals containing comment markers (issue 
       load.mockRestore();
     }
     parser = new TreeSitterProtoParser();
+  });
+
+  it('keeps symbols and name ranges for visibility modifiers (#246) without promoting unnamed types (#68)', () => {
+    const text = `edition = "2024";
+export message Foo {
+  local enum Kind { KIND_UNSPECIFIED = 0; }
+}
+local message { string id = 1; }`;
+    const file = parser.parse(text, 'file:///visibility.proto');
+    expect(file.syntaxErrors?.map(error => error.message)).toEqual(['Syntax error: missing message name']);
+    expect(file.messages.map(message => message.name)).toEqual(['Foo']);
+    expect(file.messages[0]?.nameRange.start).toEqual({ line: 1, character: 15 });
+    expect(file.messages[0]?.nestedEnums[0]?.name).toBe('Kind');
+  });
+
+  it('reads the import path and modifier from the grammar, ignoring comments and directory names', () => {
+    const text = `edition = "2024";
+import option "public/options.proto";
+import /* "public" */ 'weak/data.proto';
+import public "weak.proto";`;
+    const file = parser.parse(text, 'file:///imports.proto');
+    expect(file.syntaxErrors).toEqual([]);
+    expect(file.imports.map(imp => [imp.path, imp.modifier])).toEqual([
+      ['public/options.proto', undefined],
+      ['weak/data.proto', undefined],
+      ['weak.proto', 'public'],
+    ]);
+  });
+
+  it('reads compact options, map options, and oneof options for import diagnostics (#55)', () => {
+    const text = `syntax = "proto3";
+option(opts.file) = "a;b";
+message M {
+  map<string, int32> counts = 1 [(opts.map_tag) = true];
+  oneof choice { option(opts.choice) = true; string name = 2; }
+}`;
+    const file = parser.parse(text, 'file:///options.proto');
+    expect(file.syntaxErrors).toEqual([]);
+    expect(file.options[0]).toMatchObject({ name: '(opts.file)', value: 'a;b' });
+    expect(file.messages[0]?.maps[0]?.options?.[0]?.name).toBe('(opts.map_tag)');
+    expect(file.messages[0]?.oneofs[0]?.options?.[0]?.name).toBe('(opts.choice)');
+  });
+
+  it('keeps service and RPC options and locates types after RPC comments (#55, #137)', () => {
+    const text = `syntax = "proto3";
+message Request {}
+service Example {
+  option (opts.service) = true;
+  rpc Call(stream /* request */ Request) returns (Request) {
+    option (opts.method) = true;
+  }
+}`;
+    const file = parser.parse(text, 'file:///service.proto');
+    expect(file.syntaxErrors).toEqual([]);
+    const service = file.services[0]!;
+    expect(service.options[0]?.name).toBe('(opts.service)');
+    const rpc = service.rpcs[0]!;
+    expect(rpc.options[0]?.name).toBe('(opts.method)');
+    expect(rpc.requestStreaming).toBe(true);
+    expect(rpc.responseStreaming).toBe(false);
+    const line = text.split('\n')[4]!;
+    expect(rpc.requestTypeRange.start.character).toBe(line.indexOf('Request'));
+    expect(rpc.responseTypeRange.start.character).toBe(line.lastIndexOf('Request'));
   });
 
   it.each([

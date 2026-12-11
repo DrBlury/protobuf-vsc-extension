@@ -42,6 +42,24 @@ describe.each(parserModes)('renumber source preservation and reserved tags (%s)'
       parser = new ProtoParser();
     }
   });
+  it('respects nondecimal reservations, group tags, and extension ranges with comments', () => {
+    const text = `syntax = "proto2";
+message Test {
+  reserved 0x1 to 02;
+  extensions 3 /* 66 */ to 5;
+  optional group Foo = 0x6 { optional string label = 1; }
+  optional string first = 8;
+}`;
+    expect(setup(text).renumber()).toBe(text.replace('first = 8', 'first = 7'));
+  });
+
+  it('ignores assignments in comments and preserves signed enum literals until renumbered', () => {
+    const text = 'syntax = "proto2"; enum State { FIRST /* fake = 0 */ = /* tag */ -0x10 [deprecated = true]; }';
+    const { provider, renumber } = setup(text);
+    expect(provider.getNextEnumNumber(text, uri, 'State')).toBe(-15);
+    expect(renumber()).toBe(text.replace('-0x10', '0'));
+  });
+
   it('renumbers each inline field and enum value without overlapping edits', () => {
     const text = `syntax = "proto3";
 message Test { string first = 7; int32 second = 9; }

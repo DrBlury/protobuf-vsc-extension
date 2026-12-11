@@ -43,6 +43,7 @@ const mockOutputChannel = {
 };
 
 const mockConfiguration = new Map<string, unknown>();
+const mockUpdate = jest.fn();
 
 const testWorkspace = getTestWorkspace();
 
@@ -62,7 +63,7 @@ mockVscode.window.withProgress = jest.fn(
     const fullKey = `${section}.${key}`;
     return mockConfiguration.get(fullKey) ?? defaultValue;
   }),
-  update: jest.fn(),
+  update: (key: string, value: string, target: number) => mockUpdate(`${section}.${key}`, value, target),
   has: jest.fn(() => false),
   inspect: jest.fn(),
 }));
@@ -302,6 +303,43 @@ describe('ToolchainManager', () => {
       // Should have warning background when no tools detected
       expect(mockStatusBarItem.backgroundColor).toBeDefined();
       expect(mockStatusBarItem.show).toHaveBeenCalled();
+    });
+  });
+
+  describe('Toolchain commands', () => {
+    it.each(['managed', 'system'] as const)(
+      'switches protoc, buf and the buf linter to %s in one scope',
+      async source => {
+        const { ToolchainManager } = await import('../toolchainManager');
+        const manager = new ToolchainManager(mockContext as any, mockOutputChannel as any, { autoInitialize: false });
+        jest.spyOn(manager, 'checkTools').mockResolvedValue();
+        mockFileExists.mockResolvedValue(true);
+        const target = mockVscode.ConfigurationTarget.Workspace;
+        (mockVscode.window.showQuickPick as jest.Mock).mockResolvedValueOnce({ label: 'Workspace', target });
+        await manager.useToolchain(source);
+        const expected = (name: string) =>
+          source === 'managed' ? path.join(getTestGlobalStorage(), 'bin', getExeName(name)) : name;
+        expect(mockVscode.window.showQuickPick).toHaveBeenCalledTimes(1);
+        expect(mockUpdate.mock.calls).toEqual([
+          ['protobuf.protoc.path', expected('protoc'), target],
+          ['protobuf.buf.path', expected('buf'), target],
+          ['protobuf.externalLinter.bufPath', expected('buf'), target],
+        ]);
+        expect(manager.checkTools).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    it('leaves both tools alone when a managed binary is missing', async () => {
+      const { ToolchainManager } = await import('../toolchainManager');
+      const manager = new ToolchainManager(mockContext as any, mockOutputChannel as any, { autoInitialize: false });
+      mockFileExists.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      await manager.useToolchain('managed');
+      expect(mockVscode.window.showWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining('buf'),
+        expect.any(String)
+      );
+      expect(mockVscode.window.showQuickPick).not.toHaveBeenCalled();
+      expect(mockUpdate).not.toHaveBeenCalled();
     });
   });
 

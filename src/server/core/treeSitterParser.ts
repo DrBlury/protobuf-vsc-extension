@@ -11,7 +11,7 @@ import * as path from 'path';
 let TreeSitter: unknown = null;
 let TreeSitterParser: unknown = null;
 type Parser = { parse(input: string): Tree | null; setLanguage(lang: unknown): void };
-type Tree = { rootNode: Node };
+type Tree = { rootNode: Node; delete?(): void };
 type Language = unknown;
 interface Point {
   row: number;
@@ -58,6 +58,7 @@ import type {
   Position,
 } from './ast';
 
+import { MAX_FIELD_NUMBER } from './ast';
 import { logger } from '../utils/logger';
 
 let parserInstance: Parser | null = null;
@@ -414,7 +415,12 @@ export class TreeSitterProtoParser {
     if (!tree) {
       throw new Error('Failed to parse proto file');
     }
-    return this.convertToAST(tree.rootNode);
+    try {
+      return this.convertToAST(tree.rootNode);
+    } finally {
+      // The AST contains only copied values. Release the WASM tree after each edit.
+      tree.delete?.();
+    }
   }
 
   private convertToAST(root: Node): ProtoFile {
@@ -542,10 +548,10 @@ export class TreeSitterProtoParser {
 
   private getDeclarationName(node: Node, keyword: 'message' | 'enum' | 'service'): DeclarationName | null {
     const text = getText(node);
-    const bodyStart = text.indexOf('{');
-    const header = bodyStart >= 0 ? text.slice(0, bodyStart) : text;
-    const headerWithoutComments = this.stripDeclarationComments(header);
-    const match = headerWithoutComments.match(new RegExp(`^\\s*${keyword}\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*$`));
+    const headerWithoutComments = this.stripDeclarationComments(text).split('{', 1)[0]!;
+    const match = headerWithoutComments.match(
+      new RegExp(`^\\s*(?:(?:export|local)\\s+)?${keyword}\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*$`)
+    );
     const name = match?.[1];
 
     if (!name) {
@@ -607,42 +613,27 @@ export class TreeSitterProtoParser {
   }
 
   private parseImport(node: Node): ImportStatement {
-    const text = getText(node);
-    const pathMatch = text.match(/["']([^"']+)["']/);
-    const path = pathMatch?.[1] ?? '';
-
-    let modifier: 'weak' | 'public' | undefined;
-    if (text.includes('weak')) {
-      modifier = 'weak';
-    } else if (text.includes('public')) {
-      modifier = 'public';
-    }
+    const pathNode = getField(node, 'path');
+    const fallback = pathNode
+      ? null
+      : getText(node).match(/^import\s+(?:(weak|public)\s+)?(?:option\s+)?["']([^"']*)["']/);
+    const path = pathNode ? getText(pathNode).slice(1, -1) : (fallback?.[2] ?? '');
+    const modifier = getField(node, 'modifier')?.text ?? fallback?.[1];
 
     return {
       type: 'import',
       path,
-      modifier,
+      modifier: modifier === 'weak' || modifier === 'public' ? modifier : undefined,
       range: nodeToRange(node),
     };
   }
 
   private parseOption(node: Node): OptionStatement {
-    const text = getText(node);
-    // Use a more sophisticated regex that handles quoted strings with semicolons
-    // Match: option name = value; where value can be a quoted string, number, bool, or identifier
-    const match = text.match(/option\s+([^\s=]+)\s*=\s*("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^;]+);/);
-
-    if (!match) {
-      return {
-        type: 'option',
-        name: '',
-        value: '',
-        range: nodeToRange(node),
-      };
-    }
-
-    const name = match[1]?.trim() ?? '';
-    let valueText = match[2]?.trim() ?? '';
+    const nameNode = getField(node, 'name');
+    const valueNode = getField(node, 'value');
+    const fallback = nameNode && valueNode ? null : getText(node).match(/^option\b\s*([^=]+)=([\s\S]*);$/);
+    const name = this.stripDeclarationComments(nameNode?.text ?? fallback?.[1] ?? '').replace(/\s+/g, '');
+    const valueText = (valueNode?.text ?? fallback?.[2] ?? '').trim();
 
     // Parse value based on type
     let value: string | number | boolean = valueText;
@@ -692,6 +683,11 @@ export class TreeSitterProtoParser {
       groups: [],
     };
 
+    this.parseMessageBody(bodyNode, message);
+    return message;
+  }
+
+  private parseMessageBody(bodyNode: Node | null, message: MessageDefinition | GroupFieldDefinition): void {
     if (bodyNode) {
       for (let i = 0; i < bodyNode.childCount; i++) {
         const child = bodyNode.child(i);
@@ -735,8 +731,6 @@ export class TreeSitterProtoParser {
         }
       }
     }
-
-    return message;
   }
 
   /**
@@ -1313,8 +1307,12 @@ export class TreeSitterProtoParser {
     const valueNode = getField(node, 'value_type');
     const numberNode = getField(node, 'number');
     if (nameNode && keyNode && valueNode && numberNode) {
+      const optionsNode = getField(node, 'options');
       return {
         type: 'map',
+        options: optionsNode
+          ? this.parseFieldOptionsFromString(getText(optionsNode), nodeToRange(optionsNode))
+          : undefined,
         keyType: getText(keyNode),
         valueType: getText(valueNode),
         valueTypeRange: nodeToRange(valueNode),
@@ -1366,6 +1364,7 @@ export class TreeSitterProtoParser {
 
     const oneof: OneofDefinition = {
       type: 'oneof',
+      options: getChildren(node, 'option').map(option => this.parseOption(option)),
       name,
       nameRange: nameNode ? nodeToRange(nameNode) : nodeToRange(node),
       fields: [],
@@ -1382,20 +1381,17 @@ export class TreeSitterProtoParser {
 
   private parseGroup(node: Node): GroupFieldDefinition {
     const text = getText(node);
-    const match = text.match(/(optional|required|repeated)?\s*group\s+(\w+)\s*=\s*(\d+)/);
-
-    const modifier = match?.[1] as 'optional' | 'required' | 'repeated' | undefined;
-    const name = match?.[2] || '';
-    const number = match?.[3] ? parseInt(match[3], 10) : 0;
-
-    return {
+    const match = text.match(/(?:(optional|required|repeated)\s+)?group\s+(\w+)\s*=\s*(0[xX][\da-fA-F]+|\d+)/);
+    const nameNode = getField(node, 'name');
+    const name = nameNode?.text ?? match?.[2] ?? '';
+    const group: GroupFieldDefinition = {
       type: 'group',
-      modifier,
+      modifier: (getField(node, 'modifier')?.text ?? match?.[1]) as GroupFieldDefinition['modifier'],
       name,
-      nameRange: getField(node, 'name')
-        ? nodeToRange(getField(node, 'name')!)
+      nameRange: nameNode
+        ? nodeToRange(nameNode)
         : this.rangeFromOffsets(node, text, text.indexOf(name, text.indexOf('group') + 5), name.length),
-      number,
+      number: this.parseIntegerLiteral(getField(node, 'number')?.text ?? match?.[3] ?? '0'),
       fields: [],
       nestedMessages: [],
       nestedEnums: [],
@@ -1407,6 +1403,8 @@ export class TreeSitterProtoParser {
       groups: [],
       range: nodeToRange(node),
     };
+    this.parseMessageBody(getChildren(node, 'message_body')[0] ?? null, group);
+    return group;
   }
 
   private parseEnum(node: Node): EnumDefinition {
@@ -1440,7 +1438,7 @@ export class TreeSitterProtoParser {
               enumDef.options.push(this.parseOption(child));
               break;
             case 'reserved':
-              enumDef.reserved.push(this.parseReserved(child));
+              enumDef.reserved.push(this.parseReserved(child, 2147483647));
               break;
           }
         } catch (error) {
@@ -1453,6 +1451,25 @@ export class TreeSitterProtoParser {
   }
 
   private parseEnumValue(node: Node): EnumValue {
+    const nameNode = getField(node, 'name');
+    const children = getChildren(node);
+    // For negative values the grammar puts the sign and magnitude in two
+    // separate children. The first "number" field alone would just be "-".
+    const magnitude = children.find(child => child.type === 'int_lit');
+    if (nameNode && magnitude) {
+      const options = getField(node, 'options');
+      const sign = children.some(child => child.type === '-') ? -1 : 1;
+      return {
+        type: 'enum_value',
+        name: nameNode.text,
+        nameRange: nodeToRange(nameNode),
+        number: sign * this.parseIntegerLiteral(magnitude.text),
+        options: options ? this.parseFieldOptionsFromString(options.text, nodeToRange(options)) : undefined,
+        range: nodeToRange(node),
+      };
+    }
+
+    // Fallback when the parser only recovered the declaration text.
     const text = getText(node);
     // Match enum value with optional hex number and options
     // Pattern: NAME = [-]number [options];
@@ -1470,14 +1487,7 @@ export class TreeSitterProtoParser {
 
     const name = match[1] ?? '';
     const numberStr = match[2] ?? '0';
-    let number: number;
-    const lowerNumStr = numberStr.toLowerCase();
-    // Check for hex (including negative hex like -0x01)
-    if (lowerNumStr.includes('0x')) {
-      number = parseInt(numberStr, 16);
-    } else {
-      number = parseInt(numberStr, 10);
-    }
+    const number = this.parseIntegerLiteral(numberStr);
 
     // Parse options if present
     const optionsStr = match[3];
@@ -1499,9 +1509,7 @@ export class TreeSitterProtoParser {
     return {
       type: 'enum_value',
       name,
-      nameRange: getField(node, 'name')
-        ? nodeToRange(getField(node, 'name')!)
-        : this.rangeFromOffsets(node, text, text.indexOf(name), name.length),
+      nameRange: nameNode ? nodeToRange(nameNode) : this.rangeFromOffsets(node, text, text.indexOf(name), name.length),
       number,
       options,
       range: nodeToRange(node),
@@ -1517,7 +1525,7 @@ export class TreeSitterProtoParser {
       name,
       nameRange: declarationName?.range ?? nodeToRange(node),
       rpcs: [],
-      options: [],
+      options: getChildren(node, 'option').map(option => this.parseOption(option)),
       range: nodeToRange(node),
     };
 
@@ -1534,51 +1542,37 @@ export class TreeSitterProtoParser {
   }
 
   private parseRpc(node: Node): RpcDefinition {
-    const text = getText(node);
-    const match = text.match(
-      /rpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?(\.?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)\s*returns\s*\(\s*(stream\s+)?(\.?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*\)/
-    );
-
-    if (!match) {
-      return {
-        type: 'rpc',
-        name: '',
-        nameRange: nodeToRange(node),
-        requestType: '',
-        requestTypeRange: nodeToRange(node),
-        responseType: '',
-        responseTypeRange: nodeToRange(node),
-        requestStreaming: false,
-        responseStreaming: false,
-        options: [],
-        range: nodeToRange(node),
-      };
-    }
-
-    const name = match[1] ?? '';
-    const requestStreaming = !!match[2];
-    const requestType = match[3] ?? '';
-    const responseStreaming = !!match[4];
-    const responseType = match[5] ?? '';
-    const matchText = match[0] ?? '';
-    const matchOffset = match.index ?? 0;
-    const nameOffset = matchText.indexOf(name);
-    const requestStartSearch = matchText.indexOf('(') + 1;
-    const requestTypeOffset = matchText.indexOf(requestType, requestStartSearch);
-    const returnsOffset = matchText.indexOf('returns');
-    const responseStartSearch = returnsOffset >= 0 ? matchText.indexOf('(', returnsOffset) + 1 : 0;
-    const responseTypeOffset = matchText.indexOf(responseType, responseStartSearch);
+    const nameNode = getField(node, 'name');
+    const requestNode = getField(node, 'request_type');
+    const responseNode = getField(node, 'response_type');
+    const children = getChildren(node);
     const nodeRange = nodeToRange(node);
-    const nameRange =
-      nameOffset >= 0 ? this.rangeFromOffsets(node, text, matchOffset + nameOffset, name.length) : nodeRange;
-    const requestTypeRange =
-      requestTypeOffset >= 0
-        ? this.rangeFromOffsets(node, text, matchOffset + requestTypeOffset, requestType.length)
-        : nodeRange;
-    const responseTypeRange =
-      responseTypeOffset >= 0
-        ? this.rangeFromOffsets(node, text, matchOffset + responseTypeOffset, responseType.length)
-        : nodeRange;
+    const text = getText(node);
+    // Fallback for incomplete trees without named fields.
+    const match =
+      nameNode && requestNode && responseNode
+        ? null
+        : text.match(
+            /rpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?(\.?[\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?(\.?[\w.]+)\s*\)/
+          );
+    const name = nameNode?.text ?? match?.[1] ?? '';
+    const requestType = requestNode?.text ?? match?.[3] ?? '';
+    const responseType = responseNode?.text ?? match?.[5] ?? '';
+    const returnsIndex = children.findIndex(child => child.type === 'returns');
+    const requestStreaming =
+      returnsIndex < 0 ? !!match?.[2] : children.slice(0, returnsIndex).some(child => child.type === 'stream');
+    const responseStreaming =
+      returnsIndex < 0 ? !!match?.[4] : children.slice(returnsIndex).some(child => child.type === 'stream');
+    const tokenRange = (child: Node | null, value: string, from: number): Range => {
+      if (child) {
+        return nodeToRange(child);
+      }
+      const offset = value ? text.indexOf(value, from) : -1;
+      return offset < 0 ? nodeRange : this.rangeFromOffsets(node, text, offset, value.length);
+    };
+    const nameRange = tokenRange(nameNode, name, 3);
+    const requestTypeRange = tokenRange(requestNode, requestType, text.indexOf('(') + 1);
+    const responseTypeRange = tokenRange(responseNode, responseType, text.indexOf('(', text.indexOf('returns')) + 1);
 
     return {
       type: 'rpc',
@@ -1590,7 +1584,7 @@ export class TreeSitterProtoParser {
       responseTypeRange,
       requestStreaming,
       responseStreaming,
-      options: [],
+      options: children.filter(child => child.type === 'option').map(option => this.parseOption(option)),
       // Backward compatibility
       inputType: requestType,
       inputTypeRange: requestTypeRange,
@@ -1632,85 +1626,37 @@ export class TreeSitterProtoParser {
     return extendDef;
   }
 
-  private parseReserved(node: Node): ReservedStatement {
-    const text = getText(node);
-    const reserved: ReservedStatement = {
-      type: 'reserved',
-      ranges: [],
-      names: [],
-      range: nodeToRange(node),
-    };
-
-    // Try to parse as ranges
-    // Handle both "N to M" ranges and comma-separated single values like "5, 7"
-    // First, check if there are any name strings - if so, skip range parsing for this statement
-    const hasNames = /["'][^"']+["']/.test(text);
-
-    if (!hasNames) {
-      // Extract the content after 'reserved' keyword
-      const reservedMatch = text.match(/reserved\s+(.+?)\s*;/s);
-      if (reservedMatch && reservedMatch[1]) {
-        const content = reservedMatch[1];
-        // Split by comma to handle "5, 7" style
-        const parts = content.split(',').map(p => p.trim());
-        for (const part of parts) {
-          // Check for range pattern "N to M"
-          const rangeMatch = part.match(/(\d+)\s+to\s+(\d+|max)/i);
-          if (rangeMatch) {
-            const start = parseInt(rangeMatch[1] ?? '0', 10);
-            const end = rangeMatch[2] === 'max' ? 536870911 : parseInt(rangeMatch[2] ?? '0', 10);
-            reserved.ranges.push({ start, end });
-          } else {
-            // Single number
-            const numMatch = part.match(/(\d+)/);
-            if (numMatch) {
-              const num = parseInt(numMatch[1] ?? '0', 10);
-              reserved.ranges.push({ start: num, end: num });
-            }
-          }
-        }
+  private parseRanges(text: string, max: number): ReservedStatement['ranges'] {
+    const ranges: ReservedStatement['ranges'] = [];
+    for (const part of text.split(',')) {
+      const match = part.trim().match(/^(0[xX][\da-fA-F]+|\d+)(?:\s+to\s+(0[xX][\da-fA-F]+|\d+|max))?$/);
+      if (match) {
+        const start = this.parseIntegerLiteral(match[1]!);
+        const end = match[2] === 'max' ? max : match[2] ? this.parseIntegerLiteral(match[2]) : start;
+        ranges.push({ start, end });
       }
     }
+    return ranges;
+  }
 
-    // Try to parse as field names
-    const namePattern = /["']([^"']+)["']/g;
-    const nameMatches = Array.from(text.matchAll(namePattern));
-    for (const match of nameMatches) {
-      if (match[1]) {
-        reserved.names.push(match[1]);
-      }
-    }
-
-    return reserved;
+  private parseReserved(node: Node, max: number = MAX_FIELD_NUMBER): ReservedStatement {
+    const text = this.stripDeclarationComments(getText(node)).replace(/^reserved\s*|;$/g, '');
+    const ranges = this.parseRanges(text, max);
+    const names = ranges.length
+      ? []
+      : text
+          .split(',')
+          .map(name => name.trim().replace(/^["']|["']$/g, ''))
+          .filter(Boolean);
+    return { type: 'reserved', names, ranges, range: nodeToRange(node) };
   }
 
   private parseExtensions(node: Node): ExtensionsStatement {
-    let text = getText(node);
-    const extensions: ExtensionsStatement = {
-      type: 'extensions',
-      ranges: [],
-      range: nodeToRange(node),
-    };
-
-    // Remove the 'extensions' keyword and any options in brackets to avoid
-    // matching numbers inside [declaration = { number: ... }]
-    text = text.replace(/^extensions\s*/, '');
-    text = text.replace(/\s*\[.*\]\s*;?\s*$/s, ''); // Remove [...] options block
-    text = text.replace(/;$/, ''); // Remove trailing semicolon
-
-    const rangePattern = /(\d+)(?:\s+to\s+(\d+|max))?/g;
-    const rangeMatches = Array.from(text.matchAll(rangePattern));
-    for (const match of rangeMatches) {
-      const start = parseInt(match[1] ?? '0', 10);
-      if (match[2]) {
-        const end = match[2] === 'max' ? 536870911 : parseInt(match[2], 10);
-        extensions.ranges.push({ start, end });
-      } else {
-        extensions.ranges.push({ start, end: start });
-      }
-    }
-
-    return extensions;
+    // Numbers in extension declaration options and comments aren't tag ranges.
+    const text = this.stripDeclarationComments(getText(node))
+      .replace(/^extensions\s*/, '')
+      .split(/[;[]/, 1)[0]!;
+    return { type: 'extensions', ranges: this.parseRanges(text, MAX_FIELD_NUMBER), range: nodeToRange(node) };
   }
 }
 

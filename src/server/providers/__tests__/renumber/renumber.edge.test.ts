@@ -16,6 +16,32 @@ describe('RenumberProvider Edge Cases', () => {
   });
 
   describe('getNextFieldNumber', () => {
+    it('avoids collisions with unsorted tags before the cursor', () => {
+      const text = 'message M { string a = 3; string b = 2; string c = 9; }';
+      const edits = provider.renumberFromField(
+        text,
+        'file:///test.proto',
+        Position.create(0, text.indexOf('string c'))
+      );
+      expect(edits.map(edit => edit.newText)).toEqual(['4']);
+    });
+
+    it('keeps extension ranges and existing group numbers unavailable for ordinary fields', () => {
+      const text = `syntax = "proto2";
+message M {
+  extensions 1 to 5;
+  optional group Foo = 6 { optional int32 i = 2; }
+  optional string name = 9;
+}`;
+      expect(provider.renumberDocument(text, 'file:///test.proto').map(edit => edit.newText)).toEqual(['7']);
+      expect(provider.getNextFieldNumber(text.replace('name = 9', 'name = 7'), 'file:///test.proto', 'M')).toBe(8);
+    });
+
+    it('skips reserved enum numbers when suggesting the next value', () => {
+      const text = 'enum E { ZERO = 0; reserved 1 to 5; }';
+      expect(provider.getNextEnumNumber(text, 'file:///test.proto', 'E')).toBe(6);
+    });
+
     it('should return start number for empty message', () => {
       const text = `syntax = "proto3";
 message Test {}`;

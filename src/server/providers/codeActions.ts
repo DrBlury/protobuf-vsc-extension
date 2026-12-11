@@ -4,7 +4,8 @@
  */
 
 import type { CodeAction, Diagnostic, Range, TextEdit, Position } from 'vscode-languageserver/node';
-import { maskComments, maskNonCode, sourceTokens } from './sourceTokens';
+import { sourceTokens } from './sourceTokens';
+import { missingSemicolonEdits } from './semicolons';
 import { MigrationProvider } from './migration';
 import { CodeActionKind } from 'vscode-languageserver/node';
 import type { ProtoFile, MessageDefinition } from '../core/ast';
@@ -44,9 +45,12 @@ export class CodeActionsProvider {
 
     const requestedKinds = context.only;
 
+    let semicolons: Map<number, TextEdit> | undefined;
+    const getSemicolons = () => (semicolons ??= missingSemicolonEdits(documentText));
+
     // Generate quick fixes for diagnostics
     for (const diagnostic of context.diagnostics) {
-      const fixes = this.getQuickFixes(uri, diagnostic, documentText);
+      const fixes = this.getQuickFixes(uri, diagnostic, documentText, getSemicolons);
       actions.push(...fixes);
     }
 
@@ -111,7 +115,7 @@ export class CodeActionsProvider {
 
       // Only provide semicolon fix when formatter is enabled
       if (this.settings.formatterEnabled) {
-        const semicolonAction = this.createAddMissingSemicolonsAction(uri, documentText);
+        const semicolonAction = this.createAddMissingSemicolonsAction(uri, Array.from(getSemicolons().values()));
         if (semicolonAction) {
           actions.push(semicolonAction);
         }
@@ -280,173 +284,7 @@ export class CodeActionsProvider {
     };
   }
 
-  private createAddMissingSemicolonsAction(uri: string, documentText: string): CodeAction | null {
-    const lines = splitLines(documentText);
-    const edits: TextEdit[] = [];
-
-    const fieldLike = /^(?:optional|required|repeated)?\s*([A-Za-z_][\w<>.,]*)\s+([A-Za-z_][\w]*)(?:\s*=\s*\d+)?/;
-    const mapLike = /^\s*map\s*<[^>]+>\s+[A-Za-z_][\w]*(?:\s*=\s*\d+)?/;
-
-    // Track multi-line inline options (braces/brackets inside field options [...])
-    let inlineOptionDepth = 0;
-    let inBlockComment = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const trimmed = line.trim();
-
-      // Handle block comments
-      if (inBlockComment) {
-        if (trimmed.includes('*/')) {
-          inBlockComment = false;
-        }
-        continue;
-      }
-
-      if (trimmed.startsWith('/*') && !trimmed.includes('*/')) {
-        inBlockComment = true;
-        continue;
-      }
-
-      if (trimmed === '' || trimmed.startsWith('//')) {
-        continue;
-      }
-
-      // Skip lines if we're inside a multi-line inline option from a previous line
-      if (inlineOptionDepth > 0) {
-        // Count brackets and braces to track when we exit the multi-line option
-        const lineWithoutComments = maskNonCode(trimmed);
-
-        const openBraces = (lineWithoutComments.match(/\{/g) || []).length;
-        const closeBraces = (lineWithoutComments.match(/\}/g) || []).length;
-        const openBrackets = (lineWithoutComments.match(/\[/g) || []).length;
-        const closeBrackets = (lineWithoutComments.match(/\]/g) || []).length;
-
-        inlineOptionDepth += openBraces - closeBraces + (openBrackets - closeBrackets);
-        continue;
-      }
-
-      if (
-        /^(message|enum|service|oneof|extend)\b/.test(trimmed) ||
-        trimmed.startsWith('option') ||
-        trimmed.startsWith('import') ||
-        trimmed.startsWith('syntax') ||
-        trimmed.startsWith('edition') ||
-        trimmed.startsWith('reserved') ||
-        trimmed.startsWith('rpc') ||
-        trimmed.startsWith('package')
-      ) {
-        continue;
-      }
-
-      // Allow inline comments after a semicolon or block delimiter.
-      // For example: `string name = 1; // comment` is already complete.
-      const withoutComments = maskComments(trimmed).trim();
-      if (withoutComments.endsWith(';') || withoutComments.endsWith('{') || withoutComments.endsWith('}')) {
-        continue;
-      }
-
-      // Skip lines that end with '=' (with or without comment) - these are multi-line field declarations
-      // e.g., "float value =" or "bool valid = // comment" where the field number is on the next line
-      if (withoutComments.endsWith('=')) {
-        continue;
-      }
-
-      // Skip field continuation lines (e.g., "    1;" which is the second part of a multi-line field)
-      // Pattern: starts with a number, optionally has options [...], ends with semicolon
-      const fieldContinuation = /^\d+\s*(?:\[.*\])?\s*;?\s*$/;
-      if (fieldContinuation.test(trimmed)) {
-        continue;
-      }
-
-      // Check if this line starts a multi-line inline option
-      if (trimmed.includes('[') && trimmed.includes('{')) {
-        const lineWithoutComments = maskNonCode(trimmed);
-
-        const openBraces = (lineWithoutComments.match(/\{/g) || []).length;
-        const closeBraces = (lineWithoutComments.match(/\}/g) || []).length;
-        const openBrackets = (lineWithoutComments.match(/\[/g) || []).length;
-        const closeBrackets = (lineWithoutComments.match(/\]/g) || []).length;
-
-        const netOpen = openBraces - closeBraces + (openBrackets - closeBrackets);
-        if (netOpen > 0) {
-          inlineOptionDepth = netOpen;
-          continue;
-        }
-      }
-
-      // Also check for multi-line bracket options
-      if (trimmed.includes('[') && !trimmed.includes(']')) {
-        const lineWithoutComments = maskNonCode(trimmed);
-
-        const openBrackets = (lineWithoutComments.match(/\[/g) || []).length;
-        const closeBrackets = (lineWithoutComments.match(/\]/g) || []).length;
-
-        if (openBrackets > closeBrackets) {
-          inlineOptionDepth = openBrackets - closeBrackets;
-          continue;
-        }
-      }
-
-      const enumValueLike = /^(?:[A-Za-z_][\w]*)\s*=\s*-?\d+(?:\s*\[.*\])?/;
-      const looksLikeField = fieldLike.test(trimmed) || mapLike.test(trimmed) || enumValueLike.test(trimmed);
-      if (!looksLikeField) {
-        continue;
-      }
-
-      // Look ahead: check if the next non-empty, non-comment line starts with '['
-      // This handles cases like:
-      //   string name = 2 // comment
-      //       [(option) = {...}];
-      let nextLineStartsOption = false;
-      for (let j = i + 1; j < lines.length; j++) {
-        const nextLine = lines[j]!.trim();
-        if (nextLine === '' || nextLine.startsWith('//')) {
-          continue; // Skip empty lines and comments
-        }
-        if (nextLine.startsWith('[')) {
-          nextLineStartsOption = true;
-          // Don't pre-count here - let the main loop handle it when it processes that line
-        }
-        break; // Only check the first non-empty, non-comment line
-      }
-      if (nextLineStartsOption) {
-        continue;
-      }
-
-      // Check for inline comments and insert semicolon before them
-      const commentIdx = sourceTokens(trimmed).find(token => token.kind === 'comment')?.start ?? -1;
-
-      let newText: string;
-      if (commentIdx >= 0) {
-        // Extract parts before and after comment marker in the trimmed line
-        const beforeCommentTrimmed = trimmed.slice(0, commentIdx).trim();
-        const comment = trimmed.slice(commentIdx);
-
-        // Clean up any existing semicolons and add exactly one
-        const cleanedBefore = beforeCommentTrimmed.replace(/;+$/, '');
-        const needsSemi = !cleanedBefore.endsWith(';');
-        const fixedLine = needsSemi ? `${cleanedBefore};` : cleanedBefore;
-
-        // Calculate indentation from the leading whitespace only. Trailing
-        // whitespace must not count, or it shifts content into the indent.
-        const indent = line.slice(0, line.length - line.trimStart().length);
-        newText = `${indent}${fixedLine} ${comment}`;
-      } else {
-        // No comment: clean up any existing semicolons and add one
-        const cleanedLine = line.trimEnd().replace(/;+$/, '');
-        newText = cleanedLine.endsWith(';') ? cleanedLine : `${cleanedLine};`;
-      }
-
-      edits.push({
-        range: {
-          start: { line: i, character: 0 },
-          end: { line: i, character: line.length },
-        },
-        newText: newText,
-      });
-    }
-
+  private createAddMissingSemicolonsAction(uri: string, edits: TextEdit[]): CodeAction | null {
     if (edits.length === 0) {
       return null;
     }
@@ -541,7 +379,12 @@ export class CodeActionsProvider {
     };
   }
 
-  private getQuickFixes(uri: string, diagnostic: Diagnostic, documentText: string): CodeAction[] {
+  private getQuickFixes(
+    uri: string,
+    diagnostic: Diagnostic,
+    documentText: string,
+    getSemicolons: () => Map<number, TextEdit>
+  ): CodeAction[] {
     const fixes: CodeAction[] = [];
     const message = messageText(diagnostic).toLowerCase();
 
@@ -557,27 +400,15 @@ export class CodeActionsProvider {
     }
 
     if (message.includes('missing semicolon')) {
-      const lines = splitLines(documentText);
-      const line = lines[diagnostic.range.start.line] || '';
-
-      fixes.push({
-        title: 'Add semicolon',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: diagnostic.range.start.line, character: 0 },
-                  end: { line: diagnostic.range.start.line, character: line.length },
-                },
-                newText: `${line.trimEnd()};`,
-              },
-            ],
-          },
-        },
-      });
+      const edit = getSemicolons().get(diagnostic.range.start.line);
+      if (edit) {
+        fixes.push({
+          title: 'Add semicolon',
+          kind: CodeActionKind.QuickFix,
+          diagnostics: [diagnostic],
+          edit: { changes: { [uri]: [edit] } },
+        });
+      }
     }
 
     if (message.includes('missing syntax or edition declaration')) {
@@ -1411,6 +1242,16 @@ export class CodeActionsProvider {
     // Also suggest Google well-known types if applicable
     const googleTypes: { [key: string]: string } = {
       Any: 'google/protobuf/any.proto',
+      Api: 'google/protobuf/api.proto',
+      Method: 'google/protobuf/api.proto',
+      Mixin: 'google/protobuf/api.proto',
+      SourceContext: 'google/protobuf/source_context.proto',
+      Type: 'google/protobuf/type.proto',
+      Field: 'google/protobuf/type.proto',
+      Enum: 'google/protobuf/type.proto',
+      EnumValue: 'google/protobuf/type.proto',
+      Option: 'google/protobuf/type.proto',
+      Syntax: 'google/protobuf/type.proto',
       Duration: 'google/protobuf/duration.proto',
       Empty: 'google/protobuf/empty.proto',
       FieldMask: 'google/protobuf/field_mask.proto',
@@ -2055,7 +1896,9 @@ export class CodeActionsProvider {
       return null;
     }
 
-    const tokens = sourceTokens(documentText).filter(token => token.kind !== 'comment');
+    const allTokens = sourceTokens(documentText);
+    const tokens = allTokens.filter(token => token.kind !== 'comment');
+    let cursor = 0;
     const importLines: { text: string; modifier?: string; path: string; start: number; end: number }[] = [];
     let depth = 0;
     for (let index = 0; index < tokens.length; index++) {
@@ -2077,20 +1920,26 @@ export class CodeActionsProvider {
       }
       const previous = importLines[importLines.length - 1];
       let next = index + 1;
-      const modifier = ['public', 'weak'].includes(tokens[next]?.text || '') ? tokens[next++]!.text : undefined;
+      const modifier = ['public', 'weak', 'option'].includes(tokens[next]?.text || '')
+        ? tokens[next++]!.text
+        : undefined;
       const pathToken = tokens[next++];
       const semicolon = tokens[next];
       if (pathToken?.kind !== 'string' || semicolon?.text !== ';') {
         return null;
       }
       let end = semicolon.end;
-      // Keep trailing comments attached to their import, including at EOF.
-      const newline = documentText.indexOf('\n', end);
-      const lineEnd = newline < 0 ? documentText.length : newline;
-      const remainder = documentText.slice(end, lineEnd);
-      const trailing = sourceTokens(remainder);
-      if (trailing.length && trailing.every(item => item.kind === 'comment')) {
-        end = lineEnd;
+      // Attach comments starting on the same line, including their full block bodies.
+      cursor = allTokens.indexOf(semicolon, cursor) + 1;
+      while (allTokens[cursor]?.kind === 'comment') {
+        const comment = allTokens[cursor++]!;
+        if (/[\r\n]/.test(documentText.slice(end, comment.start))) {
+          break;
+        }
+        if (comment.text.startsWith('/*') && !comment.text.endsWith('*/')) {
+          return null;
+        }
+        end = comment.end;
       }
       const start = previous ? previous.end : token.start;
       importLines.push({
@@ -2179,6 +2028,9 @@ export class CodeActionsProvider {
     const first = importLines[0]!;
     const last = importLines[importLines.length - 1]!;
     const originalSection = documentText.slice(first.start, last.end);
+    if (documentText.includes('\r\n')) {
+      formattedImports = formattedImports.replace(/\r?\n/g, '\r\n');
+    }
     if (originalSection === formattedImports) {
       return null;
     }

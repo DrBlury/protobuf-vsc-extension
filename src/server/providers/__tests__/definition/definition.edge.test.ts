@@ -19,6 +19,17 @@ describe('DefinitionProvider Edge Cases', () => {
   });
 
   describe('import statement navigation', () => {
+    it('resolves a single-quoted editions option import under the cursor (#129)', () => {
+      const target = 'file:///patch/go.proto';
+      analyzer.updateFile(target, parser.parse('edition = "2024";', target));
+      const line = `import "other.proto"; import option 'patch/go.proto';`;
+      const uri = 'file:///test.proto';
+      analyzer.updateFile(uri, parser.parse(line, uri));
+      expect(provider.getDefinition(uri, Position.create(0, line.indexOf('patch')), line)).toMatchObject({
+        uri: target,
+      });
+    });
+
     it('should navigate to imported file', () => {
       const importedText = `syntax = "proto3";
 message ImportedMessage {}`;

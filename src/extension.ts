@@ -354,9 +354,9 @@ export async function activate(context: vscode.ExtensionContext) {
   const isTestEnv = Boolean(process.env.JEST_WORKER_ID);
   toolchainManager = new ToolchainManager(context, outputChannel, { autoInitialize: !isTestEnv });
   context.subscriptions.push(
-    vscode.commands.registerCommand('protobuf.toolchain.manage', () => {
-      toolchainManager.manageToolchain();
-    })
+    vscode.commands.registerCommand('protobuf.toolchain.manage', () => toolchainManager.manageToolchain()),
+    vscode.commands.registerCommand('protobuf.toolchain.useManaged', () => toolchainManager.useToolchain('managed')),
+    vscode.commands.registerCommand('protobuf.toolchain.useSystem', () => toolchainManager.useToolchain('system'))
   );
 
   // Respect protobuf.formatOnSave and provide manual formatting when editor.formatOnSave is disabled

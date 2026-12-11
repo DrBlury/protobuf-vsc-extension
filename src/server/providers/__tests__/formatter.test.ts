@@ -50,6 +50,48 @@ describe('ProtoFormatter', () => {
   });
 
   describe('formatDocument', () => {
+    it.each([true, false])('keeps modifier prefixes and hexadecimal tags intact (alignment %s)', async alignFields => {
+      formatter.updateSettings({ alignFields });
+      const text = `message Sample {
+optionalType value = 5;
+requiredType id = 6;
+repeatedType zz =
+  0x10; // tag
+optional string label = 17;
+}`;
+      const formatted = (await formatter.formatDocument(text))[0].newText;
+      expect(formatted.replace(/\s+/g, ' ')).toBe(text.replace(/\s+/g, ' '));
+      expect((await formatter.formatDocument(formatted))[0].newText).toBe(formatted);
+    });
+
+    it('indents nested multiline tags and resets after inline closing braces (#56, #102)', async () => {
+      const expected = `message T {
+  string a = 1 [ // ]
+    (tag) = {
+      value: "}" // [
+    }
+  ];
+  option (t) = {
+    o: {
+      a: 1 }
+  };
+  string s = 4;
+}`;
+      const text = expected.replace(/^ +/gm, '');
+      expect((await formatter.formatDocument(text))[0].newText).toBe(expected);
+      expect((await formatter.formatRange(text, Range.create(2, 0, 5, 0)))[0].newText).toBe(
+        expected.split('\n').slice(2, 5).join('\n')
+      );
+    });
+
+    it('ignores braces inside trailing comments and strings when aligning fields', async () => {
+      const text = `message T {
+  string a = 1 [json_name = "{"]; // {
+  string longer = 2;
+}`;
+      expect((await formatter.formatDocument(text))[0].newText).toContain('string a      = 1');
+    });
+
     it('should format with minimal preset', async () => {
       formatter.updateSettings({ preset: 'minimal' });
       const text = 'syntax="proto3";message Test{string name=1;}';

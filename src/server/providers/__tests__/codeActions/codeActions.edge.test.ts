@@ -43,6 +43,45 @@ message Test {
   });
 
   describe('missing semicolons', () => {
+    it('puts both the quick fix and fix-all after the tag and before trailing comments (#88)', () => {
+      const text = `message T {
+  string label /* units */ = 3  // comment
+}`;
+      const uri = 'file:///example.proto';
+      const range = Range.create(1, 0, 1, 41);
+      const actions = provider.getCodeActions(
+        uri,
+        range,
+        { diagnostics: [{ range, message: 'Missing semicolon' }] },
+        text
+      );
+      const edits = actions
+        .filter(action => action.title.includes('semicolon'))
+        .map(action => action.edit?.changes?.[uri]?.[0].newText);
+      expect(edits).toEqual(Array(2).fill('  string label /* units */ = 3;  // comment'));
+    });
+
+    it('leaves valid multiline headers, comments and continued field declarations alone (#71)', () => {
+      const text = `edition = "2024";
+export message Test
+{
+  string name
+    = 1 /* text
+    int32 fake = 3
+    */ [json_name = "name"];
+  string tag = 2
+    /* between */
+    ;
+}`;
+      const actions = provider.getCodeActions(
+        'file:///example.proto',
+        Range.create(0, 0, 9, 1),
+        { diagnostics: [] },
+        text
+      );
+      expect(actions.filter(action => action.title.includes('semicolon'))).toEqual([]);
+    });
+
     it('should not rewrite double slashes inside a quoted option string', () => {
       const text = `syntax = "proto3";
 message Foo {

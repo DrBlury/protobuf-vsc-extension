@@ -7,6 +7,7 @@
  */
 
 import type { AlignmentData } from './types';
+import { maskNonCode } from '../sourceTokens';
 
 /**
  * Parse map<K, V> types handling nested angle brackets
@@ -51,7 +52,7 @@ export function parseMapTypes(mapContent: string): { keyType: string; valueType:
  */
 function isFieldLine(trimmedLine: string): boolean {
   // Field pattern: [modifier] type name = number
-  if (/^(optional|required|repeated)?\s*\S+\s+\w+\s*=/.test(trimmedLine)) {
+  if (/^(?:(optional|required|repeated)\s+)?\S+\s+\w+\s*=/.test(trimmedLine)) {
     return true;
   }
   // Map field pattern: map<K, V> name = number
@@ -83,7 +84,7 @@ function isOptionKeyLine(trimmedLine: string): boolean {
  */
 function getFieldInfo(trimmedLine: string): { typeLength: number; nameLength: number } | null {
   // Field pattern: [modifier] type name = number
-  const fieldMatch = trimmedLine.match(/^(optional|required|repeated)?\s*(\S+)\s+(\w+)\s*=/);
+  const fieldMatch = trimmedLine.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=/);
   if (fieldMatch) {
     const [, modifier, type, name] = fieldMatch;
     const typeWithModifier = modifier ? `${modifier} ${type}` : type!;
@@ -114,7 +115,10 @@ function getFieldInfo(trimmedLine: string): { typeLength: number; nameLength: nu
  * Only adjacent fields (without blank lines between them) at the same
  * nesting depth are aligned together.
  */
-export function calculateAlignmentInfo(lines: string[]): Map<number, AlignmentData> {
+export function calculateAlignmentInfo(
+  lines: string[],
+  codeLines = maskNonCode(lines.join('\n')).split('\n')
+): Map<number, AlignmentData> {
   const alignmentInfo = new Map<number, AlignmentData>();
 
   // First pass: identify alignment groups
@@ -136,21 +140,21 @@ export function calculateAlignmentInfo(lines: string[]): Map<number, AlignmentDa
   let optionBraceDepth = 0;
 
   for (let i = 0; i < lines.length; i++) {
-    const trimmedLine = lines[i]!.trim();
+    const trimmedLine = codeLines[i]!.trim();
 
     // Track braces for depth
     const openBraces = (trimmedLine.match(/\{/g) || []).length;
     const closeBraces = (trimmedLine.match(/\}/g) || []).length;
 
     // Check if entering option block
-    if (trimmedLine.startsWith('option') && trimmedLine.includes('{')) {
+    if (/^option\b/.test(trimmedLine) && trimmedLine.includes('{')) {
       // Finish current group if any
       if (currentGroup && currentGroup.lines.length > 0) {
         groups.push(currentGroup);
       }
       currentGroup = null;
-      inOptionBlock = true;
       optionBraceDepth = openBraces - closeBraces;
+      inOptionBlock = optionBraceDepth > 0;
       depth += openBraces - closeBraces;
       continue;
     }

@@ -100,6 +100,16 @@ message Foo {
     expect(labels).toContain('Status');
   });
 
+  it.each(["import option '", 'import public "', "import 'google/"])('offers paths inside %s', line => {
+    const items = provider.getCompletions('file:///imports.proto', { line: 0, character: line.length }, line);
+    expect(items.map(item => item.label)).toContain('google/type/date.proto');
+  });
+
+  it.each(['// import "', 'import "done.proto"; ', 'option important = "'])('skips import paths after %s', line => {
+    const items = provider.getCompletions('file:///imports.proto', { line: 0, character: line.length }, line);
+    expect(items.map(item => item.label)).not.toContain('google/type/date.proto');
+  });
+
   it('offers new google imports like google/type/date.proto', () => {
     const uri = 'file:///imports.proto';
     const lineText = 'import "';

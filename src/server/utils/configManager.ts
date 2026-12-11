@@ -22,6 +22,7 @@ import type { ClangFormatProvider } from '../services/clangFormat';
 type CodeActionsProvider = import('../providers/codeActions').CodeActionsProvider;
 import { bufConfigProvider } from '../services/bufConfig';
 import { GOOGLE_WELL_KNOWN_TEST_FILE } from './constants';
+import { parsePathMapping, splitProtoPathOptions } from './protoPaths';
 
 /**
  * Map string log level to LogLevel enum
@@ -148,59 +149,6 @@ function collectWorkspaceBufIncludes(workspaceFolders: string[]): string[] {
   return Array.from(includeSet);
 }
 
-function extractProtoPathOptions(options: string[] | undefined): string[] {
-  if (!options || options.length === 0) {
-    return [];
-  }
-
-  const protoPaths: string[] = [];
-
-  for (let i = 0; i < options.length; i++) {
-    const option = options[i];
-    if (!option) {
-      continue;
-    }
-
-    // Support both --proto_path (correct) and --proto-path (common typo)
-    if (option.startsWith('--proto_path=') || option.startsWith('--proto-path=')) {
-      const prefix = option.startsWith('--proto_path=') ? '--proto_path=' : '--proto-path=';
-      protoPaths.push(option.substring(prefix.length));
-      continue;
-    }
-
-    if (option === '--proto_path' || option === '--proto-path' || option === '-I') {
-      const next = options[i + 1];
-      if (next) {
-        protoPaths.push(next);
-        i++;
-      }
-      continue;
-    }
-
-    if (option.startsWith('-I') && option.length > 2) {
-      protoPaths.push(option.substring(2));
-    }
-  }
-
-  return protoPaths;
-}
-
-function parsePathMapping(rawPath: string): { virtual: string; actual: string } | null {
-  const separatorIndex = rawPath.indexOf('=');
-  if (separatorIndex <= 0) {
-    return null;
-  }
-
-  const virtual = rawPath.slice(0, separatorIndex).trim();
-  const actual = rawPath.slice(separatorIndex + 1).trim();
-
-  if (!virtual || !actual) {
-    return null;
-  }
-
-  return { virtual, actual };
-}
-
 /**
  * Updates all providers with new settings
  * @returns Expanded include paths, protoSrcsDir, and workspace discovery ignore patterns
@@ -297,11 +245,8 @@ export function updateProvidersWithSettings(
 
   // Update analyzer with import paths (expand variables like ${workspaceFolder})
   const workspaceBufIncludes = collectWorkspaceBufIncludes(workspaceFolders);
-  const protoPathIncludes = extractProtoPathOptions(settings.protobuf.protoc?.options)
-    .map(p => p.trim())
-    .filter(Boolean);
-  const rawIncludePaths = [...workspaceBufIncludes, ...protoPathIncludes, ...(settings.protobuf.includes || [])];
-  const expandedIncludePaths = rawIncludePaths.flatMap(rawPath => {
+  const protoPathIncludes = splitProtoPathOptions(settings.protobuf.protoc?.options).paths;
+  const expandInclude = (rawPath: string) => {
     if (!rawPath?.trim()) {
       return [];
     }
@@ -313,47 +258,36 @@ export function updateProvidersWithSettings(
       const resolved = context[0] && !path.isAbsolute(actual) ? path.resolve(context[0], actual) : actual;
       return mapping ? `${mapping.virtual}=${resolved}` : resolved;
     });
-  });
+  };
+  const configuredIncludes = (settings.protobuf.includes ?? []).flatMap(expandInclude);
+  const expandedIncludePaths = [...workspaceBufIncludes, ...protoPathIncludes]
+    .flatMap(expandInclude)
+    .concat(configuredIncludes);
 
   const includePaths: string[] = [];
   const pathMappings: Array<{ virtual: string; actual: string }> = [];
   const seenPaths = new Set<string>();
   let userHasGoogleProtos = false;
 
-  for (const rawPath of expandedIncludePaths) {
-    if (!rawPath) {
-      continue;
-    }
-    const expanded = rawPath;
+  for (const expanded of expandedIncludePaths) {
     if (!expanded) {
       continue;
     }
     const mapping = parsePathMapping(expanded);
     if (mapping) {
       pathMappings.push(mapping);
-      const normalizedActual = path.normalize(mapping.actual);
-      if (!seenPaths.has(normalizedActual)) {
-        seenPaths.add(normalizedActual);
-        includePaths.push(mapping.actual);
-
-        // Check if user provides their own google protos (e.g., from nanopb)
-        if (containsGoogleProtos(mapping.actual)) {
-          userHasGoogleProtos = true;
-          logger.info(`User-supplied google protos detected in: ${mapping.actual}`);
-        }
-      }
-      continue;
     }
 
-    const normalized = path.normalize(expanded);
+    const actual = mapping?.actual ?? expanded;
+    const normalized = path.normalize(actual);
     if (!seenPaths.has(normalized)) {
       seenPaths.add(normalized);
-      includePaths.push(expanded);
+      includePaths.push(actual);
 
       // Check if user provides their own google protos (e.g., from nanopb)
-      if (containsGoogleProtos(expanded)) {
+      if (containsGoogleProtos(actual)) {
         userHasGoogleProtos = true;
-        logger.info(`User-supplied google protos detected in: ${expanded}`);
+        logger.info(`User-supplied google protos detected in: ${actual}`);
       }
     }
   }
@@ -392,7 +326,9 @@ export function updateProvidersWithSettings(
     compileOnSave: protocSettings.compileOnSave,
     compileAllPath: expandedCompileAllPath || protocSettings.compileAllPath,
     useAbsolutePath: protocSettings.useAbsolutePath,
-    options: protocSettings.options,
+    // Compiler flags take precedence. Only forward explicit project includes,
+    // never the language server's generated fallback files.
+    options: [...protocSettings.options, ...configuredIncludes.map(include => `--proto_path=${include}`)],
     excludePatterns: protocSettings.excludePatterns || [],
   });
 

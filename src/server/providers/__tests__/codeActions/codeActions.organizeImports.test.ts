@@ -22,6 +22,41 @@ describe('CodeActionsProvider Organize Imports', () => {
   });
 
   describe('Import Grouping', () => {
+    it('keeps multiline trailing comments intact and preserves CRLF when sorting', () => {
+      const last = 'import "z.proto"; /* note\r\n   continued */';
+      const first = 'import "a.proto"; // keep';
+      const uri = 'file:///test.proto';
+      const actions = codeActionsProvider.getCodeActions(
+        uri,
+        Range.create(0, 0, 3, 0),
+        { diagnostics: [], only: [CodeActionKind.SourceOrganizeImports] },
+        last + '\r\n' + first + '\r\nmessage M {}'
+      );
+      const edit = actions.find(action => action.kind === CodeActionKind.SourceOrganizeImports)?.edit?.changes?.[
+        uri
+      ]?.[0];
+      expect(edit?.newText).toBe(first + '\r\n' + last);
+      expect(edit?.range.end).toEqual({ line: 2, character: first.length });
+    });
+
+    it('sorts editions option imports without collapsing them into regular imports (#129)', () => {
+      const content = `edition = "2024";
+import "z.proto";
+import option "a.proto"; // keep
+import "a.proto";`;
+      const uri = 'file:///test.proto';
+      const actions = codeActionsProvider.getCodeActions(
+        uri,
+        Range.create(0, 0, 4, 0),
+        { diagnostics: [], only: [CodeActionKind.SourceOrganizeImports] },
+        content
+      );
+      const edit = actions.find(action => action.kind === CodeActionKind.SourceOrganizeImports)?.edit?.changes?.[
+        uri
+      ]?.[0];
+      expect(edit?.newText).toBe('import option "a.proto"; // keep\nimport "a.proto";\nimport "z.proto";');
+    });
+
     it('should group imports by category (google, third-party, local)', () => {
       const content = `syntax = "proto3";
 

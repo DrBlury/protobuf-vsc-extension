@@ -1,9 +1,31 @@
 import { ProviderRegistry } from '../../../utils';
+import { preloadGoogleWellKnownProtos } from '../../../initialization/wellKnown';
 import { GOOGLE_WELL_KNOWN_PROTOS } from '../../../utils/googleWellKnown';
 import { DiagnosticSeverity } from 'vscode-languageserver/node';
 import { DEFAULT_DIAGNOSTICS_SEVERITY_SETTINGS } from '../../diagnostics/types';
 
 describe('DiagnosticsProvider missing imports', () => {
+  it('resolves Api and the companion type definitions without a local protoc (#99)', async () => {
+    const registry = new ProviderRegistry();
+    preloadGoogleWellKnownProtos(undefined, registry.parser, registry.analyzer);
+    const uri = 'file:///workspace/test.proto';
+    const text = `syntax = "proto3";
+import "google/protobuf/api.proto";
+import "google/protobuf/type.proto";
+import "google/protobuf/source_context.proto";
+message Test {
+  google.protobuf.Api test = 1;
+  google.protobuf.Field.Kind kind = 2;
+  google.protobuf.SourceContext source = 3;
+}`;
+    const file = registry.parser.parse(text, uri);
+    registry.analyzer.updateFile(uri, file);
+    expect(await registry.diagnostics.validate(uri, file, registry, text)).toEqual([]);
+    for (const imp of file.imports) {
+      expect(registry.analyzer.resolveImportToUri(uri, imp.path)).toBe('builtin:///' + imp.path);
+    }
+  });
+
   let providers: ProviderRegistry;
 
   beforeAll(() => {

@@ -59,6 +59,8 @@ export class SemanticAnalyzer {
   private readonly missingImportResolutions = new Set<string>();
   private readonly visibleFileUrisCache = new Map<string, string[]>();
   private readonly normalizedUris = new Map<string, string>();
+  // Several editor URIs can refer to the same decoded path. Preserve workspace order.
+  private readonly filesByNormalizedUri = new Map<string, Set<string>>();
 
   // Configured import paths to search for proto files (e.g., from protobuf.includes setting)
   private importPaths: string[] = [];
@@ -154,6 +156,10 @@ export class SemanticAnalyzer {
 
     // Store file
     this.workspace.files.set(uri, file);
+    const normalized = this.normalizeUri(uri);
+    const aliases = this.filesByNormalizedUri.get(normalized) ?? new Set<string>();
+    aliases.add(uri);
+    this.filesByNormalizedUri.set(normalized, aliases);
 
     // Extract and store imports
     const importPaths = file.imports.map(i => i.path);
@@ -169,11 +175,7 @@ export class SemanticAnalyzer {
       // Ignore errors
     }
 
-    // Try to resolve imports to URIs
-    for (const importPath of importPaths) {
-      this.resolveImportPath(uri, importPath);
-    }
-
+    // Resolve imports on demand, once the other files and their roots are indexed.
     // Extract symbols
     const packageName = file.package?.name || '';
 
@@ -251,77 +253,53 @@ export class SemanticAnalyzer {
 
     const normalizedImport = importPath.replace(/\\/g, '/');
 
-    // Strategy 1.5: Virtual path mappings (e.g., module path -> local directory)
+    const resolveCandidate = (candidate: string): string | undefined => {
+      const normalized = candidate.replace(/\\/g, '/');
+      const aliases = this.filesByNormalizedUri.get('file://' + normalized);
+      let match = aliases?.values().next().value;
+      // Relative include roots may occur anywhere below a workspace folder.
+      if (!match && !path.isAbsolute(normalized)) {
+        const suffix = '/' + normalized;
+        for (const [file, uris] of this.filesByNormalizedUri) {
+          if (file.endsWith(suffix)) {
+            match = uris.values().next().value;
+            break;
+          }
+        }
+      }
+      if (match) {
+        this.workspace.importResolutions.set(cacheKey, match);
+      }
+      return match;
+    };
+
     const mappedPath = this.applyPathMappings(normalizedImport);
     if (mappedPath) {
-      const mappedUri = 'file://' + mappedPath;
-      for (const [fileUri] of this.workspace.files) {
-        const normalizedFileUri = this.normalizeUri(fileUri);
-        if (normalizedFileUri === mappedUri || normalizedFileUri.endsWith('/' + mappedPath.replace(/^\//, ''))) {
-          this.workspace.importResolutions.set(cacheKey, fileUri);
-          return fileUri;
-        }
+      const mapped = resolveCandidate(mappedPath);
+      if (mapped) {
+        return mapped;
       }
     }
 
-    // Strategy 2: Relative path from current file
     const currentPath = this.normalizeUri(currentUri).replace('file://', '');
     const currentDir = path.posix.dirname(currentPath);
-    const resolvedPath = path.posix.resolve(currentDir, normalizedImport);
-    const resolvedUri = 'file://' + resolvedPath;
-
-    for (const [fileUri] of this.workspace.files) {
-      const normalizedFileUri = this.normalizeUri(fileUri);
-      if (normalizedFileUri === resolvedUri) {
-        this.workspace.importResolutions.set(cacheKey, fileUri);
-        return fileUri;
-      }
+    const relative = resolveCandidate(path.posix.resolve(currentDir, normalizedImport));
+    if (relative) {
+      return relative;
     }
 
-    // Strategy 3: Search in configured import paths
-    for (const importRoot of this.importPaths) {
-      const searchPath = path.join(importRoot, normalizedImport).replace(/\\/g, '/');
-      const searchUri = 'file://' + searchPath;
-
-      for (const [fileUri] of this.workspace.files) {
-        const normalizedFileUri = this.normalizeUri(fileUri);
-        if (normalizedFileUri === searchUri || normalizedFileUri.endsWith(searchPath)) {
-          this.workspace.importResolutions.set(cacheKey, fileUri);
-          return fileUri;
-        }
-      }
-    }
-
-    // Strategy 4: Search in workspace roots (for buf-style imports like "domain/v1/file.proto")
+    // Preserve precedence: configured includes, the current workspace, other
+    // workspaces, then inferred proto roots. Many of these roots coincide.
     const workspaceRoots = [...this.workspaceRoots].sort((left, right) => {
       const containsCurrent = (root: string) =>
         currentPath === root || currentPath.startsWith(`${root.replace(/\/$/, '')}/`);
       return Number(containsCurrent(right)) - Number(containsCurrent(left));
     });
-    for (const workspaceRoot of workspaceRoots) {
-      const searchPath = path.join(workspaceRoot, normalizedImport).replace(/\\/g, '/');
-      const searchUri = 'file://' + searchPath;
-
-      for (const [fileUri] of this.workspace.files) {
-        const normalizedFileUri = this.normalizeUri(fileUri);
-        if (normalizedFileUri === searchUri || normalizedFileUri.endsWith('/' + searchPath)) {
-          this.workspace.importResolutions.set(cacheKey, fileUri);
-          return fileUri;
-        }
-      }
-    }
-
-    // Strategy 5: Search in detected proto roots (more specific than generic suffix match)
-    for (const protoRoot of this.protoRoots) {
-      const searchPath = path.join(protoRoot, normalizedImport).replace(/\\/g, '/');
-      const searchUri = 'file://' + searchPath;
-
-      for (const [fileUri] of this.workspace.files) {
-        const normalizedFileUri = this.normalizeUri(fileUri);
-        if (normalizedFileUri === searchUri || normalizedFileUri.endsWith('/' + searchPath)) {
-          this.workspace.importResolutions.set(cacheKey, fileUri);
-          return fileUri;
-        }
+    const roots = new Set([...this.importPaths, ...workspaceRoots, ...this.protoRoots]);
+    for (const root of roots) {
+      const resolved = resolveCandidate(path.join(root, normalizedImport));
+      if (resolved) {
+        return resolved;
       }
     }
 
@@ -382,6 +360,12 @@ export class SemanticAnalyzer {
     this.workspace.files.delete(uri);
     this.workspace.imports.delete(uri);
     this.fileProtoRoots.delete(uri);
+    const normalized = this.normalizeUri(uri);
+    const aliases = this.filesByNormalizedUri.get(normalized);
+    aliases?.delete(uri);
+    if (!aliases?.size) {
+      this.filesByNormalizedUri.delete(normalized);
+    }
     this.normalizedUris.delete(uri);
     this.clearImportResolutionCache();
     this.detectProtoRoots();

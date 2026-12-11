@@ -151,7 +151,7 @@ export class CompletionProvider {
     }
 
     // Import path completion
-    if (beforeCursor.includes('import') && beforeCursor.includes('"')) {
+    if (/(?:^|;)\s*import\s+(?:(?:weak|public|option)\s+)?(?:"[^"]*|'[^']*)$/.test(beforeCursor)) {
       return this.getImportCompletions(uri);
     }
 

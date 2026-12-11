@@ -9,6 +9,7 @@ import type { ProtoFile, MessageDefinition, SymbolInfo } from '../core/ast';
 import { BUILTIN_TYPES, PROTOBUF_KEYWORDS, SymbolKind } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
 import * as path from 'path';
+import { sourceTokens } from './sourceTokens';
 
 interface WordInfo {
   word: string;
@@ -34,6 +35,14 @@ export class DefinitionProvider {
     lineText: string,
     documentText?: string
   ): Location | Location[] | null {
+    const file = this.analyzer.getFile(uri);
+    // Use the parsed statement so modifiers, path separators, multiline imports
+    // and multiple imports on the same line all select the correct target.
+    const statement = file?.imports.find(imp => this.isPositionInRange(position, imp.range));
+    if (statement) {
+      return this.resolveImportLocation(uri, statement.path);
+    }
+
     // Extract word at position (including dots for fully qualified names)
     const wordInfo = this.getWordInfoAtPosition(lineText, position.character);
     if (!wordInfo) {
@@ -57,26 +66,14 @@ export class DefinitionProvider {
       return localSymbol.location;
     }
 
-    // Check if this is an import statement - navigate to the imported file
-    const importMatch = lineText.match(/import\s+(weak|public)?\s*"([^"]+)"/);
-    if (importMatch) {
-      const importPath = importMatch[2]!;
-      return this.resolveImportLocation(uri, importPath);
+    // When the option cannot be resolved, avoid unrelated same-name fields.
+    if (documentText && /^\s*[:{]/.test(lineText.slice(wordInfo.end))) {
+      const option = this.findEnclosingAggregateOption(documentText, position);
+      if (option) {
+        return this.resolveOptionFieldDefinition(uri, word, option);
+      }
     }
 
-    // Resolve map-style option keys using option extension type context. If
-    // the option context is present but unresolved, do not fall through to a
-    // generic symbol search because that can jump to unrelated same-name fields.
-    if (
-      documentText &&
-      this.isOptionKeyAtPosition(lineText, wordInfo) &&
-      this.findEnclosingAggregateOptionName(documentText, position)
-    ) {
-      return this.resolveOptionFieldDefinition(uri, position, lineText, wordInfo, documentText);
-    }
-
-    // Get the file and current package context
-    const file = this.analyzer.getFile(uri);
     const packageName = file?.package?.name || '';
 
     // Find the current message context (for resolving nested types)
@@ -108,31 +105,7 @@ export class DefinitionProvider {
   /**
    * Resolve aggregate option field keys (e.g., post/body in option (google.api.http) = { ... })
    */
-  private resolveOptionFieldDefinition(
-    uri: string,
-    position: Position,
-    lineText: string,
-    wordInfo: WordInfo,
-    documentText?: string
-  ): Location | null {
-    if (!documentText) {
-      return null;
-    }
-
-    if (!this.isOptionKeyAtPosition(lineText, wordInfo)) {
-      return null;
-    }
-
-    const optionName = this.findEnclosingAggregateOptionName(documentText, position);
-    if (!optionName) {
-      return null;
-    }
-
-    const parsedOption = this.parseOptionName(optionName);
-    if (!parsedOption) {
-      return null;
-    }
-
+  private resolveOptionFieldDefinition(uri: string, word: string, parsedOption: ParsedOptionName): Location | null {
     const extensionField = this.resolveOptionExtensionField(uri, parsedOption.extensionName);
     if (!extensionField) {
       return null;
@@ -147,81 +120,52 @@ export class DefinitionProvider {
       return null;
     }
 
-    const fullPath = [...parsedOption.suffixPath, wordInfo.word];
+    const fullPath = [...parsedOption.suffixPath, word];
     const fieldSymbol = this.resolveMessageFieldPath(extensionType, fullPath);
     return fieldSymbol?.location ?? null;
   }
 
-  private isOptionKeyAtPosition(lineText: string, wordInfo: WordInfo): boolean {
-    const trailing = lineText.slice(wordInfo.end).trimStart();
-    return trailing.startsWith(':');
-  }
-
-  private findEnclosingAggregateOptionName(documentText: string, position: Position): string | null {
-    const lines = documentText.split('\n');
-    if (lines.length === 0 || position.line < 0 || position.line >= lines.length) {
+  private findEnclosingAggregateOption(documentText: string, position: Position): ParsedOptionName | null {
+    const lines = documentText.split('\n', position.line + 1);
+    if (!lines[position.line]) {
       return null;
     }
-
-    let braceDepth = 0;
-    const optionStack: Array<{ name: string; depth: number }> = [];
-
-    for (let lineIndex = 0; lineIndex <= position.line; lineIndex++) {
-      const rawLine = lines[lineIndex] ?? '';
-      const line = lineIndex === position.line ? rawLine.slice(0, Math.max(0, position.character + 1)) : rawLine;
-
-      const optionMatch = this.matchAggregateOptionStart(line);
-      if (optionMatch) {
-        optionStack.push({ name: optionMatch, depth: braceDepth });
+    lines[position.line] = lines[position.line]!.slice(0, position.character);
+    const tokens = sourceTokens(lines.join('\n')).filter(token => token.kind !== 'comment');
+    const scopes: Array<ParsedOptionName | null> = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]!;
+      if (token.text === '}') {
+        scopes.pop();
+      }
+      if (token.text !== '{') {
+        continue;
       }
 
-      let inString = false;
-      let stringDelimiter = '';
-
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i]!;
-        const next = i + 1 < line.length ? line[i + 1]! : '';
-        const prev = i > 0 ? line[i - 1]! : '';
-
-        if (!inString && ch === '/' && next === '/') {
-          break;
+      const previous = tokens[i - 1]?.text;
+      if (previous === '=') {
+        // Read a possibly multiline "(extension).suffix" before the assignment.
+        let start = i - 2;
+        while (start >= 0 && /^[\w.()]+$/.test(tokens[start]!.text) && tokens[start]!.text !== '(') {
+          start--;
         }
-
-        if (inString) {
-          if (ch === stringDelimiter && prev !== '\\') {
-            inString = false;
-            stringDelimiter = '';
-          }
-          continue;
-        }
-
-        if (ch === '"' || ch === "'") {
-          inString = true;
-          stringDelimiter = ch;
-          continue;
-        }
-
-        if (ch === '{') {
-          braceDepth++;
-          continue;
-        }
-
-        if (ch === '}') {
-          braceDepth = Math.max(0, braceDepth - 1);
-          while (optionStack.length > 0 && braceDepth <= optionStack[optionStack.length - 1]!.depth) {
-            optionStack.pop();
-          }
-        }
+        const name = tokens
+          .slice(start, i - 1)
+          .map(part => part.text)
+          .join('');
+        scopes.push(this.parseOptionName(name));
+        continue;
       }
+
+      const parent = scopes.at(-1);
+      const key = previous === ':' ? tokens[i - 2]?.text : previous;
+      scopes.push(
+        parent && key && /^\w+$/.test(key)
+          ? { extensionName: parent.extensionName, suffixPath: [...parent.suffixPath, key] }
+          : null
+      );
     }
-
-    return optionStack.length > 0 ? optionStack[optionStack.length - 1]!.name : null;
-  }
-
-  private matchAggregateOptionStart(line: string): string | null {
-    const withoutComment = line.replace(/\/\/.*$/, '');
-    const match = withoutComment.match(/\boption\s+(\([^)]+\)(?:\.[A-Za-z_][A-Za-z0-9_.]*)?)\s*=\s*\{/);
-    return match?.[1]?.trim() ?? null;
+    return scopes.at(-1) ?? null;
   }
 
   private parseOptionName(optionName: string): ParsedOptionName | null {

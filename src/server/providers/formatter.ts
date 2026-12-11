@@ -19,6 +19,48 @@ import { renumberFields } from './formatter/renumber';
 // Re-export types for backwards compatibility
 export type { FormatterSettings } from './formatter/types';
 
+/** Track braces and brackets in masked code. An inline "[... = {" opens
+ * one indentation level until both delimiters have been closed. */
+class Indentation {
+  private readonly levels: number[] = [];
+  private brackets = 0;
+
+  get inFieldOptions(): boolean {
+    return this.brackets > 0;
+  }
+
+  consume(code: string): number {
+    let indent = this.levels.length;
+    let opened = 0;
+    const leadingClosers = code.match(/^[\s}\]]*/)?.[0].length ?? 0;
+    for (const match of code.matchAll(/[{}[\]]/g)) {
+      const delimiter = match[0];
+      if (delimiter === '[') {
+        this.brackets++;
+      } else if (delimiter === ']') {
+        this.brackets = Math.max(0, this.brackets - 1);
+      }
+      if (delimiter === '{' || delimiter === '[') {
+        opened++;
+      } else if (opened) {
+        opened--;
+      } else if (this.levels.length) {
+        const remaining = this.levels.pop()! - 1;
+        if (remaining > 0) {
+          this.levels.push(remaining);
+        }
+        if (match.index < leadingClosers) {
+          indent = this.levels.length;
+        }
+      }
+    }
+    if (opened) {
+      this.levels.push(opened);
+    }
+    return indent;
+  }
+}
+
 export class ProtoFormatter {
   private settings: FormatterSettings = DEFAULT_SETTINGS;
   private clangFormatEnabled: boolean = false;
@@ -152,15 +194,13 @@ export class ProtoFormatter {
     const rangeText = rangeLines.join('\n');
 
     // Determine indent level at start of range
-    let indentLevel = 0;
+    const indentation = new Indentation();
     const codeLines = maskNonCode(text).split('\n');
     for (let i = 0; i < startLine; i++) {
-      indentLevel += (codeLines[i]!.match(/\{/g) || []).length - (codeLines[i]!.match(/\}/g) || []).length;
+      indentation.consume(codeLines[i]!);
     }
-    indentLevel = Math.max(0, indentLevel);
 
-    // Format the range
-    const formatted = this.formatRangeWithIndent(rangeText, indentLevel);
+    const formatted = this.formatRangeWithIndent(rangeText, indentation);
 
     return [
       {
@@ -187,23 +227,18 @@ export class ProtoFormatter {
     // If alignment is enabled, first pass to collect alignment info
     let alignmentInfo: Map<number, AlignmentData> | undefined;
     if (this.settings.alignFields) {
-      alignmentInfo = calculateAlignmentInfo(lines);
+      alignmentInfo = calculateAlignmentInfo(lines, codeLines);
     }
 
     const formattedLines: string[] = [];
-    let indentLevel = 0;
+    const indentation = new Indentation();
     let inBlockComment = false;
-    // Track depth inside option blocks (aggregate options like CEL)
-    let optionBraceDepth = 0;
-    // Track depth inside inline field options [...] containing braces
-    let inlineOptionBraceDepth = 0;
-    // Track depth inside multi-line field options [...] without braces
-    let inlineOptionBracketDepth = 0;
-
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const trimmedLine = line.trim();
-      const codeLine = codeLines[i]!.trim();
+      const codeLine = codeLines[i]!;
+      const inFieldOptions = indentation.inFieldOptions;
+      const indentLevel = indentation.consume(codeLine);
 
       // Handle block comments
       if (inBlockComment) {
@@ -226,164 +261,13 @@ export class ProtoFormatter {
         continue;
       }
 
-      // Preserve line comments without affecting indentation state
-      if (trimmedLine.startsWith('//')) {
-        const formattedLine =
-          this.settings.alignFields && alignmentInfo
-            ? formatLineWithAlignment(trimmedLine, indentLevel, alignmentInfo.get(i), this.settings, line)
-            : formatLine(trimmedLine, indentLevel, this.settings, line);
-        formattedLines.push(formattedLine);
-        continue;
-      }
-
-      // Track multi-line option blocks
-      if (optionBraceDepth > 0) {
-        const openBraces = (codeLine.match(/\{/g) || []).length;
-        const closeBraces = (codeLine.match(/\}/g) || []).length;
-
-        // Adjust indent for closing brace
-        if (trimmedLine.startsWith('}') && indentLevel > 0) {
-          indentLevel--;
-        }
-
-        // Format option block lines with alignment if enabled (now using line-based lookup)
-        const formattedLine =
-          this.settings.alignFields && alignmentInfo
-            ? formatOptionLine(trimmedLine, indentLevel, alignmentInfo.get(i), this.settings)
-            : formatLine(trimmedLine, indentLevel, this.settings);
-        formattedLines.push(formattedLine);
-
-        // Adjust indent for opening brace
-        if (openBraces > closeBraces) {
-          indentLevel++;
-        }
-
-        optionBraceDepth += openBraces - closeBraces;
-        continue;
-      }
-
-      // Track inline field options with braces
-      if (inlineOptionBraceDepth > 0) {
-        const openBraces = (codeLine.match(/\{/g) || []).length;
-        const closeBraces = (codeLine.match(/\}/g) || []).length;
-        let remainingClose = Math.max(0, closeBraces - openBraces);
-
-        // Adjust indent for closing brace
-        if (remainingClose > 0 && trimmedLine.startsWith('}') && indentLevel > 0) {
-          const adjust = Math.min(remainingClose, indentLevel);
-          indentLevel -= adjust;
-          remainingClose -= adjust;
-        }
-
+      const alignment = alignmentInfo?.get(i);
+      if (inFieldOptions && !trimmedLine.startsWith('//')) {
         formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
-
-        // Adjust indent for opening brace
-        if (openBraces > closeBraces) {
-          indentLevel += openBraces - closeBraces;
-        } else if (remainingClose > 0 && indentLevel > 0) {
-          // Closing brace not at line start - reduce indent for subsequent lines
-          indentLevel = Math.max(0, indentLevel - remainingClose);
-        }
-
-        inlineOptionBraceDepth += openBraces - closeBraces;
-        continue;
-      }
-
-      // Track multi-line field options with brackets only (no braces)
-      if (inlineOptionBracketDepth > 0) {
-        const openBrackets = (codeLine.match(/\[/g) || []).length;
-        const closeBrackets = (codeLine.match(/\]/g) || []).length;
-        let remainingClose = Math.max(0, closeBrackets - openBrackets);
-
-        // Adjust indent for closing bracket
-        if (remainingClose > 0 && trimmedLine.startsWith(']') && indentLevel > 0) {
-          const adjust = Math.min(remainingClose, indentLevel);
-          indentLevel -= adjust;
-          remainingClose -= adjust;
-        }
-
-        formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
-
-        // Adjust indent for opening bracket
-        if (openBrackets > closeBrackets) {
-          indentLevel += openBrackets - closeBrackets;
-        } else if (remainingClose > 0 && indentLevel > 0) {
-          // Closing bracket not at line start - reduce indent for subsequent lines
-          indentLevel = Math.max(0, indentLevel - remainingClose);
-        }
-
-        inlineOptionBracketDepth += openBrackets - closeBrackets;
-        continue;
-      }
-
-      // Check if this line starts an option with an opening brace
-      if (trimmedLine.startsWith('option') && codeLine.includes('{')) {
-        const openBraces = (codeLine.match(/\{/g) || []).length;
-        const closeBraces = (codeLine.match(/\}/g) || []).length;
-        optionBraceDepth = openBraces - closeBraces;
-
-        formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
-
-        if (optionBraceDepth > 0) {
-          indentLevel++;
-        }
-        continue;
-      }
-
-      // Check if this line has inline field options with braces
-      if (codeLine.includes('[') && codeLine.includes('{')) {
-        const bracketStart = codeLine.indexOf('[');
-        const afterBracket = codeLine.slice(bracketStart);
-        const openBraces = (afterBracket.match(/\{/g) || []).length;
-        const closeBraces = (afterBracket.match(/\}/g) || []).length;
-
-        if (openBraces > closeBraces) {
-          // Multi-line inline option - preserve and track
-          inlineOptionBraceDepth = openBraces - closeBraces;
-          formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
-          indentLevel++;
-          continue;
-        }
-      }
-
-      // Check if this line has multi-line field options with brackets only (no braces inside)
-      // e.g., "int32 field = 1 [" followed by "(tag1) = true," on the next line
-      if (codeLine.includes('[') && !codeLine.includes('{')) {
-        const openBrackets = (codeLine.match(/\[/g) || []).length;
-        const closeBrackets = (codeLine.match(/\]/g) || []).length;
-
-        if (openBrackets > closeBrackets) {
-          // Multi-line bracket option - preserve and track
-          inlineOptionBracketDepth = openBrackets - closeBrackets;
-          formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
-          indentLevel++;
-          continue;
-        }
-      }
-
-      // Check for closing brace
-      const startsWithClosingBrace = trimmedLine.startsWith('}');
-      if (startsWithClosingBrace && indentLevel > 0) {
-        indentLevel--;
-      }
-
-      // Format the line with alignment if enabled (now using line-based lookup for gofmt-style grouping)
-      const formattedLine =
-        this.settings.alignFields && alignmentInfo
-          ? formatLineWithAlignment(trimmedLine, indentLevel, alignmentInfo.get(i), this.settings, line)
-          : formatLine(trimmedLine, indentLevel, this.settings, line);
-      formattedLines.push(formattedLine);
-
-      // Check for opening brace
-      const hasOpeningBrace = codeLine.includes('{') && !codeLine.includes('}');
-      const endsWithOpeningBrace = codeLine.endsWith('{');
-      if (hasOpeningBrace || endsWithOpeningBrace) {
-        indentLevel++;
-      }
-
-      // Handle single line with both braces
-      if (codeLine.includes('{') && codeLine.includes('}')) {
-        // No change to indent level
+      } else if (alignment?.isOptionBlock) {
+        formattedLines.push(formatOptionLine(trimmedLine, indentLevel, alignment, this.settings));
+      } else {
+        formattedLines.push(formatLineWithAlignment(trimmedLine, indentLevel, alignment, this.settings, line));
       }
     }
 
@@ -408,37 +292,24 @@ export class ProtoFormatter {
     return result;
   }
 
-  private formatRangeWithIndent(text: string, startIndentLevel: number): string {
+  private formatRangeWithIndent(text: string, indentation: Indentation): string {
     // Preprocess: join multi-line field declarations (unless preserveMultiLineFields is enabled)
     const preprocessedText = this.settings.preserveMultiLineFields ? text : this.joinMultiLineFieldDeclarations(text);
     const lines = splitLines(preprocessedText);
     const codeLines = maskNonCode(preprocessedText).split('\n');
     const formattedLines: string[] = [];
-    let indentLevel = startIndentLevel;
 
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index]!;
       const trimmedLine = line.trim();
-      const codeLine = codeLines[index]!.trim();
-
+      const inFieldOptions = indentation.inFieldOptions;
+      const indentLevel = indentation.consume(codeLines[index]!);
       if (trimmedLine === '') {
         formattedLines.push('');
-        continue;
-      }
-
-      if (trimmedLine.startsWith('//')) {
+      } else if (inFieldOptions && !trimmedLine.startsWith('//')) {
+        formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
+      } else {
         formattedLines.push(formatLine(trimmedLine, indentLevel, this.settings, line));
-        continue;
-      }
-
-      if (codeLine.startsWith('}') && indentLevel > 0) {
-        indentLevel--;
-      }
-
-      formattedLines.push(formatLine(trimmedLine, indentLevel, this.settings, line));
-
-      if (codeLine.includes('{') && !codeLine.includes('}')) {
-        indentLevel++;
       }
     }
 
@@ -504,7 +375,7 @@ export class ProtoFormatter {
       const trimmed = line.trim();
       const isComment = this.isCommentLine(trimmed);
 
-      if (!isComment && depth === 0 && /^(message|enum|service)\s+\w+/.test(trimmed)) {
+      if (!isComment && depth === 0 && /^(?:(?:export|local)\s+)?(message|enum|service)\s+\w+/.test(trimmed)) {
         const start = this.includeLeadingComments(lines, i);
         current = { start, end: i };
       }
@@ -614,9 +485,8 @@ export class ProtoFormatter {
 
       // Check for field-like pattern ending with '='
       // e.g., "float value =", "optional string name =", "repeated int32 ids ="
-      const isMultiLineFieldStart = /^(?:optional|required|repeated)?\s*[A-Za-z_][\w<>.,\s]*\s+[A-Za-z_]\w*\s*=$/.test(
-        lineWithoutComment
-      );
+      const isMultiLineFieldStart =
+        /^(?:(?:optional|required|repeated)\s+)?[A-Za-z_][\w<>.,\s]*\s+[A-Za-z_]\w*\s*=$/.test(lineWithoutComment);
 
       if (isMultiLineFieldStart && !trimmed.includes('//') && !trimmed.includes('/*')) {
         // Collect continuation lines until we find the semicolon
@@ -635,7 +505,7 @@ export class ProtoFormatter {
 
           // Check if this continuation line has the field number and possibly semicolon
           // Pattern: starts with a number, may have options [...], ends with semicolon
-          const continuationMatch = nextTrimmed.match(/^(\d+)\s*(.*?)(;.*)$/);
+          const continuationMatch = nextTrimmed.match(/^(0[xX][\da-fA-F]+|\d+)\b\s*(.*?)(;.*)$/);
           if (continuationMatch) {
             // Join the lines: take the first line's content and append the number + rest
             const firstLineTrimmed = line.trimEnd();

@@ -443,7 +443,32 @@ export class ToolchainManager {
       return;
     }
 
-    // Ask user for scope
+    await this.applyToolSettings(updates);
+  }
+
+  /** Switch both tools advertised by the command palette with a single scope choice. */
+  public async useToolchain(source: 'managed' | 'system'): Promise<void> {
+    const updates = ['protoc', 'buf'].map(tool => ({
+      tool,
+      source,
+      path: source === 'managed' ? this.getManagedToolPath(tool) : tool,
+    }));
+    for (const update of updates) {
+      if (source === 'managed' && !(await fileExists(update.path))) {
+        const action = await vscode.window.showWarningMessage(
+          `Managed ${update.tool} is missing. Install it before switching toolchains.`,
+          'Manage Toolchain'
+        );
+        if (action === 'Manage Toolchain') {
+          await this.manageToolchain();
+        }
+        return;
+      }
+    }
+    await this.applyToolSettings(updates);
+  }
+
+  private async applyToolSettings(updates: { tool: string; path: string; source: string }[]): Promise<void> {
     const scope = await vscode.window.showQuickPick(
       [
         {
@@ -453,7 +478,7 @@ export class ToolchainManager {
         },
         { label: 'Global', description: 'Apply to all workspaces', target: vscode.ConfigurationTarget.Global },
       ],
-      { placeHolder: 'Where should the detected tool settings be applied?' }
+      { placeHolder: 'Where should the tool settings be applied?' }
     );
 
     if (!scope) {
@@ -461,6 +486,7 @@ export class ToolchainManager {
     }
 
     // Update settings
+    const configured: string[] = [];
     for (const { tool, path: toolPath, source } of updates) {
       try {
         await vscode.workspace.getConfiguration(`protobuf.${tool}`).update('path', toolPath, scope.target);
@@ -468,53 +494,27 @@ export class ToolchainManager {
           await vscode.workspace.getConfiguration('protobuf.externalLinter').update('bufPath', toolPath, scope.target);
         }
         this.outputChannel.appendLine(`Set protobuf.${tool}.path to ${toolPath} (${source})`);
+        configured.push(`${tool} (${source})`);
       } catch (e) {
-        this.outputChannel.appendLine(
-          `Failed to update ${tool} setting: ${e instanceof Error ? e.message : String(e)}`
-        );
+        const message = `Failed to update ${tool} setting: ${e instanceof Error ? e.message : String(e)}`;
+        this.outputChannel.appendLine(message);
+        vscode.window.showErrorMessage(message);
       }
     }
 
     // Re-check tools to update status bar
     await this.checkTools();
 
-    const summary = updates.map(u => `${u.tool} (${u.source})`).join(', ');
-    vscode.window.showInformationMessage(`Configured: ${summary} (${scope.label})`);
+    if (configured.length) {
+      vscode.window.showInformationMessage(`Configured: ${configured.join(', ')} (${scope.label})`);
+    }
   }
 
   /**
    * Switch a single tool to use the system PATH version
    */
   private async useSystemTool(toolName: string): Promise<void> {
-    const scope = await vscode.window.showQuickPick(
-      [
-        {
-          label: 'Workspace',
-          description: 'Apply to current workspace only',
-          target: vscode.ConfigurationTarget.Workspace,
-        },
-        { label: 'Global', description: 'Apply to all workspaces', target: vscode.ConfigurationTarget.Global },
-      ],
-      { placeHolder: `Where should the ${toolName} setting be applied?` }
-    );
-
-    if (!scope) {
-      return;
-    }
-
-    try {
-      await vscode.workspace.getConfiguration(`protobuf.${toolName}`).update('path', toolName, scope.target);
-      if (toolName === 'buf') {
-        await vscode.workspace.getConfiguration('protobuf.externalLinter').update('bufPath', 'buf', scope.target);
-      }
-      this.outputChannel.appendLine(`Set protobuf.${toolName}.path to ${toolName} (system PATH)`);
-      vscode.window.showInformationMessage(`${toolName} configured to use system PATH (${scope.label})`);
-      await this.checkTools();
-    } catch (e) {
-      const msg = `Failed to update settings: ${e instanceof Error ? e.message : String(e)}`;
-      this.outputChannel.appendLine(msg);
-      vscode.window.showErrorMessage(msg);
-    }
+    await this.applyToolSettings([{ tool: toolName, path: toolName, source: 'system' }]);
   }
 
   /**
@@ -535,35 +535,7 @@ export class ToolchainManager {
       return;
     }
 
-    const scope = await vscode.window.showQuickPick(
-      [
-        {
-          label: 'Workspace',
-          description: 'Apply to current workspace only',
-          target: vscode.ConfigurationTarget.Workspace,
-        },
-        { label: 'Global', description: 'Apply to all workspaces', target: vscode.ConfigurationTarget.Global },
-      ],
-      { placeHolder: `Where should the ${toolName} setting be applied?` }
-    );
-
-    if (!scope) {
-      return;
-    }
-
-    try {
-      await vscode.workspace.getConfiguration(`protobuf.${toolName}`).update('path', managedPath, scope.target);
-      if (toolName === 'buf') {
-        await vscode.workspace.getConfiguration('protobuf.externalLinter').update('bufPath', managedPath, scope.target);
-      }
-      this.outputChannel.appendLine(`Set protobuf.${toolName}.path to ${managedPath}`);
-      vscode.window.showInformationMessage(`${toolName} configured to use managed version (${scope.label})`);
-      await this.checkTools();
-    } catch (e) {
-      const msg = `Failed to update settings: ${e instanceof Error ? e.message : String(e)}`;
-      this.outputChannel.appendLine(msg);
-      vscode.window.showErrorMessage(msg);
-    }
+    await this.applyToolSettings([{ tool: toolName, path: managedPath, source: 'managed' }]);
   }
 
   private async installTool(toolName: string): Promise<void> {
