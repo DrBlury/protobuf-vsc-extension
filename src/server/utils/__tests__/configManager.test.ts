@@ -422,7 +422,8 @@ describe('ConfigManager', () => {
         options: [
           '-I',
           'first',
-          '--proto_path=' + path.join(root, 'googleapis'),
+          // Variable expansion preserves the configured slash until protoc normalizes the path.
+          `--proto_path=${root}/googleapis`,
           '--proto_path=example.com/repo=' + path.join(root, 'protos'),
         ],
       })
