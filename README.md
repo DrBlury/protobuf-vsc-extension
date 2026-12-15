@@ -1,23 +1,23 @@
-# Protobuf VSC
+# ![Protobuf VSC](assets/banner.jpg)
 
 [![CI](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/DrBlury/protobuf-vsc-extension/graph/badge.svg?token=EJR1L0SBBC)](https://codecov.io/gh/DrBlury/protobuf-vsc-extension)
-[![VS Code Marketplace Version](https://img.shields.io/visual-studio-marketplace/v/DrBlury.protobuf-vsc?label=VS%20Code%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc)
 [![Open VSX Version](https://img.shields.io/open-vsx/v/DrBlury/protobuf-vsc?label=Open%20VSX)](https://open-vsx.org/extension/DrBlury/protobuf-vsc)
-[![Installs](https://img.shields.io/visual-studio-marketplace/i/DrBlury.protobuf-vsc)](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc)
 [![License](https://img.shields.io/github/license/DrBlury/protobuf-vsc-extension)](LICENSE)
 
-Protocol Buffers language support for VS Code: navigation, IntelliSense, diagnostics, formatting, compilation, linting, breaking-change checks, and schema graphs.
+**Follow a field from its definition to the services that use it.** Protobuf VSC brings Protocol Buffers navigation, completion and compatibility checks into VS Code.
 
-> **Note:** Protobuf VSC is a separate successor to the [vscode-proto3](https://marketplace.visualstudio.com/items?itemName=zxh404.vscode-proto3) extension. It has a different codebase, feature set, and maintainer.
+[Install from Marketplace](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc) · [Open VSX](https://open-vsx.org/extension/DrBlury/protobuf-vsc) · [Settings](#settings-cheat-sheet) · [Troubleshooting](#troubleshooting)
 
-**Author:** Julian Bensch ([@DrBlury](https://github.com/DrBlury))
+## Explore a schema
 
----
+| When you need to… | Try this in VS Code |
+| --- | --- |
+| Understand an unfamiliar service | Run `Protobuf: Show Schema Graph` to see how its types connect. |
+| Change a shared message | Find references before editing, then check for breaking changes. |
+| Generate code from a single file | Install `protoc` and run `Protobuf: Compile This Proto`. |
 
-**Contents:** [Quick Start](#quick-start) • [Install](#install) • [What You Get](#what-you-get) • [Common Tasks](#common-tasks) • [Settings Cheat Sheet](#settings-cheat-sheet) • [Documentation](#documentation) • [Optional Tools](#optional-tools) • [Development](#development) • [Support](#support) • [License](#license)
-
----
+Created by [Julian Bensch](https://github.com/DrBlury). Protobuf VSC is an independently maintained successor to [vscode-proto3](https://marketplace.visualstudio.com/items?itemName=zxh404.vscode-proto3).
 
 ## Quick Start
 
