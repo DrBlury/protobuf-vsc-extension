@@ -1,52 +1,55 @@
-# ![Protobuf VSC](assets/banner.jpg)
+# ![Protobuf VSC — Protocol Buffers for VS Code](assets/banner.jpg)
 
-[![CI](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/DrBlury/protobuf-vsc-extension/graph/badge.svg?token=EJR1L0SBBC)](https://codecov.io/gh/DrBlury/protobuf-vsc-extension)
-[![Open VSX Version](https://img.shields.io/open-vsx/v/DrBlury/protobuf-vsc?label=Open%20VSX)](https://open-vsx.org/extension/DrBlury/protobuf-vsc)
-[![License](https://img.shields.io/github/license/DrBlury/protobuf-vsc-extension)](LICENSE)
+<div align="center">
 
-**Follow a field from its definition to the services that use it.** Protobuf VSC brings Protocol Buffers navigation, completion and compatibility checks into VS Code.
+Jump to definitions, find references, and catch schema changes that could break clients.
 
-[Install from Marketplace](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc) · [Open VSX](https://open-vsx.org/extension/DrBlury/protobuf-vsc) · [Settings](#settings-cheat-sheet) · [Troubleshooting](#troubleshooting)
+[**Install for VS Code**](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc) &nbsp;·&nbsp; [Open VSX](https://open-vsx.org/extension/DrBlury/protobuf-vsc) &nbsp;·&nbsp; [Docs](./docs/README.md)
 
-## Explore a schema
-
-| When you need to… | Try this in VS Code |
-| --- | --- |
-| Understand an unfamiliar service | Run `Protobuf: Show Schema Graph` to see how its types connect. |
-| Change a shared message | Find references before editing, then check for breaking changes. |
-| Generate code from a single file | Install `protoc` and run `Protobuf: Compile This Proto`. |
-
-Created by [Julian Bensch](https://github.com/DrBlury). Protobuf VSC is an independently maintained successor to [vscode-proto3](https://marketplace.visualstudio.com/items?itemName=zxh404.vscode-proto3).
+</div>
 
 ## Quick Start
 
-1. Install **Protobuf VSC** from the Marketplace.
-2. Open a `.proto` or `.textproto` file; IntelliSense, diagnostics, and formatting are on (proto2 + proto3 supported).
-3. Use the Command Palette (`Cmd/Ctrl+Shift+P`) and run `Protobuf: Compile This Proto` or `Protobuf: Show Schema Graph`.
-4. Install `protoc` (and optional tools below) if you need compilation/linting.
-5. Add a minimal config if you want import resolution and compilation output:
+1. In VS Code, open **Extensions** and install **Protobuf VSC** by DrBlury.
+2. Open a `.proto` or `.textproto` file. Both proto2 and proto3 are supported.
+3. In a `.proto` file, right-click a message type and choose **Go to Definition** or **Find All References**.
+
+### Explore a schema
+
+Open the Command Palette with <kbd>Cmd+Shift+P</kbd> on macOS or <kbd>Ctrl+Shift+P</kbd> on Windows and Linux.
+
+| Task                                                    | Command                               |
+| ------------------------------------------------------- | ------------------------------------- |
+| See how messages and services connect                    | `Protobuf: Show Schema Graph`          |
+| Compare your schema with a Git revision or file          | `Protobuf: Check for Breaking Changes` |
+| Compile the active file with [`protoc`](#optional-tools) | `Protobuf: Compile This Proto`         |
+
+### Configure imports and compilation
+
+Add your import directories to `protobuf.includes` in `.vscode/settings.json`. If you also use `protoc`, set the output options for your language.
 
 ```jsonc
-// .vscode/settings.json
 {
-  // Import paths for IntelliSense and diagnostics (recommended)
   "protobuf.includes": ["${workspaceFolder}/path/to/protos"],
-  // Protoc compilation settings
+
+  // Optional Go output
   "protobuf.protoc.path": "protoc",
-  "protobuf.protoc.options": ["--proto_path=${workspaceFolder}", "--go_out=${workspaceFolder}/gen/go"],
+  "protobuf.protoc.options": [
+    "--proto_path=${workspaceFolder}",
+    "--go_out=${workspaceFolder}/gen/go",
+  ],
 }
 ```
 
-> **Note:** Use `protobuf.includes` for configuring import paths. The extension also extracts `--proto_path` from `protobuf.protoc.options` as a fallback, but `protobuf.includes` is preferred for better IntelliSense and diagnostics support.
-
-If you use Go-style module imports, you can map a virtual prefix to a local directory using `virtual=path` entries:
+The extension also reads `--proto_path` from `protobuf.protoc.options` as a fallback. For Go-style module imports, map a virtual prefix to a local directory with `virtual=path`.
 
 ```jsonc
 {
   "protobuf.includes": ["example.com/org/my-project=${workspaceFolder}"],
 }
 ```
+
+See the [settings cheat sheet](#settings-cheat-sheet) for more examples or [troubleshooting](#troubleshooting) if imports still fail.
 
 ---
 
@@ -197,6 +200,11 @@ See the [Documentation Index](./docs/README.md) for all documentation topics.
 
 ## Development
 
+[![CI](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/DrBlury/protobuf-vsc-extension/graph/badge.svg?token=EJR1L0SBBC)](https://codecov.io/gh/DrBlury/protobuf-vsc-extension)
+[![Open VSX Version](https://img.shields.io/open-vsx/v/DrBlury/protobuf-vsc?label=Open%20VSX)](https://open-vsx.org/extension/DrBlury/protobuf-vsc)
+[![License](https://img.shields.io/github/license/DrBlury/protobuf-vsc-extension)](LICENSE)
+
 Requirements: Node.js 20+, npm 9+, VS Code 1.109+.
 
 - Install deps: `npm install`
@@ -213,6 +221,8 @@ For sample files, see `examples/` and `resources/google-protos/`.
 ---
 
 ## Support
+
+Created by [Julian Bensch](https://github.com/DrBlury). Protobuf VSC is an independently maintained successor to [vscode-proto3](https://marketplace.visualstudio.com/items?itemName=zxh404.vscode-proto3).
 
 - Report bugs or request features: [GitHub Issues](https://github.com/DrBlury/protobuf-vsc-extension/issues)
 - Discussions: [GitHub Discussions](https://github.com/DrBlury/protobuf-vsc-extension/discussions)
