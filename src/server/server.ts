@@ -1090,26 +1090,14 @@ connection.onRequest(REQUEST_METHODS.GET_AVAILABLE_LINT_RULES, async () => {
 connection.onRequest(REQUEST_METHODS.CHECK_BREAKING_CHANGES, async (params: { uri: string }) => {
   const document = documents.get(params.uri);
   if (!document) {
-    return [];
+    return { status: 'unavailable', reason: 'Open the schema in the editor and try again.' };
   }
-
-  const filePath = URI.parse(params.uri).fsPath;
-  const currentFile = providers.parser.parse(document.getText(), params.uri);
-
-  // Get baseline content from git
-  const baselineContent = await providers.breaking.getBaseline(filePath);
-  let baselineFile: ProtoFile | null = null;
-
-  if (baselineContent) {
-    try {
-      baselineFile = providers.parser.parse(baselineContent, params.uri);
-    } catch {
-      // Baseline file might not be valid proto
-    }
+  const version = document.version;
+  const result = await providers.breaking.review(params.uri, document.getText(), providers.parser);
+  if (documents.get(params.uri) !== document || document.version !== version) {
+    return { status: 'unavailable', reason: 'The schema changed during comparison. Run the check again.' };
   }
-
-  const changes = providers.breaking.detectBreakingChanges(currentFile, baselineFile);
-  return { changes };
+  return result;
 });
 
 // Helper to collect options from AST

@@ -6,82 +6,14 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
-import { spawn } from 'child_process';
+import { probeToolVersion } from './toolVersion';
 import { fileExists } from '../utils/fsUtils';
-// Note: We still need Node.js fs for low-level shebang reading (only reads first 256 bytes)
-// which VS Code's abstract filesystem doesn't support efficiently
-import * as fs from 'fs';
+export { needsShellExecution } from './toolVersion';
 
 export interface DetectedTool {
   name: string;
   path: string;
   version: string;
-}
-
-/**
- * Known script file extensions that require shell execution
- */
-const SCRIPT_EXTENSIONS = new Set(['.sh', '.bash', '.zsh', '.bat', '.cmd', '.ps1', '.py']);
-
-/**
- * Check if a command path looks like a script file based on extension.
- * Scripts need shell: true to execute properly.
- */
-function isScriptByExtension(commandPath: string): boolean {
-  const ext = path.extname(commandPath).toLowerCase();
-  return SCRIPT_EXTENSIONS.has(ext);
-}
-
-/**
- * Check if a file is a script by reading its shebang line.
- * Returns true if the file starts with #! (indicating a script interpreter).
- * This handles extensionless scripts like nanopb's protoc wrapper.
- */
-function hasShebang(filePath: string): boolean {
-  try {
-    // Only check files that exist and are accessible
-    if (!fs.existsSync(filePath)) {
-      return false;
-    }
-
-    const fd = fs.openSync(filePath, 'r');
-    const buffer = Buffer.alloc(256);
-    const bytesRead = fs.readSync(fd, buffer, 0, 256, 0);
-    fs.closeSync(fd);
-
-    if (bytesRead < 2) {
-      return false;
-    }
-
-    // Check for shebang (#!)
-    const header = buffer.toString('utf-8', 0, bytesRead);
-    return header.startsWith('#!');
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Determine if a command should be run with shell: true.
- * This handles script files (by extension or shebang) that need shell execution.
- */
-export function needsShellExecution(commandPath: string): boolean {
-  // Quick check by extension first (avoids file I/O)
-  if (isScriptByExtension(commandPath)) {
-    return true;
-  }
-
-  // For extensionless files or unknown extensions, check for shebang
-  const ext = path.extname(commandPath).toLowerCase();
-  if (ext === '' || !SCRIPT_EXTENSIONS.has(ext)) {
-    // Only check shebang for absolute paths or paths with separators
-    // (not bare command names that rely on PATH lookup)
-    if (path.isAbsolute(commandPath) || commandPath.includes(path.sep) || commandPath.includes('/')) {
-      return hasShebang(commandPath);
-    }
-  }
-
-  return false;
 }
 
 export interface DetectionResult {
@@ -169,11 +101,11 @@ export class AutoDetector {
     this.outputChannel.appendLine('Auto-detecting protobuf tools...');
 
     const [buf, protolint, apiLinter, protoc, clangFormat] = await Promise.all([
-      this.detectTool('buf', '--version'),
-      this.detectTool('protolint', '--version'),
-      this.detectTool('api-linter', '--version'),
-      this.detectTool('protoc', '--version'),
-      this.detectTool('clang-format', '--version'),
+      this.detectTool('buf'),
+      this.detectTool('protolint'),
+      this.detectTool('api-linter'),
+      this.detectTool('protoc'),
+      this.detectTool('clang-format'),
     ]);
 
     // Check for config files in workspace
@@ -268,14 +200,14 @@ export class AutoDetector {
   /**
    * Detect a single tool
    */
-  private async detectTool(name: string, versionFlag: string): Promise<DetectedTool | undefined> {
+  private async detectTool(name: string): Promise<DetectedTool | undefined> {
     const ext = os.platform() === 'win32' ? '.exe' : '';
     const binaryName = name + ext;
 
     // 1. Check managed version (installed by extension)
     const managedPath = path.join(this.globalStoragePath, 'bin', binaryName);
     if (await fileExists(managedPath)) {
-      const version = await this.getVersion(managedPath, versionFlag);
+      const version = await probeToolVersion(managedPath);
       if (version) {
         return { name, path: managedPath, version };
       }
@@ -285,7 +217,7 @@ export class AutoDetector {
     for (const dir of getCommonPaths()) {
       const fullPath = path.join(dir, binaryName);
       if (await fileExists(fullPath)) {
-        const version = await this.getVersion(fullPath, versionFlag);
+        const version = await probeToolVersion(fullPath);
         if (version) {
           return { name, path: fullPath, version };
         }
@@ -293,66 +225,12 @@ export class AutoDetector {
     }
 
     // 3. Try the command directly (relies on shell PATH)
-    const version = await this.getVersion(name, versionFlag);
+    const version = await probeToolVersion(name);
     if (version) {
       return { name, path: name, version };
     }
 
     return undefined;
-  }
-
-  /**
-   * Get version string from a tool.
-   * Auto-detects script files (by extension or shebang) and uses shell execution for them.
-   */
-  private async getVersion(cmd: string, flag: string): Promise<string | undefined> {
-    return new Promise(resolve => {
-      // Check if this command is a script that needs shell execution
-      const useShell = os.platform() === 'win32' && needsShellExecution(cmd);
-
-      const proc = spawn(cmd, [flag], { timeout: 5000, shell: useShell });
-      let output = '';
-      let errorOutput = '';
-
-      proc.stdout?.on('data', (data: Buffer) => (output += data.toString('utf8')));
-      proc.stderr?.on('data', (data: Buffer) => (errorOutput += data.toString('utf8')));
-
-      proc.on('close', code => {
-        if (code === 0) {
-          resolve((output || errorOutput).trim().split('\n')[0]);
-        } else {
-          resolve(undefined);
-        }
-      });
-
-      proc.on('error', () => {
-        // If we didn't use shell and cmd is a simple command name (no path separators),
-        // fallback to shell to pick up PATH from shell configuration
-        // GUI apps on macOS/Linux don't inherit shell PATH
-        // Don't use shell fallback for full paths as they may contain spaces
-        const isSimpleCommand = !cmd.includes(path.sep) && !cmd.includes('/');
-        if (!useShell && isSimpleCommand) {
-          const procWithShell = spawn(cmd, [flag], { timeout: 5000, shell: true });
-          let shellOutput = '';
-          let shellErrorOutput = '';
-
-          procWithShell.stdout?.on('data', (data: Buffer) => (shellOutput += data.toString('utf8')));
-          procWithShell.stderr?.on('data', (data: Buffer) => (shellErrorOutput += data.toString('utf8')));
-
-          procWithShell.on('close', code => {
-            if (code === 0) {
-              resolve((shellOutput || shellErrorOutput).trim().split('\n')[0]);
-            } else {
-              resolve(undefined);
-            }
-          });
-
-          procWithShell.on('error', () => resolve(undefined));
-        } else {
-          resolve(undefined);
-        }
-      });
-    });
   }
 
   /**

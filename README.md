@@ -1,256 +1,150 @@
-# ![Protobuf VSC — Protocol Buffers for VS Code](assets/banner.jpg)
+# ![Protobuf VSC · Protocol Buffers for VS Code](assets/banner.png)
 
-<div align="center">
+**See which RPC uses a field before you change it.** Protobuf VSC brings definitions, references, diagnostics, formatting and schema review into VS Code. Open a `.proto` file to navigate the schema or a `.textproto` file to work with message data.
 
-Jump to definitions, find references, and catch schema changes that could break clients.
+[Install for VS Code](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc) · [Open VSX](https://open-vsx.org/extension/DrBlury/protobuf-vsc) · [Schema graph](docs/schema-graph.md) · [Settings](docs/settings.md) · [Development](CONTRIBUTING.md) · [Brand kit](assets/brand/README.md)
 
-[**Install for VS Code**](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc) &nbsp;·&nbsp; [Open VSX](https://open-vsx.org/extension/DrBlury/protobuf-vsc) &nbsp;·&nbsp; [Docs](./docs/README.md)
-
-</div>
+[![CI](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/DrBlury/protobuf-vsc-extension)](LICENSE)
 
 ## Quick Start
 
-1. In VS Code, open **Extensions** and install **Protobuf VSC** by DrBlury.
-2. Open a `.proto` or `.textproto` file. Both proto2 and proto3 are supported.
-3. In a `.proto` file, right-click a message type and choose **Go to Definition** or **Find All References**.
+1. Install **Protobuf VSC** by DrBlury. Open a folder containing your schemas.
+2. Open a message field. Use **Go to Definition** on its type or **Find All References** on the declaration.
+3. Run **Protobuf: Show Schema Graph** from the Command Palette. Select **File + imports** for the active schema or **Workspace** for indexed files.
 
-### Explore a schema
+This guide describes the source on `main`. Installed releases can differ. To try the graph inspector, reviewed renumbering and baseline checks shown here, [run the source version](#development).
 
-Open the Command Palette with <kbd>Cmd+Shift+P</kbd> on macOS or <kbd>Ctrl+Shift+P</kbd> on Windows and Linux.
+## Follow a shipment
 
-| Task                                                    | Command                               |
-| ------------------------------------------------------- | ------------------------------------- |
-| See how messages and services connect                    | `Protobuf: Show Schema Graph`          |
-| Compare your schema with a Git revision or file          | `Protobuf: Check for Breaking Changes` |
-| Compile the active file with [`protoc`](#optional-tools) | `Protobuf: Compile This Proto`         |
+A developer needs to change `Parcel.weight_grams`. Which RPCs and message types should the team review? Open [fulfillment.proto](examples/schema-graph/fulfillment.proto) and trace the types in the graph.
 
-### Configure imports and compilation
+[![Schema graph of ShippingService, its RPCs, six messages and one enum. Shipment is selected with a field inspector on the right.](assets/schema-graph.png)](docs/schema-graph.md)
 
-Add your import directories to `protobuf.includes` in `.vscode/settings.json`. If you also use `protoc`, set the output options for your language.
+- Search for `TrackShipment` and inspect the streaming response. Select the method to jump to its declaration.
+- Choose **Trace path**, then **ShippingService** and **Parcel**. The graph highlights a shortest directed path. Inspect **Shipment** to find its `parcels` field and incoming references.
+- Use **Export** for a vector SVG, PNG or single-page PDF. The export includes the filtered diagram beyond the visible pane. Review names and labels before sharing.
 
-```jsonc
-{
-  "protobuf.includes": ["${workspaceFolder}/path/to/protos"],
+Narrow editors open a searchable symbol list. Press `/` to search, `Space` to inspect and `Enter` to open a definition. [Layouts, filters and keyboard shortcuts](docs/schema-graph.md)
 
-  // Optional Go output
-  "protobuf.protoc.path": "protoc",
-  "protobuf.protoc.options": [
-    "--proto_path=${workspaceFolder}",
-    "--go_out=${workspaceFolder}/gen/go",
-  ],
-}
-```
+## Review a schema change
 
-The extension also reads `--proto_path` from `protobuf.protoc.options` as a fallback. For Go-style module imports, map a virtual prefix to a local directory with `virtual=path`.
+In a tracked file, run **Protobuf: Check for Breaking Changes**. The command compares the open editor with a Git revision or another file. Select **Review locations** to jump to a finding. If the baseline cannot be loaded, the command explains what prevented comparison.
 
 ```jsonc
 {
-  "protobuf.includes": ["example.com/org/my-project=${workspaceFolder}"],
+  "protobuf.breaking.againstStrategy": "git",
+  "protobuf.breaking.againstGitRef": "origin/main"
 }
 ```
 
-See the [settings cheat sheet](#settings-cheat-sheet) for more examples or [troubleshooting](#troubleshooting) if imports still fail.
+Choose a ref present in your local repository. The command checks a single file. Keep your compiler, downstream tests and repository compatibility checks in CI. [Rules and limitations](docs/breaking-changes.md)
 
----
+### Renumber a draft
+
+**Keep published field and enum numbers stable.** While designing an unpublished schema, place the cursor inside a nested message and run **Protobuf: Renumber Fields in Message**. Check the enclosing name, old and new numbers and source lines. **Review changes** opens the proposed edits without applying them. Run the command again and choose **Apply changes** when ready.
+
+[![Delivery.Item skips reserved tags 1 and 3. Its fields move to 2 and 4 while Checkout.Item keeps tag 13.](assets/renumber.png)](docs/code-actions.md)
+
+The [nested-message regression test](src/server/providers/__tests__/renumber.safety.test.ts) covers this exact example. The separate `protobuf.renumber.onFormat` setting defaults to `false`. Enabling it allows automatic changes without the interactive review.
 
 ## Install
 
-- Marketplace: `ext install DrBlury.protobuf-vsc` or search "Protobuf VSC" in Extensions.
-- From source: `git clone`, `npm install`, `npm run compile`, then press `F5` to launch the Extension Development Host.
+Search for `DrBlury.protobuf-vsc` in Extensions or use VS Code’s command-line launcher.
 
----
+```sh
+code --install-extension DrBlury.protobuf-vsc
+```
 
 ## What You Get
 
-- **Navigation and IntelliSense**: definitions, references, workspace symbols, import completion, auto-imports, fuzzy search
-- **Diagnostics**: validation for syntax, imports, duplicate names/tags, reserved ranges, undefined types, edition rules, and circular dependencies; optional style and cleanup checks
-- **Code Lens**: Reference counts and metadata above symbols
-- **Document Links**: Clickable import paths for quick navigation
-- **Hover Information**: symbol details, definitions, documentation, and reference counts
-- **Code Actions**: quick fixes, organize imports, proto3 conversion, and renumbering
-- **Completions**: type-based field name suggestions, import paths, keywords, options, and context-aware completions
-- **CEL / Protovalidate Support**: completions for buf.validate CEL expressions, field references, and CEL functions
-- **Formatting**: Built-in formatter with field alignment, `clang-format`, or `buf format`. Supports format on save and format selection
-- **Compilation**: Run protoc per file or all files, with custom options and variables
-- **Linting**: Buf or Protolint integration on demand or on save
-- **Breaking-change Detection**: Compare against a git ref or file baseline
-- **Schema Graph**: Interactive view of message/enum relationships
-- **Buf Configuration**: detection of `buf.yaml`, `buf.yml`, `buf.work.yaml`, and `buf.work.yml` roots for import resolution
-- **Templates**: Pre-built templates for common proto patterns
-- **Refactoring**: Rename, renumber fields/enums, quick fixes for imports and naming
-- **Toolchain Management**: Install and manage protoc/buf directly from VS Code
-- **Auto-Detection**: detect installed tools (`buf`, `protolint`, `protoc`) and suggest configuration
-- **Dependency Suggestions**: Suggest adding BSR modules to buf.yaml when external imports are detected
-
-See the [Feature Reference](./docs/FEATURES.md) for a structured list of supported features.
-
----
+| Work | Start here |
+| --- | --- |
+| Understand a schema | [Hover documentation](docs/hover.md), [reference counts](docs/code-lens.md), [import links](docs/document-links.md) and [symbol search](docs/symbol-search.md) |
+| Write and validate | [Completions](docs/completions.md), [diagnostics](docs/diagnostics.md), [code actions](docs/code-actions.md) and [snippets](docs/snippets.md) |
+| Review changes | [Interactive graph](docs/schema-graph.md), [Git diff](docs/schema-diff.md) and [baseline comparison](docs/breaking-changes.md) |
+| Work with services | [gRPC tools](docs/grpc.md), [code generation](docs/codegen.md) and the [beta request playground](docs/playground.md) |
 
 ## Common Tasks
 
-- Format current file: `Protobuf: Format Document`.
-- Compile current file: `Protobuf: Compile This Proto`; compile all: `Protobuf: Compile All Protos`.
-- Check for breaking changes: `Protobuf: Check for Breaking Changes` (configure baseline in settings).
-- Run lint: `Protobuf: Run External Linter` (Buf/Protolint).
-- View schema: `Protobuf: Show Schema Graph`.
-- Renumber: `Protobuf: Renumber Fields/Enums` commands from palette or editor menu.
+### Commands (Palette)
 
----
+Open the Command Palette with `Cmd+Shift+P` on macOS or `Ctrl+Shift+P` on Windows and Linux.
 
-## Commands (Palette)
-
-| Command                                        | What it does                                                         |
-| ---------------------------------------------- | -------------------------------------------------------------------- |
-| `Protobuf: Compile This Proto`                 | Runs `protoc` on the active file using configured options/variables. |
-| `Protobuf: Compile All Protos`                 | Compiles every proto in the workspace.                               |
-| `Protobuf: Check for Breaking Changes`         | Compares current schema to a configured git ref or file.             |
-| `Protobuf: Show Schema Graph`                  | Opens an interactive graph of messages/enums and their relations.    |
-| `Protobuf: Renumber Fields/Enums`              | Rewrites tag numbers to close gaps or reorder.                       |
-| `Protobuf: Format Document`                    | Formats current proto via built-in or `clang-format`.                |
-| `Protobuf: Run External Linter`                | Runs Buf or Protolint with configured options.                       |
-| `Protobuf: Go to Definition / Find References` | Standard navigation for symbols and imports.                         |
-
----
+| Command | Scope |
+| --- | --- |
+| `Protobuf: Organize Imports` | Sort and group imports in the active file |
+| `Protobuf: Format Document` | Format the open document |
+| `Protobuf: Diff Schema with Git Ref` | Inspect the text diff against a revision |
+| `Protobuf: Renumber Fields from Cursor` | Review changes from the current field in its message |
+| `Protobuf: Renumber Enum Values` | Review one enum |
+| `Protobuf: Renumber All Fields in Document` | Review messages and enums, including nested types |
+| `Protobuf: Compile This Proto` | Run the configured compiler on the active file |
+| `Protobuf: Compile All Protos` | Compile the workspace schema set |
+| `Protobuf: Run External Linter` | Run the configured linter |
 
 ## Settings Cheat Sheet
 
-Search for "protobuf" in VS Code settings. Common options:
-
-| Setting                                                | Purpose                                                                                                                                                                                                                                                          | Default    |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| `protobuf.formatter.enabled`                           | Enable built-in formatter and automatic semicolon fixes                                                                                                                                                                                                          | `true`     |
-| `protobuf.formatter.insertEmptyLineBetweenDefinitions` | Ensure a single blank line between top-level messages/enums/services                                                                                                                                                                                             | `true`     |
-| `protobuf.formatter.maxEmptyLines`                     | Collapse consecutive blank lines down to this limit                                                                                                                                                                                                              | `1`        |
-| `protobuf.formatOnSave`                                | Format on save (overrides VS Code's `editor.formatOnSave` just for `.proto`/`.textproto`). When `editor.formatOnSaveMode` is set to `modifications`, the extension defers to VS Code and will not run its own formatter while `editor.formatOnSave` is disabled. | `false`    |
-| `protobuf.protoc.path`                                 | Path to `protoc`                                                                                                                                                                                                                                                 | `"protoc"` |
-| `protobuf.protoc.options`                              | Extra `protoc` args                                                                                                                                                                                                                                              | `[]`       |
-| `protobuf.protoc.compileOnSave`                        | Compile on save                                                                                                                                                                                                                                                  | `false`    |
-| `protobuf.breaking.enabled`                            | Turn on breaking-change checks                                                                                                                                                                                                                                   | `false`    |
-| `protobuf.breaking.againstGitRef`                      | Git ref baseline                                                                                                                                                                                                                                                 | `"HEAD~1"` |
-| `protobuf.externalLinter.linter`                       | `buf`, `protolint`, `api-linter`                                                                                                                                                                                                                                 | `"none"`   |
-| `protobuf.clangFormat.enabled`                         | Use `clang-format`                                                                                                                                                                                                                                               | `false`    |
-| `protobuf.clangFormat.style`                           | `clang-format` style (`"file"` reads `.clang-format`)                                                                                                                                                                                                            | `"file"`   |
-
-Example workspace settings (popular defaults):
+Add project choices to `.vscode/settings.json`. Adjust the import directory to match your layout.
 
 ```jsonc
-// .vscode/settings.json
 {
-  // Formatting
+  "protobuf.includes": ["${workspaceFolder}/protos"],
   "protobuf.formatOnSave": true,
   "protobuf.formatter.alignFields": true,
-
-  // Import search paths
-  "protobuf.includes": ["${workspaceFolder}/protos"],
-
-  // Protoc tool and outputs
-  "protobuf.protoc.path": "protoc",
-  "protobuf.protoc.options": [
-    "--proto_path=${workspaceFolder}",
-    "--go_out=${workspaceFolder}/gen/go",
-    "--go_opt=paths=source_relative",
-  ],
-
-  // Linting (Buf) on save
-  "protobuf.externalLinter.enabled": true,
-  "protobuf.externalLinter.linter": "buf",
-  "protobuf.externalLinter.runOnSave": true,
-
-  // IntelliSense/hover polish
-  "protobuf.completion.autoImport": true,
-  "protobuf.hover.showDocumentation": true,
+  "protobuf.renumber.onFormat": false
 }
 ```
 
----
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `protobuf.includes` | `[]` | Add import roots or virtual prefixes |
+| `protobuf.parser` | `"tree-sitter"` | Select the language parser |
+| `protobuf.formatOnSave` | `false` | Enable the extension’s save-time formatter |
+| `protobuf.completion.autoImport` | `true` | Add imports for supported completions |
+| `protobuf.externalLinter.enabled` | `false` | Enable the selected external linter |
+| `protobuf.breaking.againstGitRef` | `"HEAD~1"` | Select a baseline revision |
 
-## Documentation
-
-Documentation is available in the [`docs/`](./docs/) folder:
-
-### Core Features
-
-- [Diagnostics](./docs/diagnostics.md) - Validation and error checking
-- [Code Lens](./docs/code-lens.md) - Reference counts and metadata display
-- [Document Links](./docs/document-links.md) - Clickable import paths
-- [Hover Information](./docs/hover.md) - Symbol information on hover
-- [Code Actions](./docs/code-actions.md) - Quick fixes and refactoring
-- [Completions](./docs/completions.md) - IntelliSense suggestions
-- [Symbol Search](./docs/symbol-search.md) - Fuzzy workspace symbol search
-
-### Advanced Features
-
-- [Buf.yaml Support](./docs/buf-config.md) - Integration with Buf configuration
-- [Templates](./docs/templates.md) - Proto file templates
-- [Settings Reference](./docs/settings.md) - Complete settings documentation
-
-See the [Documentation Index](./docs/README.md) for all documentation topics.
-
----
+[All settings and defaults](docs/settings.md) · [Project examples](docs/configuration-examples.md) · [Buf roots](docs/buf-config.md)
 
 ## Optional Tools
 
-- `protoc` for compilation: `brew install protobuf` (macOS) or download from releases.
-- Buf: `brew install bufbuild/buf/buf` or `npm install -g @bufbuild/buf`.
-- Protolint: `brew install protolint` or `go install github.com/yoheimuta/protolint/cmd/protolint@latest`.
-- Google API Linter: `go install github.com/googleapis/api-linter/cmd/api-linter@latest` (for AIP compliance).
-- `clang-format`: `brew install clang-format` (or via LLVM on Windows/Linux).
+Basic navigation and the built-in formatter work without an external compiler. Use [toolchain management](docs/toolchain.md) for supported tools or configure the paths to existing installations.
 
----
+- **Compilation** uses `protoc`. Language output may also require plugins. For Go, make `protoc-gen-go` available and create your output directory first.
+- **Formatting** can use `clang-format` or `buf format` when configured.
+- **Linting** can use Buf, Protolint or Google API Linter.
+- **gRPC requests** use `grpcurl`. Enable `protobuf.enableBetaFeatures` and reload to try the request playground. Sending a request can change a running service.
 
 ## Development
 
-[![CI](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml/badge.svg)](https://github.com/DrBlury/protobuf-vsc-extension/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/DrBlury/protobuf-vsc-extension/graph/badge.svg?token=EJR1L0SBBC)](https://codecov.io/gh/DrBlury/protobuf-vsc-extension)
-[![Open VSX Version](https://img.shields.io/open-vsx/v/DrBlury/protobuf-vsc?label=Open%20VSX)](https://open-vsx.org/extension/DrBlury/protobuf-vsc)
-[![License](https://img.shields.io/github/license/DrBlury/protobuf-vsc-extension)](LICENSE)
+Use Node.js 24, VS Code 1.109 or newer, and Emscripten or a running Docker engine for the WebAssembly build.
 
-Requirements: Node.js 20+, npm 9+, VS Code 1.109+.
+```sh
+git clone https://github.com/DrBlury/protobuf-vsc-extension.git
+cd protobuf-vsc-extension
+npm ci
+npm run build
+npm run test:docs
+```
 
-- Install deps: `npm install`
-- Lint: `npm run lint`
-- Type-check: `npm run type-check`
-- Build: `npm run build`
-- Package: `npm run package`
-- Test: `npm run test`
-- Pre-commit hooks: `pre-commit run --all-files` (requires `pip install pre-commit`)
-- Debug: open in VS Code and press `F5` to launch the Extension Development Host.
-
-For sample files, see `examples/` and `resources/google-protos/`.
-
----
-
-## Support
-
-Created by [Julian Bensch](https://github.com/DrBlury). Protobuf VSC is an independently maintained successor to [vscode-proto3](https://marketplace.visualstudio.com/items?itemName=zxh404.vscode-proto3).
-
-- Report bugs or request features: [GitHub Issues](https://github.com/DrBlury/protobuf-vsc-extension/issues)
-- Discussions: [GitHub Discussions](https://github.com/DrBlury/protobuf-vsc-extension/discussions)
-- Marketplace page: [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=DrBlury.protobuf-vsc)
+Open the repository in VS Code. Choose **Run Extension** and press `F5`. The development host loads the bundled extension from `dist`. [Build, test and package locally](CONTRIBUTING.md)
 
 ## Troubleshooting
 
-- `protoc: command not found`: install `protoc` and ensure it is on PATH, or set `protobuf.protoc.path` to the absolute binary path.
-- Buf/Protolint not found: install the tool and restart VS Code so the PATH is picked up.
-- Imports unresolved: confirm `--proto_path` covers your source roots; you can set multiple entries in `protobuf.protoc.options`.
-- Formatting issues: set `protobuf.clangFormat.enabled` when you want to delegate formatting to your local `clang-format` config.
+- For unresolved imports, check `protobuf.includes` and the configured [Buf workspace](docs/buf-config.md). Open the folder containing the source roots.
+- If compilation fails, check `protobuf.protoc.path` and the active output plugins. Use **Protobuf: Detect and Configure Tools** to inspect installed tools.
+- For a missing schema graph link, check the import and symbol diagnostics, then use **Refresh**. A symbol with no incoming references in the loaded scope may still have external consumers.
+- If a comparison is skipped, check whether the active file existed at the chosen ref or configure a separate baseline file.
 
----
+## Documentation
 
-## Contributing
+[Documentation index](docs/README.md) · [Feature reference](docs/FEATURES.md) · [Parser internals](docs/tree-sitter.md) · [Contributing](CONTRIBUTING.md)
 
-Open an issue before starting large changes. This keeps fixes aligned with the extension architecture and avoids duplicate work.
+## Support
 
-Use the provided issue template and include:
-
-- A clear description of the problem or feature
-- Reproduction steps (for bugs)
-- Expected vs actual behavior
-- Test cases or examples
-- Relevant configuration, logs, or screenshots
-
----
+Maintained by [Julian Bensch](https://github.com/DrBlury). [Report a bug](https://github.com/DrBlury/protobuf-vsc-extension/issues) with a minimal schema, your extension version and the command you used. Remove private identifiers and credentials first.
 
 ## License
 
-MIT License © 2025 Julian Bensch. See `LICENSE` for details.
+[MIT](LICENSE)

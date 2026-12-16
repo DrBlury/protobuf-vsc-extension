@@ -18,6 +18,38 @@ import type {
 import { MAX_FIELD_NUMBER } from '../core/ast';
 import type { IProtoParser } from '../core/parserFactory';
 import { FIELD_NUMBER } from '../utils/constants';
+import { maskNonCode } from './sourceTokens';
+
+type RenumberTarget =
+  { kind: 'message'; name: string; node: MessageDefinition } | { kind: 'enum'; name: string; node: EnumDefinition };
+
+// The command picker and cursor requests use paths relative to the file,
+// e.g. Delivery.Item. A bare nested name can occur in multiple scopes.
+function declarations(file: ProtoFile): RenumberTarget[] {
+  const targets: RenumberTarget[] = [];
+  function visit(messages: MessageDefinition[], enums: EnumDefinition[], prefix: string) {
+    for (const node of enums) {
+      targets.push({ kind: 'enum', name: prefix + node.name, node });
+    }
+    for (const node of messages) {
+      const name = prefix + node.name;
+      targets.push({ kind: 'message', name, node });
+      visit(node.nestedMessages, node.nestedEnums, name + '.');
+    }
+  }
+  visit(file.messages, file.enums, '');
+  return targets;
+}
+
+function orderedFields(message: MessageDefinition) {
+  return [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)].sort(
+    (a, b) => a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character
+  );
+}
+
+// Explicit commands report exhaustion. Background code-action requests can
+// skip this proposal and still show unrelated fixes for the same document.
+export class NumberRangeError extends Error {}
 
 export interface RenumberSettings {
   startNumber: number;
@@ -93,21 +125,13 @@ export class RenumberProvider {
     const lines = text.split('\n');
 
     // Find which message contains this position
-    const message = this.findMessageAtPosition(file, position);
-    if (!message) {
+    const target = this.targetAtPosition(file, position);
+    if (target?.kind !== 'message') {
       return [];
     }
+    const message = target.node;
 
-    // Find which field is at or after this position
-    const allFields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)];
-
-    // Sort fields by their position in the document
-    allFields.sort((a, b) => {
-      if (a.range.start.line !== b.range.start.line) {
-        return a.range.start.line - b.range.start.line;
-      }
-      return a.range.start.character - b.range.start.character;
-    });
+    const allFields = orderedFields(message);
 
     // Include the field containing the cursor and subsequent fields, even when
     // multiple declarations share a line or a declaration spans several lines.
@@ -139,10 +163,7 @@ export class RenumberProvider {
     const edits: TextEdit[] = [];
 
     for (const field of fieldsToRenumber) {
-      nextNumber = this.skipReservedNumbers(nextNumber, reservedRanges);
-      while (taken.has(nextNumber)) {
-        nextNumber = this.skipReservedNumbers(nextNumber + this.settings.increment, reservedRanges);
-      }
+      nextNumber = this.availableNumber(nextNumber, reservedRanges, taken);
 
       if (field.number !== nextNumber) {
         const edit = this.createFieldNumberEdit(lines, field, nextNumber);
@@ -182,7 +203,7 @@ export class RenumberProvider {
       return this.settings.startNumber;
     }
 
-    const allFields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)];
+    const allFields = orderedFields(message);
     const nextNumber = allFields.length
       ? Math.max(...allFields.map(field => field.number)) + this.settings.increment
       : this.settings.startNumber;
@@ -206,15 +227,7 @@ export class RenumberProvider {
   private renumberMessageFields(lines: string[], message: MessageDefinition): TextEdit[] {
     const edits: TextEdit[] = [];
 
-    const allFields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)];
-
-    // Sort fields by their position in the document
-    allFields.sort((a, b) => {
-      if (a.range.start.line !== b.range.start.line) {
-        return a.range.start.line - b.range.start.line;
-      }
-      return a.range.start.character - b.range.start.character;
-    });
+    const allFields = orderedFields(message);
 
     const reservedRanges = this.getReservedRanges(message);
     let nextNumber = this.settings.startNumber;
@@ -271,15 +284,22 @@ export class RenumberProvider {
     let nextNumber = 0;
     const reserved = this.getEnumReservedRanges(enumDef);
 
+    const aliases = enumDef.options.some(option => option.name === 'allow_alias' && option.value === true)
+      ? new Map<number, number>()
+      : undefined;
     for (const value of sortedValues) {
-      nextNumber = this.skipReservedNumbers(nextNumber, reserved, true);
-      if (value.number !== nextNumber) {
-        const edit = this.createEnumValueEdit(lines, value, nextNumber);
+      let number = aliases?.get(value.number);
+      if (number === undefined) {
+        number = this.skipReservedNumbers(nextNumber, reserved, true);
+        aliases?.set(value.number, number);
+        nextNumber = number + this.settings.increment;
+      }
+      if (value.number !== number) {
+        const edit = this.createEnumValueEdit(lines, value, number);
         if (edit) {
           edits.push(edit);
         }
       }
-      nextNumber += this.settings.increment;
     }
 
     return edits;
@@ -348,15 +368,16 @@ export class RenumberProvider {
       : [];
   }
 
-  private getReservedRanges(message: MessageDefinition): Array<{ start: number; end: number }> {
-    const ranges = this.settings.preserveReserved
-      ? message.reserved.flatMap(reserved =>
-          reserved.ranges.map(range => ({
-            start: range.start,
-            end: range.end === 'max' ? MAX_FIELD_NUMBER : range.end,
-          }))
-        )
-      : [];
+  private getReservedRanges(message: MessageDefinition, repair = false): Array<{ start: number; end: number }> {
+    const ranges =
+      repair || this.settings.preserveReserved
+        ? message.reserved.flatMap(reserved =>
+            reserved.ranges.map(range => ({
+              start: range.start,
+              end: range.end === 'max' ? MAX_FIELD_NUMBER : range.end,
+            }))
+          )
+        : [];
     // Groups keep their own tags, and extension numbers belong to other declarations.
     for (const group of message.groups) {
       ranges.push({ start: group.number, end: group.number });
@@ -366,10 +387,85 @@ export class RenumberProvider {
         ranges.push({ start: range.start, end: range.end === 'max' ? MAX_FIELD_NUMBER : range.end });
       }
     }
-    if (this.settings.skipReservedRange) {
+    if (repair || this.settings.skipReservedRange) {
       ranges.push({ start: FIELD_NUMBER.RESERVED_RANGE_START, end: FIELD_NUMBER.RESERVED_RANGE_END });
     }
     return ranges.sort((left, right) => left.start - right.start);
+  }
+
+  private availableNumber(next: number, reserved: Array<{ start: number; end: number }>, taken: Set<number>): number {
+    let candidate = this.skipReservedNumbers(next, reserved);
+    while (taken.has(candidate)) {
+      candidate = this.skipReservedNumbers(candidate + this.settings.increment, reserved);
+    }
+    return candidate;
+  }
+
+  /** Repair only the field identified by a diagnostic, even on a shared line. */
+  repairFieldNumber(text: string, uri: string, position: Position): TextEdit | null {
+    const target = this.targetAtPosition(this.parser.parse(text, uri), position);
+    if (target?.kind !== 'message') {
+      return null;
+    }
+    const fields = orderedFields(target.node);
+    const field = fields.find(candidate => this.isPositionInRange(position, candidate.range));
+    if (!field) {
+      return null;
+    }
+    const reserved = this.getReservedRanges(target.node, true);
+    const number = this.availableNumber(this.settings.startNumber, reserved, new Set(fields.map(f => f.number)));
+    return this.createFieldNumberEdit(text.split('\n'), field, number);
+  }
+
+  /**
+   * For unfinished fields only, insert temporary tags into a private copy and
+   * require the parser to confirm each name and scope. No whole-line rewrites.
+   */
+  assignMissingNumbers(text: string, uri: string, position: Position): { name: string; edits: TextEdit[] } | null {
+    const lines = text.split('\n');
+    const slots = new Map<number, number>();
+    const field =
+      /^(\s*(?:(?:optional|required|repeated)\s+)?(?:\.?[A-Za-z_][\w.]*|map\s*<[^<>;{}]+>)\s+[A-Za-z_]\w*)\s*;\s*$/;
+    for (const [line, code] of maskNonCode(text).split('\n').entries()) {
+      if (
+        /^\s*(?:edition|syntax|package|import|reserved|extensions|option|message|enum|service|oneof|extend|rpc)\b/.test(
+          code
+        )
+      ) {
+        continue;
+      }
+      const column = field.exec(code)?.[1]?.length;
+      if (column !== undefined) {
+        slots.set(line, column);
+        const original = lines[line]!;
+        lines[line] = original.slice(0, column) + ' = 1' + original.slice(column);
+      }
+    }
+    if (!slots.size) {
+      return null;
+    }
+    const target = this.targetAtPosition(this.parser.parse(lines.join('\n'), uri), position);
+    if (target?.kind !== 'message') {
+      return null;
+    }
+    const fields = orderedFields(target.node);
+    const missing = (entry: FieldDefinition | MapFieldDefinition) =>
+      slots.get(entry.nameRange.end.line) === entry.nameRange.end.character;
+    const taken = new Set(fields.filter(entry => !missing(entry)).map(entry => entry.number));
+    const reserved = this.getReservedRanges(target.node, true);
+    const edits: TextEdit[] = [];
+    let next = this.settings.startNumber;
+    for (const entry of fields) {
+      if (missing(entry)) {
+        const at = entry.nameRange.end;
+        next = this.availableNumber(next, reserved, taken);
+        edits.push({ range: { start: at, end: at }, newText: ' = ' + next });
+        next += this.settings.increment;
+      } else {
+        next = Math.max(next, entry.number + this.settings.increment);
+      }
+    }
+    return edits.length ? { name: target.name, edits } : null;
   }
 
   private skipReservedNumbers(
@@ -386,97 +482,40 @@ export class RenumberProvider {
     }
     if (isEnum) {
       if (!Number.isSafeInteger(nextNumber) || nextNumber < -2147483648 || nextNumber > 2147483647) {
-        throw new Error('No available enum number remains within the valid protobuf range.');
+        throw new NumberRangeError('No available enum number remains within the valid protobuf range.');
       }
     } else if (!Number.isSafeInteger(nextNumber) || nextNumber < 1 || nextNumber > MAX_FIELD_NUMBER) {
-      throw new Error('No available field number remains within the valid protobuf range.');
+      throw new NumberRangeError('No available field number remains within the valid protobuf range.');
     }
     return nextNumber;
   }
 
-  private findMessage(file: ProtoFile, name: string): MessageDefinition | null {
-    // Search top-level messages
-    for (const message of file.messages) {
-      if (message.name === name) {
-        return message;
-      }
-      // Search nested messages
-      const nested = this.findNestedMessage(message, name);
-      if (nested) {
-        return nested;
-      }
+  private namedTarget(file: ProtoFile, kind: RenumberTarget['kind'], name: string): RenumberTarget | undefined {
+    const candidates = declarations(file).filter(target => target.kind === kind);
+    const exact = candidates.filter(target => target.name === name);
+    if (exact.length > 0) {
+      return exact.length === 1 ? exact[0] : undefined;
     }
-    return null;
+    // Preserve unqualified API calls only when the declaration is unique.
+    const short = candidates.filter(target => target.node.name === name);
+    return short.length === 1 ? short[0] : undefined;
   }
 
-  private findNestedMessage(message: MessageDefinition, name: string): MessageDefinition | null {
-    for (const nested of message.nestedMessages) {
-      if (nested.name === name) {
-        return nested;
-      }
-      const found = this.findNestedMessage(nested, name);
-      if (found) {
-        return found;
-      }
-    }
-    return null;
+  private findMessage(file: ProtoFile, name: string): MessageDefinition | null {
+    const target = this.namedTarget(file, 'message', name);
+    return target?.kind === 'message' ? target.node : null;
   }
 
   private findEnum(file: ProtoFile, name: string): EnumDefinition | null {
-    // Search top-level enums
-    for (const enumDef of file.enums) {
-      if (enumDef.name === name) {
-        return enumDef;
-      }
-    }
-
-    // Search enums inside messages
-    for (const message of file.messages) {
-      const found = this.findEnumInMessage(message, name);
-      if (found) {
-        return found;
-      }
-    }
-
-    return null;
+    const target = this.namedTarget(file, 'enum', name);
+    return target?.kind === 'enum' ? target.node : null;
   }
 
-  private findEnumInMessage(message: MessageDefinition, name: string): EnumDefinition | null {
-    for (const enumDef of message.nestedEnums) {
-      if (enumDef.name === name) {
-        return enumDef;
-      }
-    }
-
-    for (const nested of message.nestedMessages) {
-      const found = this.findEnumInMessage(nested, name);
-      if (found) {
-        return found;
-      }
-    }
-
-    return null;
-  }
-
-  private findMessageAtPosition(file: ProtoFile, position: Position): MessageDefinition | null {
-    for (const message of file.messages) {
-      if (this.isPositionInRange(position, message.range)) {
-        // Check nested messages first (more specific)
-        const nested = this.findMessageAtPositionRecursive(message, position);
-        return nested || message;
-      }
-    }
-    return null;
-  }
-
-  private findMessageAtPositionRecursive(message: MessageDefinition, position: Position): MessageDefinition | null {
-    for (const nested of message.nestedMessages) {
-      if (this.isPositionInRange(position, nested.range)) {
-        const deeper = this.findMessageAtPositionRecursive(nested, position);
-        return deeper || nested;
-      }
-    }
-    return null;
+  private targetAtPosition(file: ProtoFile, position: Position): RenumberTarget | undefined {
+    // Children follow parents, so the last containing declaration wins.
+    return declarations(file)
+      .reverse()
+      .find(target => this.isPositionInRange(position, target.node.range));
   }
 
   private isPositionInRange(position: Position, range: AstRange): boolean {
@@ -486,7 +525,7 @@ export class RenumberProvider {
     if (position.line === range.start.line && position.character < range.start.character) {
       return false;
     }
-    if (position.line === range.end.line && position.character > range.end.character) {
+    if (position.line === range.end.line && position.character >= range.end.character) {
       return false;
     }
     return true;
@@ -499,21 +538,35 @@ export class RenumberProvider {
     const file = this.parser.parse(text, uri);
     const actions: CodeAction[] = [];
 
-    // Find message at cursor
-    const message = this.findMessageAtPosition(file, range.start);
-    if (message) {
-      actions.push({
-        title: `Renumber fields in '${message.name}'`,
-        kind: CodeActionKind.RefactorRewrite,
-        command: {
-          title: 'Renumber Fields',
-          command: 'protobuf.renumberMessage',
-          arguments: [uri, message.name],
-        },
-      });
+    const target = this.targetAtPosition(file, range.start);
+    if (target) {
+      const lines = text.split('\n');
+      const edits =
+        target.kind === 'message'
+          ? this.renumberMessageFields(lines, target.node)
+          : this.renumberEnumValues(lines, target.node);
+      if (edits.length > 0) {
+        const title =
+          target.kind === 'message'
+            ? 'Renumber fields in message ' + target.name
+            : 'Renumber values in enum ' + target.name;
+        // Recompute edits when invoked and require the same review as the
+        // palette command. Never attach eager edits to a quick fix.
+        actions.push({
+          title,
+          kind: CodeActionKind.QuickFix,
+          command: {
+            title,
+            command: target.kind === 'message' ? 'protobuf.renumberMessage' : 'protobuf.renumberEnum',
+            arguments: [uri, target.name],
+          },
+        });
+      }
+    }
 
+    if (target?.kind === 'message') {
       actions.push({
-        title: `Renumber fields from cursor in '${message.name}'`,
+        title: `Renumber fields from cursor in '${target.name}'`,
         kind: CodeActionKind.RefactorRewrite,
         command: {
           title: 'Renumber From Here',

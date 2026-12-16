@@ -16,7 +16,10 @@
 .prettierrc.json
 .vscodeignore
 
+assets/brand/**
+assets/banner.jpg
 coverage/**
+CONTRIBUTING.md
 docs/**
 examples/**
 out/**

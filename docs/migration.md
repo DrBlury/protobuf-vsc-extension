@@ -17,7 +17,7 @@ The migration feature:
 
 1. **From Command Palette**:
    - Press `Cmd/Ctrl+Shift+P`
-   - Run: `Protobuf: Migrate to Proto3`
+   - Run: `Protobuf: Migrate File to Proto3`
    - Review the changes in the diff view
    - Apply the changes
 
@@ -220,7 +220,7 @@ If migration seems incomplete:
 ## Related Features
 
 - [Code Actions](./code-actions.md) - Other refactoring options
-- [Formatting](./settings.md#formatting) - Format your proto files
+- [Formatting](./settings.md#formatter) - Format your proto files
 - [Breaking Changes](./breaking-changes.md) - Check for breaking changes
 
 ## Additional Resources

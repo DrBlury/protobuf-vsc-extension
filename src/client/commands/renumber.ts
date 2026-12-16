@@ -1,22 +1,23 @@
 /**
- * Renumber command handlers
+ * Renumber commands share one preview and a single, version-checked write.
  */
-
 import * as vscode from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
-import { REQUEST_METHODS, VALIDATION_MESSAGES, SUCCESS_MESSAGES } from '../../server/utils/constants';
-import {
-  createWorkspaceEditFromTextEdits,
-  applyWorkspaceEditWithMessage,
-  isDocumentUnchanged,
-} from '../utils/textEditHelpers';
+import type { TextEdit } from 'vscode-languageserver/node';
+import { REQUEST_METHODS, VALIDATION_MESSAGES } from '../../server/utils/constants';
+import { createWorkspaceEditFromTextEdits, isDocumentUnchanged, textEditToVSCodeRange } from '../utils/textEditHelpers';
 
-async function getTargetDocument(uri?: string): Promise<vscode.TextDocument | undefined> {
-  const activeDocument = vscode.window.activeTextEditor?.document;
+type DocumentTarget = string | vscode.Uri;
+type Position = { line: number; character: number };
+const APPLY = 'Apply changes';
+const REVIEW = 'Review changes';
+
+async function getTargetDocument(uri?: DocumentTarget): Promise<vscode.TextDocument | undefined> {
+  const active = vscode.window.activeTextEditor?.document;
   const document =
-    !uri || activeDocument?.uri.toString() === uri
-      ? activeDocument
-      : await vscode.workspace.openTextDocument(vscode.Uri.parse(uri));
+    !uri || active?.uri.toString() === uri.toString()
+      ? active
+      : await vscode.workspace.openTextDocument(typeof uri === 'string' ? vscode.Uri.parse(uri) : uri);
   if (!document || document.languageId !== 'proto') {
     vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_PROTO_FILE);
     return undefined;
@@ -24,229 +25,224 @@ async function getTargetDocument(uri?: string): Promise<vscode.TextDocument | un
   return document;
 }
 
-/**
- * Registers all renumber-related commands
- * @param context - The VS Code extension context
- * @param client - The language client instance
- * @returns Array of disposables for registered commands
- */
-export function registerRenumberCommands(
-  context: vscode.ExtensionContext,
-  client: LanguageClient
-): vscode.Disposable[] {
-  return [
-    registerRenumberDocumentCommand(context, client),
-    registerRenumberMessageCommand(context, client),
-    registerRenumberFromCursorCommand(context, client),
-    registerRenumberEnumCommand(context, client),
+function describeChange(document: vscode.TextDocument, edit: TextEdit) {
+  const { start, end } = edit.range;
+  if (
+    start.line < 0 ||
+    start.line >= document.lineCount ||
+    start.line !== end.line ||
+    start.character < 0 ||
+    !/^-?\d+$/.test(edit.newText)
+  ) {
+    return undefined;
+  }
+  const line = document.lineAt(start.line).text;
+  const before = line.slice(start.character, end.character);
+  if (
+    end.character <= start.character ||
+    end.character > line.length ||
+    !/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(before)
+  ) {
+    return undefined;
+  }
+  const name = /([A-Za-z_]\w*)\s*=\s*$/.exec(line.slice(0, start.character))?.[1];
+  return {
+    label: (name ? name + '   ' : '') + before + ' → ' + edit.newText,
+    description: 'Line ' + (start.line + 1),
+    range: textEditToVSCodeRange(edit),
+  };
+}
+
+// A preview never alters the document. Selecting a row takes the developer
+// to the original tag, and dismissing either view cancels the command.
+async function confirmChanges(document: vscode.TextDocument, version: number, scope: string, edits: TextEdit[]) {
+  const rows = [];
+  for (const edit of edits) {
+    const row = describeChange(document, edit);
+    if (!row) {
+      vscode.window.showErrorMessage(
+        'Could not match the proposed numbers to the current document. Run the command again.'
+      );
+      return false;
+    }
+    rows.push(row);
+  }
+  const count = rows.length;
+  const title = 'Renumber ' + scope + '?';
+  const detail = [
+    document.fileName + ' · ' + count + (count === 1 ? ' change' : ' changes'),
+    'Changing field tags or enum numbers can break clients and change how stored data is read.',
+    '',
+    ...rows.slice(0, 5).map(row => row.description + '   ' + row.label),
   ];
-}
-
-/**
- * Registers the renumber document command
- * Renumbers all field numbers in the current proto file sequentially
- * @param context - The VS Code extension context
- * @param client - The language client instance
- * @returns A disposable for the registered command
- */
-function registerRenumberDocumentCommand(_context: vscode.ExtensionContext, client: LanguageClient): vscode.Disposable {
-  return vscode.commands.registerCommand('protobuf.renumberDocument', async () => {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || editor.document.languageId !== 'proto') {
-      vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_PROTO_FILE);
-      return;
-    }
-
-    const version = editor.document.version;
-    const result = await client.sendRequest(REQUEST_METHODS.RENUMBER_DOCUMENT, {
-      uri: editor.document.uri.toString(),
+  if (count > 5) {
+    detail.push('… and ' + (count - 5) + ' more');
+  }
+  const decision = await vscode.window.showWarningMessage(
+    title,
+    { modal: true, detail: detail.join('\n') },
+    APPLY,
+    REVIEW
+  );
+  if (!isDocumentUnchanged(document, version)) {
+    return false;
+  }
+  if (decision === REVIEW) {
+    const selected = await vscode.window.showQuickPick(rows, {
+      title: 'Review ' + count + (count === 1 ? ' change' : ' changes'),
+      placeHolder: 'Filter by name or number. Choose a line to inspect without applying edits.',
+      matchOnDescription: true,
     });
-
-    if (!isDocumentUnchanged(editor.document, version)) {
-      return;
+    if (selected && isDocumentUnchanged(document, version)) {
+      await vscode.window.showTextDocument(document, { selection: selected.range });
     }
-    if (result && Array.isArray(result) && result.length > 0) {
-      const edit = createWorkspaceEditFromTextEdits(editor.document.uri, result);
-      await applyWorkspaceEditWithMessage(edit, SUCCESS_MESSAGES.RENUMBERED_FIELDS(result.length));
-    } else {
-      vscode.window.showInformationMessage(VALIDATION_MESSAGES.NO_FIELDS_TO_RENUMBER);
-    }
-  });
+  }
+  return decision === APPLY;
 }
 
-/**
- * Registers the renumber message command
- * Renumbers field numbers within a specific message
- * @param context - The VS Code extension context
- * @param client - The language client instance
- * @returns A disposable for the registered command
- */
-function registerRenumberMessageCommand(_context: vscode.ExtensionContext, client: LanguageClient): vscode.Disposable {
-  return vscode.commands.registerCommand('protobuf.renumberMessage', async (uri?: string, messageName?: string) => {
-    const document = await getTargetDocument(uri);
-    if (!document) {
-      return;
-    }
-    const editor = vscode.window.activeTextEditor;
-    const version = document.version;
-    const docUri = document.uri.toString();
-    const documentText = document.getText();
-
-    // If no message name provided, get it from current cursor position
-    if (!messageName && editor?.document.uri.toString() === docUri) {
-      const result = await client.sendRequest(REQUEST_METHODS.GET_MESSAGE_AT_POSITION, {
-        uri: docUri,
-        position: {
-          line: editor.selection.active.line,
-          character: editor.selection.active.character,
-        },
-        text: documentText,
-      });
-      messageName = result as string | undefined;
-    }
-
-    if (!messageName) {
-      // Ask user to select a message
-      const messages = (await client.sendRequest(REQUEST_METHODS.GET_MESSAGES, {
-        uri: docUri,
-        text: documentText,
-      })) as string[];
-      if (!messages || messages.length === 0) {
-        vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_MESSAGES_FOUND);
-        return;
-      }
-      messageName = await vscode.window.showQuickPick(messages, {
-        placeHolder: 'Select a message to renumber',
-      });
-    }
-
-    if (!messageName) {
-      return;
-    }
-
-    if (!isDocumentUnchanged(document, version)) {
-      return;
-    }
-    const edits = await client.sendRequest(REQUEST_METHODS.RENUMBER_MESSAGE, {
-      uri: docUri,
-      messageName,
-    });
-
-    if (!isDocumentUnchanged(document, version)) {
-      return;
-    }
-    if (edits && Array.isArray(edits) && edits.length > 0) {
-      const edit = createWorkspaceEditFromTextEdits(document.uri, edits);
-      await applyWorkspaceEditWithMessage(edit, SUCCESS_MESSAGES.RENUMBERED_MESSAGE_FIELDS(edits.length, messageName));
-    } else {
-      vscode.window.showInformationMessage(VALIDATION_MESSAGES.NO_FIELDS_TO_RENUMBER);
-    }
-  });
-}
-
-/**
- * Registers the renumber from cursor command
- * Renumbers fields starting from the cursor position
- * @param context - The VS Code extension context
- * @param client - The language client instance
- * @returns A disposable for the registered command
- */
-function registerRenumberFromCursorCommand(
-  _context: vscode.ExtensionContext,
-  client: LanguageClient
-): vscode.Disposable {
-  return vscode.commands.registerCommand(
-    'protobuf.renumberFromCursor',
-    async (uri?: string, position?: { line: number; character: number }) => {
-      const document = await getTargetDocument(uri);
-      if (!document) {
-        return;
-      }
-
-      const version = document.version;
-      const docUri = document.uri.toString();
-      let cursorPosition = position;
-      if (!cursorPosition) {
-        const activeEditor = vscode.window.activeTextEditor;
-        const editor =
-          activeEditor?.document.uri.toString() === docUri
-            ? activeEditor
-            : await vscode.window.showTextDocument(document);
-        cursorPosition = {
-          line: editor.selection.active.line,
-          character: editor.selection.active.character,
-        };
-      }
-
-      const edits = await client.sendRequest(REQUEST_METHODS.RENUMBER_FROM_POSITION, {
-        uri: docUri,
-        position: cursorPosition,
-      });
-
-      if (!isDocumentUnchanged(document, version)) {
-        return;
-      }
-      if (edits && Array.isArray(edits) && edits.length > 0) {
-        const edit = createWorkspaceEditFromTextEdits(document.uri, edits);
-        await applyWorkspaceEditWithMessage(edit, SUCCESS_MESSAGES.RENUMBERED_FIELDS(edits.length));
-      } else {
-        vscode.window.showInformationMessage(VALIDATION_MESSAGES.NO_FIELDS_FROM_POSITION);
-      }
-    }
+async function renumber(
+  client: LanguageClient,
+  document: vscode.TextDocument,
+  version: number,
+  method: string,
+  params: { messageName?: string; enumName?: string; position?: Position },
+  scope: string,
+  empty: string
+) {
+  if (!isDocumentUnchanged(document, version)) {
+    return;
+  }
+  const edits = await client.sendRequest<TextEdit[]>(method, { uri: document.uri.toString(), ...params });
+  if (!isDocumentUnchanged(document, version)) {
+    return;
+  }
+  if (!Array.isArray(edits) || edits.length === 0) {
+    vscode.window.showInformationMessage(empty);
+    return;
+  }
+  edits.sort((a, b) => a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character);
+  if (!(await confirmChanges(document, version, scope, edits)) || !isDocumentUnchanged(document, version)) {
+    return;
+  }
+  const edit = createWorkspaceEditFromTextEdits(document.uri, edits);
+  if (!(await vscode.workspace.applyEdit(edit))) {
+    vscode.window.showErrorMessage('Could not apply the proposed numbers. Check the document and try again.');
+    return;
+  }
+  vscode.window.showInformationMessage(
+    'Renumbered ' + scope + ' · ' + edits.length + (edits.length === 1 ? ' change' : ' changes')
   );
 }
 
-/**
- * Registers the renumber enum command
- * Renumbers enum value numbers sequentially
- * @param context - The VS Code extension context
- * @param client - The language client instance
- * @returns A disposable for the registered command
- */
-function registerRenumberEnumCommand(_context: vscode.ExtensionContext, client: LanguageClient): vscode.Disposable {
-  return vscode.commands.registerCommand('protobuf.renumberEnum', async (uri?: string, enumName?: string) => {
-    const document = await getTargetDocument(uri);
-    if (!document) {
-      return;
-    }
-
-    const version = document.version;
-    const docUri = document.uri.toString();
-
-    if (!enumName) {
-      // Ask user to select an enum
-      const enums = (await client.sendRequest(REQUEST_METHODS.GET_ENUMS, {
-        uri: docUri,
-      })) as string[];
-      if (!enums || enums.length === 0) {
-        vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_ENUMS_FOUND);
-        return;
+export function registerRenumberCommands(
+  _context: vscode.ExtensionContext,
+  client: LanguageClient
+): vscode.Disposable[] {
+  function register<T>(command: string, run: (document: vscode.TextDocument, argument?: T) => Promise<void>) {
+    return vscode.commands.registerCommand(command, async (uri?: DocumentTarget, argument?: T) => {
+      try {
+        const document = await getTargetDocument(uri);
+        if (document) {
+          await run(document, argument);
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        const exhausted = reason.match(/No available (?:field|enum) number remains within the valid protobuf range\./);
+        vscode.window.showErrorMessage(
+          exhausted?.[0] ?? 'Could not renumber this schema. Check the Protobuf output for details.'
+        );
       }
-      enumName = await vscode.window.showQuickPick(enums, {
-        placeHolder: 'Select an enum to renumber',
-      });
-    }
-
-    if (!enumName) {
-      return;
-    }
-
-    if (!isDocumentUnchanged(document, version)) {
-      return;
-    }
-    const edits = await client.sendRequest(REQUEST_METHODS.RENUMBER_ENUM, {
-      uri: docUri,
-      enumName,
     });
-
-    if (!isDocumentUnchanged(document, version)) {
-      return;
-    }
-    if (edits && Array.isArray(edits) && edits.length > 0) {
-      const edit = createWorkspaceEditFromTextEdits(document.uri, edits);
-      await applyWorkspaceEditWithMessage(edit, SUCCESS_MESSAGES.RENUMBERED_ENUM_VALUES(edits.length, enumName));
-    } else {
-      vscode.window.showInformationMessage(VALIDATION_MESSAGES.NO_VALUES_TO_RENUMBER);
-    }
-  });
+  }
+  return [
+    register('protobuf.renumberDocument', document =>
+      renumber(
+        client,
+        document,
+        document.version,
+        REQUEST_METHODS.RENUMBER_DOCUMENT,
+        {},
+        'all fields and enum values',
+        VALIDATION_MESSAGES.NO_FIELDS_TO_RENUMBER
+      )
+    ),
+    register<string>('protobuf.renumberMessage', async (document, messageName) => {
+      const version = document.version;
+      const uri = document.uri.toString();
+      const editor = vscode.window.activeTextEditor;
+      if (!messageName && editor?.document.uri.toString() === uri) {
+        const { line, character } = editor.selection.active;
+        messageName = await client.sendRequest<string | undefined>(REQUEST_METHODS.GET_MESSAGE_AT_POSITION, {
+          uri,
+          position: { line, character },
+          text: document.getText(),
+        });
+      }
+      if (!messageName) {
+        const messages = await client.sendRequest<string[]>(REQUEST_METHODS.GET_MESSAGES, {
+          uri,
+          text: document.getText(),
+        });
+        if (!messages?.length) {
+          vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_MESSAGES_FOUND);
+          return;
+        }
+        messageName = await vscode.window.showQuickPick(messages, { placeHolder: 'Select a message to renumber' });
+      }
+      if (messageName) {
+        await renumber(
+          client,
+          document,
+          version,
+          REQUEST_METHODS.RENUMBER_MESSAGE,
+          { messageName },
+          'fields in ' + messageName,
+          VALIDATION_MESSAGES.NO_FIELDS_TO_RENUMBER
+        );
+      }
+    }),
+    register<Position>('protobuf.renumberFromCursor', async (document, position) => {
+      const version = document.version;
+      if (!position) {
+        const active = vscode.window.activeTextEditor;
+        const editor =
+          active?.document.uri.toString() === document.uri.toString()
+            ? active
+            : await vscode.window.showTextDocument(document);
+        const { line, character } = editor.selection.active;
+        position = { line, character };
+      }
+      await renumber(
+        client,
+        document,
+        version,
+        REQUEST_METHODS.RENUMBER_FROM_POSITION,
+        { position },
+        'fields from line ' + (position.line + 1),
+        VALIDATION_MESSAGES.NO_FIELDS_FROM_POSITION
+      );
+    }),
+    register<string>('protobuf.renumberEnum', async (document, enumName) => {
+      const version = document.version;
+      if (!enumName) {
+        const enums = await client.sendRequest<string[]>(REQUEST_METHODS.GET_ENUMS, { uri: document.uri.toString() });
+        if (!enums?.length) {
+          vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_ENUMS_FOUND);
+          return;
+        }
+        enumName = await vscode.window.showQuickPick(enums, { placeHolder: 'Select an enum to renumber' });
+      }
+      if (enumName) {
+        await renumber(
+          client,
+          document,
+          version,
+          REQUEST_METHODS.RENUMBER_ENUM,
+          { enumName },
+          'values in ' + enumName,
+          VALIDATION_MESSAGES.NO_VALUES_TO_RENUMBER
+        );
+      }
+    }),
+  ];
 }

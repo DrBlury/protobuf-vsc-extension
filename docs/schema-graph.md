@@ -1,182 +1,63 @@
-# Schema Graph
+# Schema graph
 
-Visualize relationships between messages, enums, and services in a Protocol Buffers schema.
+Open a `.proto` file and run **Protobuf: Show Schema Graph** from the Command Palette. The graph opens beside the editor. Use **Workspace** to explore the files the language server has indexed, or **File + imports** to follow imports from the file you opened. To change the starting file, run the command again with that file active.
 
-## Overview
+## Follow an RPC to a field
 
-The Schema Graph opens an interactive view of proto symbols and their relationships. It supports search, filtering, path highlighting, package grouping, and export.
+1. Open [the shipping example](../examples/schema-graph/fulfillment.proto) and choose **File + imports**. You should see one service, six messages, one enum and ten links.
+2. Select **ShippingService**. The inspector shows the two methods, including the streaming response from `TrackShipment`. Select a method to open its declaration in the editor.
+3. Choose **Trace path**, then select **ShippingService** followed by **Parcel**. The diagram highlights a shortest directed path with two links. Multiple paths can have the same length.
+4. Press **Escape**. Inspect **Shipment** to see its four fields, the types it references and the RPC that returns it. Select **destination** to open that field, or select **Address** under **References** to inspect the message it uses.
 
-## How to Open
+## Read the diagram
 
-1. Open a proto file
-2. Press `Cmd/Ctrl+Shift+P` to open the Command Palette
-3. Type "Protobuf: Show Schema Graph"
-4. The graph opens in a new panel beside your editor
+| Card          | What it shows                                                                                                                                                     |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **S** Service | Methods with their **IN** request and **OUT** response types. `stream` marks a streaming side. Both arrows point from the service toward its type dependencies.   |
+| **M** Message | Field numbers, names and types. `[]` marks repeated fields, `?` marks optional fields, and a oneof member includes its group name. Maps link to their value type. |
+| **E** Enum    | Value names and numbers, including aliases.                                                                                                                       |
 
-## Features
+A dashed line connects a parent message to a nested declaration. The subtitle identifies the enclosing type or package. Each card previews up to eight members. Select the card to inspect the full list and follow incoming or outgoing references in the current view.
 
-### Visual Representation
+**Trace path** follows arrows between visible symbols, including nested declarations. It reports when no directed path exists. Right-click a symbol to choose **Trace from here** or **Trace to here**, copy a name or open its definition.
 
-- **Nodes** - Represent messages, enums, and services
-- **Edges** - Show relationships (field types, RPC types, nested types)
-- **Colors** - Different colors for different symbol types
-- **Layout** - Automatic layout with multiple options
+## Find and narrow
 
-### Export Options
+- Search by name, qualified name, field, enum value or method. Matching is case-insensitive. A symbol with several matching fields counts once. Search highlights matches and keeps their context visible.
+- **Filters** combines package, file, enum visibility and **Only unreferenced types**. Files with the same basename show distinct paths. Choose **Reset** to clear filters.
+- An unreferenced type has no incoming reference from another symbol in the loaded scope. Nesting alone and self-references do not count. A type may still have callers outside this scope. Check consumers before removing it.
+- **Group by package** draws a frame around symbols that share a declared package. Nested types retain that package.
+- Switch between horizontal, vertical and compact layouts. Compact cards show member counts. Narrow panes open a searchable symbol list with the same inspection, navigation and tracing actions. Choose a diagram layout to switch back.
+- Drag the canvas to pan. Use the wheel or zoom controls to scale. Click the percentage to return to actual size.
 
-Save your schema visualizations in multiple formats:
+The webview follows VS Code's light, dark and high-contrast modes. Reduced motion disables animated trace lines and transitions.
 
-- **Export as SVG** - Vector format perfect for documentation and web use
-- **Export as PNG** - High-resolution images (2x scale) for presentations
-- **Export as PDF** - Ideal for sharing and printing documentation
-- All exports use a save dialog to choose your preferred location
+## Keyboard
 
-### Search
+| Shortcut with the graph focused       | Action                                                                                      |
+| ------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `/` or `Ctrl/Cmd+F`                   | Focus search                                                                                |
+| `Enter` / `Shift+Enter` in search     | Center the next or previous matching symbol                                                 |
+| `Ctrl/Cmd+Enter` in search            | Open the current match, using the first matching member when the symbol name does not match |
+| `Tab` / `Shift+Tab`                   | Move between controls, the diagram and inspector                                            |
+| Arrow keys, `Home`, `End` on a symbol | Move through the visible symbols                                                            |
+| `Space` on a symbol                   | Inspect it, or select a trace endpoint                                                      |
+| `Enter` on a symbol                   | Open its definition, or select a trace endpoint                                             |
+| `Shift+F10` on a symbol               | Open symbol actions                                                                         |
+| `+`, `-`, `0` on the diagram          | Zoom in, zoom out, fit                                                                      |
+| `Escape`                              | Close an open menu, otherwise clear search, inspection and tracing                          |
+| `F5`                                  | Request a fresh graph                                                                       |
 
-Quickly find types in your schema:
+Double-click a diagram card to open its declaration. Some editor or operating system keybindings can intercept shortcuts. The corresponding toolbar and inspector buttons also work with the mouse.
 
-- **Real-time search** - Instant filtering as you type
-- **Highlighting** - Matching nodes are highlighted, non-matches are dimmed
-- **Match count** - Shows "X of Y" (e.g., "3 of 42") to track results
-- **Case-insensitive** - Search without worrying about capitalization
-- **Keyboard shortcut** - Press `Ctrl/Cmd+F` to focus the search box
+## Export and refresh
 
-### Filtering
+**Export** opens a save dialog for the entire filtered diagram, including off-screen cards. The export keeps the current layout, theme and highlights. From the symbol list, it saves the underlying diagram. Filters change which symbols are included. Search alone leaves other symbols visible.
 
-Narrow down your view to focus on what matters:
+- **SVG** keeps text and lines as vectors.
+- **PNG** renders at up to twice the diagram dimensions, capped at 8,192 pixels per side and 16 megapixels.
+- **PDF** places that raster image on one page.
 
-- **Filter by Package** - Dropdown menu to show only types from a specific package
-- **Filter by File** - Dropdown menu to show only types from a specific file
-- **Hide/Show Enums** - Toggle button to show or hide enum types from the view
-- Filters work together - combine package and file filters for precise results
+The extension uses bundled drawing libraries and saves via VS Code. Exports above 32 MiB are rejected. Narrow the scope or filter by package before retrying. Review visible schema names and fields before sharing.
 
-### Path Highlighting
-
-Find relationships between any two types:
-
-1. Click the **"Path Mode"** button to activate path finding
-2. Click the first node (source) - highlighted in green
-3. Click the second node (target) - highlighted in red
-4. The shortest path is highlighted with animated orange edges
-5. Path details are shown in the status bar
-6. Click the background or press `Escape` to clear the path
-
-### Layout Options
-
-Choose the best layout for your schema:
-
-- **Horizontal** - Left-to-right layout (default, ideal for most schemas)
-- **Vertical** - Top-to-bottom layout (good for tall, narrow schemas)
-- **Compact** - Box layout for dense graphs (maximizes screen space)
-
-### Group by Package
-
-Better understand your schema organization:
-
-- **Toggle grouping** - Button to group types by their package
-- **Visual containers** - Creates rounded rectangles around package members
-- **Clear boundaries** - Helps understand package relationships and dependencies
-
-### Navigation
-
-Interact with nodes for quick navigation:
-
-- **Double-click** any node to jump to its definition
-- **Right-click context menu** provides:
-  - **Go to Definition** - Jump to the symbol definition
-  - **Copy Name** - Copy the simple type name
-  - **Copy Full Name** - Copy the name with package prefix
-  - **Find Paths From Here** - Start path finding from this node
-  - **Find Paths To Here** - Find paths ending at this node
-
-### Orphan Detection
-
-Identify unused or entry-point types:
-
-- **Toggle "Orphans"** button to highlight unreferenced types
-- **Visual indicator** - Orphans shown with dashed orange borders
-- **Count display** - Number of orphans shown in the status bar
-- **Use cases** - Find dead code, identify API entry points, clean up schemas
-
-### Scope Options
-
-Control what portion of your schema is displayed:
-
-- **File scope** - Show only the current file and its imports
-- **Workspace scope** - Show entire workspace
-- Scope selector in the toolbar for easy switching
-
-### Interactive Navigation
-
-- **Zoom** - Mouse wheel or pinch gestures to zoom in/out
-- **Pan** - Click and drag to move around large graphs
-- **Reset view** - Double-click background to fit all nodes in view
-
-## Keyboard Shortcuts
-
-- **Open Graph**: `Cmd/Ctrl+Shift+P` → "Protobuf: Show Schema Graph"
-- **Focus Search**: `Ctrl/Cmd+F`
-- **Clear Selection**: `Escape` (clears search, path mode, and menus)
-- **Refresh**: Click refresh button or press `F5`
-- **Navigate**: Double-click nodes to go to definitions
-
-## Use Cases
-
-### Understanding Dependencies
-
-See how messages depend on each other:
-
-```text
-User → Address
-User → Phone
-Profile → User
-```
-
-Use path highlighting to trace complex dependency chains and understand data flow through your system.
-
-### Exploring Large Schemas
-
-Navigate large codebases effectively:
-
-- Use search to find specific types quickly
-- Filter by package to focus on related functionality
-- Hide enums to reduce clutter when examining message relationships
-- Use compact layout for maximum visibility
-
-### Code Review and Architecture
-
-Support team collaboration:
-
-- Export graphs as SVG for technical documentation
-- Use PDF exports for architecture review meetings
-- Share PNG screenshots in pull requests
-- Highlight orphan types to identify potential cleanup opportunities
-
-### Schema Refactoring
-
-Plan and validate schema changes:
-
-- Use path highlighting to understand impact of changes
-- Find all types that depend on a message before refactoring
-- Identify orphan types that might be safe to remove
-- Filter by file to focus on specific modules
-
-## Tips
-
-1. **Start with search** - Quickly locate the types you care about
-2. **Use path highlighting** - Understand complex dependencies between types
-3. **Filter strategically** - Combine package and file filters for focused views
-4. **Export for documentation** - Save graphs in SVG for vector graphics or PNG for presentations
-5. **Check for orphans** - Regularly scan for unused types to keep schemas clean
-6. **Try different layouts** - Switch between horizontal, vertical, and compact based on your schema structure
-7. **Group by package** - Get a high-level view of your schema organization
-8. **Use keyboard shortcuts** - Speed up navigation with `Ctrl/Cmd+F` and `Escape`
-
-## Configuration
-
-The schema graph uses your workspace configuration:
-
-- Import paths from `protobuf.includes` setting
-- Buf.yaml configuration for workspace roots
-- File watching updates the graph as you edit
-- Real-time synchronization with your editor changes
+Edits and workspace `.proto` file events trigger a refresh after a short pause. Use **Refresh** if a newly indexed import is missing. Unresolved references have no link. If the editor text has moved, the extension refreshes its location. Select the declaration again once the graph updates.

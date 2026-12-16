@@ -9,7 +9,7 @@ import { VALIDATION_MESSAGES } from '../../server/utils/constants';
 
 /**
  * Registers the schema graph command
- * Opens an interactive graph view of message and enum relationships
+ * Opens an interactive graph view of service, message and enum relationships
  * @param context - The VS Code extension context
  * @param client - The language client instance
  * @returns A disposable for the registered command

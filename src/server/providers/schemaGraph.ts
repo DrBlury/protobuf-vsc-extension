@@ -1,291 +1,162 @@
 import { URI } from 'vscode-uri';
-import type { EnumDefinition, MapFieldDefinition, MessageDefinition, ProtoFile } from '../core/ast';
-import { SymbolKind } from '../core/ast';
+import type { EnumDefinition, FieldDefinition, MessageDefinition, ServiceDefinition } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
-import type {
-  SchemaGraph,
-  SchemaGraphEdge,
-  SchemaGraphNode,
-  SchemaGraphRequest,
-  SchemaGraphScope,
-  SchemaGraphField,
-} from '../../shared/schemaGraph';
+import type { SchemaGraph, SchemaGraphEdge, SchemaGraphNode, SchemaGraphRequest } from '../../shared/schemaGraph';
+
+type Declaration = MessageDefinition | EnumDefinition | ServiceDefinition;
+type Node = Required<Pick<SchemaGraphNode, 'fields' | 'uri' | 'fullName'>> & SchemaGraphNode;
 
 export class SchemaGraphProvider {
   constructor(private readonly analyzer: SemanticAnalyzer) {}
 
   buildGraph(params: SchemaGraphRequest): SchemaGraph {
-    const scope: SchemaGraphScope = params.scope || 'workspace';
-    const targetUris = this.collectTargetUris(params.uri, scope);
-
-    const nodes = new Map<string, SchemaGraphNode>();
+    const scope = params.scope === 'file' && params.uri ? 'file' : 'workspace';
+    const files = scope === 'file' ? this.fileAndImports(params.uri!) : this.analyzer.getAllFiles().keys();
+    const nodes = new Map<string, Node>();
     const edges: SchemaGraphEdge[] = [];
+    const references: { owner: Node; type: string; edge: Omit<SchemaGraphEdge, 'to' | 'from'> }[] = [];
+    const ids = new Set<string>();
 
-    // First pass: collect all nodes with their fields
-    for (const uri of targetUris) {
-      const file = this.analyzer.getFile(uri);
-      if (!file) {
-        continue;
+    const add = (uri: string, pkg: string, declaration: Declaration, parent?: Node): void => {
+      const prefix = parent?.fullName ?? pkg;
+      const fullName = prefix ? prefix + '.' + declaration.name : declaration.name;
+      const key = uri + '\0' + fullName;
+      if (nodes.has(key)) {
+        return;
       }
-      this.collectNodesFromFile(uri, file, nodes);
-    }
-
-    // Second pass: collect all edges (may add placeholder nodes for external references)
-    for (const uri of targetUris) {
-      const file = this.analyzer.getFile(uri);
-      if (!file) {
-        continue;
+      // Separate workspaces can contain independent copies of the same symbol.
+      // Resolve edges by declaration URI, never by display name alone.
+      const id = ids.has(fullName) ? fullName + '@' + ids.size : fullName;
+      ids.add(id);
+      const node: Node = {
+        id,
+        fullName,
+        label: declaration.name,
+        kind: declaration.type,
+        file: URI.parse(uri).fsPath,
+        uri,
+        nameRange: declaration.nameRange,
+        package: pkg || undefined,
+        fields: [],
+      };
+      nodes.set(key, node);
+      if (parent) {
+        edges.push({ from: parent.id, to: id, kind: 'nested', label: 'nested' });
       }
-      this.collectEdgesFromFile(uri, file, nodes, edges);
-    }
-
-    return {
-      nodes: Array.from(nodes.values()),
-      edges,
-      scope,
-      sourceUri: params.uri,
+      if (declaration.type === 'enum') {
+        node.fields = declaration.values.map(value => ({
+          kind: 'enumValue',
+          name: value.name,
+          type: String(value.number),
+          nameRange: value.nameRange,
+        }));
+        return;
+      }
+      if (declaration.type === 'service') {
+        for (const rpc of declaration.rpcs) {
+          const { name, nameRange, requestType, responseType, requestStreaming, responseStreaming } = rpc;
+          const type =
+            (requestStreaming ? 'stream ' : '') +
+            requestType +
+            ' → ' +
+            (responseStreaming ? 'stream ' : '') +
+            responseType;
+          node.fields.push({
+            kind: 'rpc',
+            name,
+            nameRange,
+            type,
+            requestType,
+            responseType,
+            requestStreaming,
+            responseStreaming,
+          });
+          references.push(
+            { owner: node, type: requestType, edge: { kind: 'rpcRequest', label: name, streaming: requestStreaming } },
+            {
+              owner: node,
+              type: responseType,
+              edge: { kind: 'rpcResponse', label: name, streaming: responseStreaming },
+            }
+          );
+        }
+        return;
+      }
+      const addField = (field: FieldDefinition, group?: string) => {
+        const name = group ? group + '.' + field.name : field.name;
+        const kind = group ? 'oneof' : 'field';
+        const flags = { repeated: field.modifier === 'repeated', optional: field.modifier === 'optional' };
+        node.fields.push({
+          name,
+          kind,
+          type: field.fieldType,
+          number: field.number,
+          nameRange: field.nameRange,
+          ...flags,
+        });
+        references.push({ owner: node, type: field.fieldType, edge: { label: name, kind, ...flags } });
+      };
+      for (const field of declaration.fields) {
+        addField(field);
+      }
+      for (const field of declaration.maps) {
+        node.fields.push({
+          name: field.name,
+          kind: 'map',
+          type: 'map<' + field.keyType + ', ' + field.valueType + '>',
+          number: field.number,
+          nameRange: field.nameRange,
+        });
+        references.push({ owner: node, type: field.valueType, edge: { kind: 'map', label: field.name } });
+      }
+      for (const group of declaration.oneofs) {
+        for (const field of group.fields) {
+          addField(field, group.name);
+        }
+      }
+      node.fields.sort(
+        (a, b) =>
+          a.nameRange!.start.line - b.nameRange!.start.line ||
+          a.nameRange!.start.character - b.nameRange!.start.character
+      );
+      for (const child of [...declaration.nestedMessages, ...declaration.nestedEnums]) {
+        add(uri, pkg, child, node);
+      }
     };
+
+    for (const uri of Array.from(files).sort()) {
+      const file = this.analyzer.getFile(uri);
+      if (file) {
+        for (const declaration of [...file.services, ...file.messages, ...file.enums]) {
+          add(uri, file.package?.name ?? '', declaration);
+        }
+      }
+    }
+
+    for (const { owner, type, edge } of references) {
+      // The lexical owner includes the enclosing message. The package filter
+      // is intentionally independent of that nested path.
+      const target = this.analyzer.resolveType(type, owner.uri, owner.fullName);
+      if (target) {
+        const to = nodes.get(target.location.uri + '\0' + target.fullName);
+        if (to) {
+          edges.push({ from: owner.id, to: to.id, ...edge });
+        }
+      }
+    }
+    return { nodes: Array.from(nodes.values()), edges, scope, sourceUri: params.uri };
   }
 
-  private collectTargetUris(uri: string | undefined, scope: SchemaGraphScope): Set<string> {
-    if (scope === 'workspace' || !uri) {
-      return new Set(this.analyzer.getAllFiles().keys());
-    }
-
+  private fileAndImports(uri: string): Set<string> {
     const visited = new Set<string>();
     const stack = [uri];
-
-    while (stack.length > 0) {
-      const current = stack.pop();
-      if (!current || visited.has(current)) {
-        continue;
-      }
-      visited.add(current);
-
-      const imports = this.analyzer.getImportedFileUris(current);
-      for (const imported of imports) {
-        if (!visited.has(imported)) {
-          stack.push(imported);
-        }
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (!visited.has(current)) {
+        visited.add(current);
+        stack.push(...this.analyzer.getImportedFileUris(current));
       }
     }
-
     return visited;
-  }
-
-  private collectNodesFromFile(uri: string, file: ProtoFile, nodes: Map<string, SchemaGraphNode>): void {
-    const pkg = file.package?.name || '';
-
-    for (const message of file.messages) {
-      this.addMessageNode(uri, pkg, message, nodes);
-    }
-
-    for (const enumDef of file.enums) {
-      this.addEnumNode(uri, pkg, enumDef, nodes);
-    }
-  }
-
-  private collectEdgesFromFile(
-    uri: string,
-    file: ProtoFile,
-    nodes: Map<string, SchemaGraphNode>,
-    edges: SchemaGraphEdge[]
-  ): void {
-    const pkg = file.package?.name || '';
-
-    for (const message of file.messages) {
-      this.collectMessageEdges(uri, pkg, message, nodes, edges);
-    }
-  }
-
-  private addMessageNode(
-    uri: string,
-    pkg: string,
-    message: MessageDefinition,
-    nodes: Map<string, SchemaGraphNode>
-  ): void {
-    const id = pkg ? `${pkg}.${message.name}` : message.name;
-    const filePath = URI.parse(uri).fsPath;
-
-    const fields: SchemaGraphField[] = [];
-
-    for (const field of message.fields) {
-      fields.push({
-        name: field.name,
-        type: field.fieldType,
-        kind: 'field',
-        repeated: field.modifier === 'repeated',
-        optional: field.modifier === 'optional',
-      });
-    }
-
-    for (const mapField of message.maps) {
-      fields.push({
-        name: mapField.name,
-        type: `map<${mapField.keyType}, ${mapField.valueType}>`,
-        kind: 'map',
-      });
-    }
-
-    for (const oneof of message.oneofs) {
-      for (const field of oneof.fields) {
-        fields.push({
-          name: `${oneof.name}.${field.name}`,
-          type: field.fieldType,
-          kind: 'oneof',
-          repeated: field.modifier === 'repeated',
-          optional: field.modifier === 'optional',
-        });
-      }
-    }
-
-    if (!nodes.has(id)) {
-      nodes.set(id, {
-        id,
-        label: message.name,
-        kind: 'message',
-        file: filePath,
-        package: pkg || undefined,
-        fields,
-      });
-    }
-
-    for (const nested of message.nestedMessages) {
-      this.addMessageNode(uri, id, nested, nodes);
-    }
-
-    for (const nestedEnum of message.nestedEnums) {
-      this.addEnumNode(uri, id, nestedEnum, nodes);
-    }
-  }
-
-  private addEnumNode(uri: string, pkg: string, enumDef: EnumDefinition, nodes: Map<string, SchemaGraphNode>): void {
-    const id = pkg ? `${pkg}.${enumDef.name}` : enumDef.name;
-    const filePath = URI.parse(uri).fsPath;
-
-    const fields: SchemaGraphField[] = enumDef.values.map(v => ({
-      name: v.name,
-      type: String(v.number),
-      kind: 'enumValue',
-    }));
-
-    if (!nodes.has(id)) {
-      nodes.set(id, {
-        id,
-        label: enumDef.name,
-        kind: 'enum',
-        file: filePath,
-        package: pkg || undefined,
-        fields,
-      });
-    }
-  }
-
-  private collectMessageEdges(
-    uri: string,
-    pkg: string,
-    message: MessageDefinition,
-    nodes: Map<string, SchemaGraphNode>,
-    edges: SchemaGraphEdge[]
-  ): void {
-    const id = pkg ? `${pkg}.${message.name}` : message.name;
-
-    const addEdge = (edge: SchemaGraphEdge) => {
-      edges.push(edge);
-    };
-
-    for (const field of message.fields) {
-      const target = this.analyzer.resolveType(field.fieldType, uri, pkg);
-      if (target && (target.kind === SymbolKind.Message || target.kind === SymbolKind.Enum)) {
-        this.ensureNodeForSymbol(target, nodes);
-        addEdge({
-          from: id,
-          to: target.fullName,
-          label: field.name,
-          kind: 'field',
-          repeated: field.modifier === 'repeated',
-          optional: field.modifier === 'optional',
-        });
-      }
-    }
-
-    for (const mapField of message.maps) {
-      this.addMapEdge(mapField, id, uri, pkg, nodes, edges);
-    }
-
-    for (const oneof of message.oneofs) {
-      for (const field of oneof.fields) {
-        const target = this.analyzer.resolveType(field.fieldType, uri, pkg);
-        if (target && (target.kind === SymbolKind.Message || target.kind === SymbolKind.Enum)) {
-          this.ensureNodeForSymbol(target, nodes);
-          addEdge({
-            from: id,
-            to: target.fullName,
-            label: `${oneof.name}.${field.name}`,
-            kind: 'oneof',
-            repeated: field.modifier === 'repeated',
-            optional: field.modifier === 'optional',
-          });
-        }
-      }
-    }
-
-    for (const nested of message.nestedMessages) {
-      const nestedId = pkg ? `${pkg}.${message.name}.${nested.name}` : `${message.name}.${nested.name}`;
-      addEdge({ from: id, to: nestedId, label: 'nested', kind: 'nested' });
-      this.collectMessageEdges(uri, id, nested, nodes, edges);
-    }
-
-    for (const nestedEnum of message.nestedEnums) {
-      const nestedId = pkg ? `${pkg}.${message.name}.${nestedEnum.name}` : `${message.name}.${nestedEnum.name}`;
-      addEdge({ from: id, to: nestedId, label: 'nested', kind: 'nested' });
-    }
-  }
-
-  private addMapEdge(
-    mapField: MapFieldDefinition,
-    ownerId: string,
-    uri: string,
-    pkg: string,
-    nodes: Map<string, SchemaGraphNode>,
-    edges: SchemaGraphEdge[]
-  ): void {
-    const target = this.analyzer.resolveType(mapField.valueType, uri, pkg);
-    if (target && (target.kind === SymbolKind.Message || target.kind === SymbolKind.Enum)) {
-      this.ensureNodeForSymbol(target, nodes);
-      edges.push({
-        from: ownerId,
-        to: target.fullName,
-        label: mapField.name,
-        kind: 'map',
-      });
-    }
-  }
-
-  private ensureNodeForSymbol(
-    symbol: { fullName: string; name: string; kind: SymbolKind; location: { uri: string } },
-    nodes: Map<string, SchemaGraphNode>
-  ): void {
-    if (nodes.has(symbol.fullName)) {
-      return;
-    }
-
-    const filePath = URI.parse(symbol.location.uri).fsPath;
-    nodes.set(symbol.fullName, {
-      id: symbol.fullName,
-      label: symbol.name,
-      kind: symbol.kind === SymbolKind.Enum ? 'enum' : 'message',
-      file: filePath,
-      package: this.extractPackageFromFullName(symbol.fullName),
-    });
-  }
-
-  private extractPackageFromFullName(fullName: string): string | undefined {
-    const parts = fullName.split('.');
-    if (parts.length <= 1) {
-      return undefined;
-    }
-    parts.pop();
-    return parts.join('.');
   }
 }

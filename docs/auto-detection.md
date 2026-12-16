@@ -148,7 +148,7 @@ buf.yaml not found. Create one with dependency 'buf.build/googleapis/googleapis'
 | -------------------------------------- | ----------------------------------------- |
 | `Protobuf: Detect and Configure Tools` | Manually trigger tool detection           |
 | `Protobuf: Add Buf Dependency`         | Interactively add a BSR module            |
-| `Protobuf: Export Buf Dependencies`    | Export dependencies for import resolution |
+| `Protobuf: Export Buf Dependencies (for import resolution)`    | Export dependencies for import resolution |
 
 ## Best Practices
 

@@ -27,7 +27,7 @@ Click the status bar indicator to open the toolchain management interface.
 ### Opening the Toolchain Manager
 
 1. Click the status bar indicator (bottom right)
-2. Or run the command: `Protobuf: Manage Toolchain`
+2. Or run the command: `Protobuf: Manage Protobuf Toolchain`
 
 ### Installing Tools
 

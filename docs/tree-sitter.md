@@ -1,6 +1,6 @@
 # Tree-sitter Parser
 
-The Protobuf VS Code extension uses [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) for parsing Protocol Buffer files. Tree-sitter provides robust, incremental parsing with excellent error recovery.
+The extension uses [Tree-sitter](https://tree-sitter.github.io/tree-sitter/) to parse Protocol Buffer files. The grammar compiles to WebAssembly and ships with the extension.
 
 ## Overview
 
@@ -31,14 +31,9 @@ Tree-sitter is enabled by default. To use the legacy built-in parser instead:
 
 The parser can be changed dynamically without restarting VS Code.
 
-````
+## Parsing behavior
 
-## Benefits
-
-- **Error Recovery**: Continues parsing even with syntax errors
-- **Incremental Parsing**: Re-parses only changed sections for better performance
-- **Modern Architecture**: Battle-tested parser generator
-- **Robust**: Handles edge cases and malformed input gracefully
+The [parser factory](../src/server/core/parserFactory.ts) uses Tree-sitter when available and can fall back to the legacy parser if initialization or parsing fails. The [Tree-sitter adapter](../src/server/core/treeSitterParser.ts) parses the document text and collects syntax errors from the tree. The extension can supply navigation while you are still editing a declaration. Check compilation before shipping the result.
 
 ## Supported Syntax
 
@@ -60,11 +55,11 @@ The Tree-sitter grammar is located at `tree-sitter-proto/grammar.js`.
 ### Building the WASM
 
 ```bash
-cd tree-sitter-proto
-npm run build
-````
+# From the repository root, after npm ci
+npm run build:tree-sitter
+```
 
-This compiles the grammar to WebAssembly (`tree-sitter-proto.wasm`) for use in the VS Code extension.
+The build uses Emscripten (`emcc`) or a running Docker engine. It creates `tree-sitter-proto/tree-sitter-proto.wasm` and copies it into `out/tree-sitter/`. Run `npm run build` to include it in `dist/` with the extension and language server. Set `REQUIRE_TREE_SITTER=1` for tests so a missing parser fails the run.
 
 ### Testing
 

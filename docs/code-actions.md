@@ -238,13 +238,24 @@ message User {
 }
 ```
 
-#### 3. Renumber Fields
+#### 3. Review field and enum numbering
 
-**When it appears:** When there are gaps in field numbers
+Changing existing field tags or enum numbers can make old data mean something different. Use renumbering while designing a new schema. In a published schema, keep existing numbers stable and reserve any retired field tags.
 
-**What it does:** Renumbers fields sequentially
+Place the cursor in a message or enum and open **Quick Fix**. When numbers would change, the action names the enclosing declaration, including parents such as `Delivery.Item`. The Command Palette also offers four scopes.
 
-**Example:**
+| Protobuf command | Scope |
+| --- | --- |
+| Renumber Fields in Message | The message at the cursor, or a message you select |
+| Renumber Fields from Cursor | The current field and following fields in the same message |
+| Renumber Enum Values | One enum you select |
+| Renumber All Fields in Document | Messages and enums throughout the file, including nested types |
+
+Check the filename, lines and old → new numbers in the confirmation. **Review changes** opens a searchable list. Selecting a change takes you to its original number without editing it. Run the command again when ready and choose **Apply changes** to apply the complete proposal. Dismissing either view cancels. If the document changes during review, the extension discards the proposal.
+
+By default, the extension skips reserved tags and the internal range 19000–19999. Enum values with `option allow_alias = true` keep their aliases. The separate `protobuf.renumber.onFormat` setting defaults to `false`. Enabling it allows automatic field numbering during formatting and source fixes without the interactive review.
+
+For example, consider this unpublished message.
 
 ```proto
 message User {
@@ -254,7 +265,7 @@ message User {
 }
 ```
 
-**After renumbering:**
+With the default increment and starting number, the reviewed result is
 
 ```proto
 message User {

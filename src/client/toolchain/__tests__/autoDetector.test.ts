@@ -228,6 +228,21 @@ describe('AutoDetector', () => {
       expect(result.buf).toBeUndefined();
     });
 
+    it('recovers bare tools from PATH without treating the first close as the final result', async () => {
+      mockFileExists.mockResolvedValue(false);
+      mockSpawn.mockImplementation((file: string) =>
+        file === '/bin/sh'
+          ? createMockProcess('wrapper 3.2\r\nadditional output', '', 0)
+          : createMockProcess('', '', 1, Object.assign(new Error('missing'), { code: 'ENOENT' }))
+      );
+      const { AutoDetector } = await import('../autoDetector');
+      const detector = new AutoDetector(mockContext as any, mockOutputChannel as any);
+      const result = await detector.detectTools();
+      expect(result.protoc).toEqual({ name: 'protoc', path: 'protoc', version: 'wrapper 3.2' });
+      expect(mockSpawn.mock.calls.every(([, , options]) => options.shell === false)).toBe(true);
+      expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
+    });
+
     it('should parse version from protoc output', async () => {
       const expectedProtocPath = path.join(getHomebrewBin(), 'protoc');
       mockFileExists.mockImplementation(async (p: string) => p === expectedProtocPath);

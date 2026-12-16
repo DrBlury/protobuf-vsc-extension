@@ -358,6 +358,134 @@ describe('SchemaGraphPanel', () => {
     });
   });
 
+  describe('editor bridge', () => {
+    const uri = 'file:///workspace/definitions.proto';
+    const nodeRange = { start: { line: 17, character: 10 }, end: { line: 17, character: 15 } };
+    const fieldRange = { start: { line: 19, character: 15 }, end: { line: 19, character: 20 } };
+    const id = 'orders.Order.Entry';
+    const graph: SchemaGraph = {
+      sourceUri: uri,
+      scope: 'file',
+      edges: [],
+      nodes: [
+        {
+          kind: 'message',
+          id,
+          label: 'Entry',
+          fullName: id,
+          uri,
+          file: 'definitions.proto',
+          nameRange: nodeRange,
+          fields: [{ kind: 'oneof', name: 'contact.phone', type: 'string', number: 1, nameRange: fieldRange }],
+        },
+      ],
+    };
+    const showSaveDialog = jest.fn();
+
+    async function open() {
+      mockClient.sendRequest.mockResolvedValue(graph);
+      SchemaGraphPanel.createOrShow(mockExtensionUri as never, mockClient, { uri, scope: 'file' });
+      await Promise.resolve();
+      return (mockWebviewPanel.webview.onDidReceiveMessage as jest.Mock).mock.calls[0][0] as (
+        message: unknown
+      ) => Promise<void>;
+    }
+
+    beforeEach(() => {
+      showSaveDialog.mockReset();
+      Object.assign(mockVscode.window, { showSaveDialog });
+    });
+
+    it('opens the exact nested declaration and oneof member, ignoring unknown identifiers and paths', async () => {
+      const receive = await open();
+      const doc = { getText: jest.fn().mockReturnValueOnce('Entry').mockReturnValueOnce('phone') };
+      mockVscode.workspace.openTextDocument.mockResolvedValue(doc);
+      await receive({ type: 'navigate', id: 'unlisted', uri: 'file:///outside.proto' });
+      await receive({ type: 'navigate', id, field: 10 });
+      await receive({ type: 'navigate', id, field: '0' });
+      expect(mockVscode.workspace.openTextDocument).not.toHaveBeenCalled();
+      await receive({ type: 'navigate', id, uri: 'file:///other.proto' });
+      await receive({ type: 'navigate', id, field: 0 });
+      expect(mockVscode.workspace.openTextDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ fsPath: '/workspace/definitions.proto' })
+      );
+      expect(doc.getText.mock.calls).toEqual([[nodeRange], [fieldRange]]);
+      expect(mockVscode.window.showTextDocument).toHaveBeenCalledTimes(2);
+      expect(mockVscode.window.showTextDocument).toHaveBeenLastCalledWith(
+        doc,
+        expect.objectContaining({ selection: fieldRange })
+      );
+    });
+
+    it('refreshes moved symbols instead of opening a stale range', async () => {
+      const receive = await open();
+      mockVscode.workspace.openTextDocument.mockResolvedValue({ getText: () => 'Other' });
+      await receive({ type: 'navigate', id });
+      expect(mockVscode.window.showTextDocument).not.toHaveBeenCalled();
+      expect(mockClient.sendRequest).toHaveBeenCalledTimes(2);
+      expect(mockWebviewPanel.webview.postMessage).toHaveBeenLastCalledWith({ type: 'graph-data', payload: graph });
+    });
+
+    it('limits clipboard actions to current declaration names', async () => {
+      const receive = await open();
+      await receive({ type: 'copy', id, full: true, value: 'ignore' });
+      await receive({ type: 'copy', id, full: false });
+      await receive({ type: 'copy', id: 'Missing' });
+      expect(mockVscode.env.clipboard.writeText.mock.calls).toEqual([[id], ['Entry']]);
+    });
+
+    it('coalesces edits and watcher events, and cancels pending work on disposal', async () => {
+      jest.useFakeTimers();
+      try {
+        await open();
+        const change = (mockVscode.workspace.onDidChangeTextDocument as jest.Mock).mock.calls[0][0];
+        const watcher = mockVscode.workspace.createFileSystemWatcher.mock.results[0]!.value;
+        const created = watcher.onDidCreate.mock.calls[0][0];
+        change({ document: { languageId: 'textproto' }, contentChanges: [{}] });
+        change({ document: { languageId: 'proto' }, contentChanges: [] });
+        jest.advanceTimersByTime(600);
+        expect(mockClient.sendRequest).toHaveBeenCalledTimes(1);
+        created();
+        jest.advanceTimersByTime(250);
+        change({ document: { languageId: 'proto' }, contentChanges: [{}] });
+        jest.advanceTimersByTime(250);
+        expect(mockClient.sendRequest).toHaveBeenCalledTimes(1);
+        jest.advanceTimersByTime(120);
+        expect(mockClient.sendRequest).toHaveBeenCalledTimes(2);
+        created();
+        (mockWebviewPanel.onDidDispose as jest.Mock).mock.calls[0][0]();
+        jest.advanceTimersByTime(500);
+        expect(mockClient.sendRequest).toHaveBeenCalledTimes(2);
+        expect(watcher.dispose).toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it.each([
+      ['svg', '<svg xmlns="http://www.w3.org/2000/svg"/>'],
+      ['pdf', '%PDF-1.3\n%%EOF'],
+      ['png', '\x89PNG\r\n\x1a\n'],
+    ])('writes %s bytes only to a matching user-selected file', async (format, prefix) => {
+      const receive = await open();
+      const bytes = Buffer.from(prefix, 'latin1');
+      const data = format === 'svg' ? prefix : bytes.toString('base64');
+      const destination = { fsPath: '/tmp/schema.' + format };
+      showSaveDialog
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce({ fsPath: '/tmp/wrong.proto' })
+        .mockResolvedValueOnce(destination);
+      await receive({ type: 'export', format, data: 'broken' });
+      expect(showSaveDialog).not.toHaveBeenCalled();
+      await receive({ type: 'export', format, data });
+      await receive({ type: 'export', format, data });
+      expect(mockVscode.workspace.fs.writeFile).not.toHaveBeenCalled();
+      await receive({ type: 'export', format, data });
+      expect(mockVscode.workspace.fs.writeFile).toHaveBeenCalledWith(destination, bytes);
+      expect(showSaveDialog).toHaveBeenCalledTimes(3);
+    });
+  });
+
   describe('message handling', () => {
     it('should register message handler', async () => {
       const mockGraphData: SchemaGraph = {
@@ -380,7 +508,7 @@ describe('SchemaGraphPanel', () => {
       expect(mockWebviewPanel.webview.onDidReceiveMessage).toHaveBeenCalled();
     });
 
-    it('should handle refresh message', async () => {
+    it('changes scope without accepting an untrusted replacement source', async () => {
       const mockGraphData: SchemaGraph = {
         nodes: [],
         edges: [],
@@ -407,7 +535,7 @@ describe('SchemaGraphPanel', () => {
 
       expect(mockClient.sendRequest).toHaveBeenCalledWith(
         'protobuf/getSchemaGraph',
-        expect.objectContaining({ scope: 'file', uri: 'file://other.proto' })
+        expect.objectContaining({ scope: 'file', uri: 'file://test.proto' })
       );
     });
   });

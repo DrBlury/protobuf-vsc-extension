@@ -17,12 +17,12 @@ Schema Diff provides:
 
 1. **From Command Palette**:
    - Press `Cmd/Ctrl+Shift+P`
-   - Run: `Protobuf: Diff Schema`
+   - Run: `Protobuf: Diff Schema with Git Ref`
    - Enter a Git reference (e.g., `HEAD~1`, `main`, `origin/main`)
 
 2. **From Context Menu**:
    - Right-click on a `.proto` file
-   - Select "Protobuf: Diff Schema"
+   - Select "Protobuf: Diff Schema with Git Ref"
    - Enter a Git reference
 
 3. **Prerequisites**:
@@ -53,21 +53,21 @@ The diff view opens in VS Code's built-in diff editor:
 
 ```bash
 # Compare current file against the previous commit
-Protobuf: Diff Schema → HEAD~1
+Protobuf: Diff Schema with Git Ref → HEAD~1
 ```
 
 ### Compare Against Main Branch
 
 ```bash
 # Compare current file against main branch
-Protobuf: Diff Schema → main
+Protobuf: Diff Schema with Git Ref → main
 ```
 
 ### Compare Against Specific Tag
 
 ```bash
 # Compare current file against a release tag
-Protobuf: Diff Schema → v1.0.0
+Protobuf: Diff Schema with Git Ref → v1.0.0
 ```
 
 ## Use Cases

@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package shipping.v1;
+
+// Use this service to trace a shipment from its RPC to the parcel details.
+service ShippingService {
+  rpc CreateShipment(CreateShipmentRequest) returns (Shipment);
+  rpc TrackShipment(TrackShipmentRequest) returns (stream ShipmentEvent);
+}
+
+message CreateShipmentRequest {
+  string order_id = 1;
+  Address destination = 2;
+  repeated Parcel parcels = 3;
+}
+
+message TrackShipmentRequest {
+  string tracking_id = 1;
+}
+
+message Shipment {
+  string tracking_id = 1;
+  Address destination = 2;
+  repeated Parcel parcels = 3;
+  DeliveryStatus status = 4;
+}
+
+message ShipmentEvent {
+  string event_id = 1;
+  DeliveryStatus status = 2;
+  string checkpoint = 3;
+  int64 occurred_at = 4;
+}
+
+message Address {
+  string street = 1;
+  string city = 2;
+  string postal_code = 3;
+  string country = 4;
+}
+
+message Parcel {
+  string sku = 1;
+  uint32 quantity = 2;
+  uint32 weight_grams = 3;
+}
+
+enum DeliveryStatus {
+  DELIVERY_STATUS_UNSPECIFIED = 0;
+  DELIVERY_STATUS_IN_TRANSIT = 1;
+  DELIVERY_STATUS_DELIVERED = 2;
+}

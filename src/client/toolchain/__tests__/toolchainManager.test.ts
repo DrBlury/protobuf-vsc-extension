@@ -182,7 +182,7 @@ describe('ToolchainManager', () => {
       mockFileExists.mockResolvedValue(false);
 
       // First spawn fails (ENOENT), second with shell succeeds
-      const failProcess = createMockProcess('', '', 1, new Error('ENOENT'));
+      const failProcess = createMockProcess('', '', 1, Object.assign(new Error('missing'), { code: 'ENOENT' }));
       const successProcess = createMockProcess('libprotoc 33.0\n', '', 0);
 
       let callCount = 0;
@@ -196,8 +196,11 @@ describe('ToolchainManager', () => {
 
       await flushPromisesAndTimers();
 
-      // Should have called spawn multiple times (with and without shell)
-      expect(mockSpawn.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(mockSpawn.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(mockSpawn.mock.calls.every(([, , options]) => options.shell === false)).toBe(true);
+      expect(mockOutputChannel.appendLine).toHaveBeenCalledWith(
+        expect.stringContaining('protoc detected: libprotoc 33.0')
+      );
     });
 
     it('should detect tools in extension managed directory', async () => {
@@ -225,7 +228,9 @@ describe('ToolchainManager', () => {
       expect(mockFileExists).toHaveBeenCalledWith(managedProtocPath);
     });
 
-    it('should handle tool not found gracefully', async () => {
+    it('logs a missing configured tool and failed automatic detection without a startup prompt', async () => {
+      const configured = path.join(getTestWorkspace(), 'missing tool', 'protoc');
+      mockConfiguration.set('protobuf.protoc.path', configured);
       mockFileExists.mockResolvedValue(false);
 
       // Spawn always fails
@@ -237,8 +242,13 @@ describe('ToolchainManager', () => {
 
       await flushPromisesAndTimers();
 
-      // Should not throw, just log
-      expect(mockOutputChannel.appendLine).toHaveBeenCalled();
+      expect(mockOutputChannel.appendLine).toHaveBeenCalledWith(
+        expect.stringContaining('Configured path not found: ' + configured)
+      );
+      expect(mockOutputChannel.appendLine).toHaveBeenCalledWith(expect.stringContaining('Could not detect protoc'));
+      expect(mockVscode.window.showWarningMessage).not.toHaveBeenCalled();
+      expect(mockVscode.window.showErrorMessage).not.toHaveBeenCalled();
+      expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
     });
   });
 

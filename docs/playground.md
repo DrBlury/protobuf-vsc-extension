@@ -38,7 +38,7 @@ To enable server reflection in your server:
 #### Toolchain Manager
 
 1. Open the Command Palette (`Cmd/Ctrl+Shift+P`).
-2. Run `Protobuf: Manage Toolchain`.
+2. Run `Protobuf: Manage Protobuf Toolchain`.
 3. Select `Install grpcurl`
 
 #### Manual Installation
@@ -79,7 +79,7 @@ If grpcurl is installed in a non-standard location, configure the path in your s
 
 1. Open a `.proto` file with service definitions, or use reflection mode with a running server.
 2. Press `Cmd/Ctrl+Shift+P`.
-3. Run `Protobuf: Open Playground`.
+3. Run `Protobuf: Open Request Playground`.
 
 ### Playground Interface
 

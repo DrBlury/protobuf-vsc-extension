@@ -1,6 +1,6 @@
 # Settings Reference
 
-Complete reference for all Protobuf VSC extension settings.
+These settings and defaults correspond to the [extension manifest](../package.json). Run `npm run test:docs` from the repository root to verify them.
 
 ## Configuration Location
 
@@ -11,7 +11,39 @@ Settings can be configured in:
 
 ## Settings Categories
 
+### Parsing and editor features
+
+#### `protobuf.parser`
+
+- **Type**: `"tree-sitter"` | `"legacy"`
+- **Default**: `"tree-sitter"`
+- **Description**: Choose the parser used for language features. See [the parser guide](tree-sitter.md).
+
+#### `protobuf.semanticHighlighting.enabled`
+
+- **Type**: `"hybrid"` | `"semantic"` | `"textmate"`
+- **Default**: `"textmate"`
+- **Description**: Use the TextMate grammar, a mix of grammar and semantic highlighting, or semantic highlighting.
+
+#### `protobuf.enableBetaFeatures`
+
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**: Enable experimental features including the request playground. Reload the extension after changing this setting.
+
 ### Diagnostics
+
+#### `protobuf.diagnostics.editionFeatures`
+
+- **Type**: `boolean`
+- **Default**: `true`
+- **Description**: Check for missing edition declarations and edition-specific usage.
+
+#### `protobuf.diagnostics.breakingChanges`
+
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**: Request baseline diagnostics. Also enable `protobuf.breaking.enabled` and choose a baseline. The [manual comparison](breaking-changes.md) works independently.
 
 #### `protobuf.diagnostics.enabled`
 
@@ -120,10 +152,16 @@ Settings can be configured in:
 ##### `protobuf.diagnostics.severity.breakingChanges`
 
 - **Type**: `"error" | "warning" | "information" | "hint" | "none"`
-- **Default**: `"warning"`
+- **Default**: `"error"`
 - **Description**: Severity level for breaking changes. Use `"none"` to disable breaking-change diagnostics.
 
 ### Formatter
+
+#### `protobuf.formatter.preserveMultiLineFields`
+
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**: Keep field declarations split across lines when using the built-in formatter.
 
 #### `protobuf.formatter.enabled`
 
@@ -332,6 +370,32 @@ These sources now populate the analyzer automatically, so most projects no longe
 
 Ignored file events are discarded before they reach the language server or trigger a sidebar refresh. In an unscoped workspace, VS Code still owns the underlying recursive watcher; use `files.watcherExclude` when a build directory must also be excluded at the editor watcher level. Setting `protobuf.protoSrcsDir` scopes the underlying proto watcher itself.
 
+### Organizing imports and suggesting dependencies
+
+#### `protobuf.organizeImports.enabled`
+
+- **Type**: `boolean`
+- **Default**: `true`
+- **Description**: Allow the extension to sort and group imports.
+
+#### `protobuf.organizeImports.groupByCategory`
+
+- **Type**: `boolean`
+- **Default**: `true`
+- **Description**: Group well-known, third-party and local imports separately.
+
+#### `protobuf.dependencySuggestion.enabled`
+
+- **Type**: `boolean`
+- **Default**: `true`
+- **Description**: Offer dependency suggestions when imports cannot be resolved.
+
+#### `protobuf.dependencySuggestion.autoAdd`
+
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**: Allow dependency suggestions to change the configuration without a prompt. Leave disabled to review changes.
+
 ### Renumbering
 
 #### `protobuf.renumber.startNumber`
@@ -374,6 +438,18 @@ Ignored file events are discarded before they reach the language server or trigg
 - **Description**: Automatically renumber fields sequentially when formatting
 
 ### Code Generation
+
+#### `protobuf.codegen.generateOnSave`
+
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**: Run the selected generator on save.
+
+#### `protobuf.codegen.tool`
+
+- **Type**: `"protoc"` | `"buf"`
+- **Default**: `"buf"`
+- **Description**: Choose the executable used to generate code.
 
 #### `protobuf.codegen.profiles`
 
@@ -486,7 +562,7 @@ Ignored file events are discarded before they reach the language server or trigg
 
 - **Type**: `string`
 - **Default**: `"grpcurl"`
-- **Description**: Path to the grpcurl CLI used by the Protobuf Playground for making gRPC requests. Can be installed via the toolchain manager (`Protobuf: Manage Toolchain`).
+- **Description**: Path to the grpcurl CLI used by the Protobuf Playground for making gRPC requests. Can be installed via the toolchain manager (`Protobuf: Manage Protobuf Toolchain`).
 
 ### Binary Inspector
 
@@ -601,6 +677,12 @@ Ignored file events are discarded before they reach the language server or trigg
 
 ### Clang Format
 
+#### `protobuf.clangFormat.configPath`
+
+- **Type**: `string`
+- **Default**: `""`
+- **Description**: Path to a custom clang-format configuration. Supports `${workspaceFolder}`.
+
 #### `protobuf.clangFormat.enabled`
 
 - **Type**: `boolean`
@@ -639,6 +721,20 @@ When `protobuf.formatter.preset` is set to `"buf"`, the extension uses `buf form
 - Buf format uses the formatting rules defined by Buf
 - Range formatting falls back to the built-in formatter
 - Requires `buf` to be available (see [Toolchain Management](./toolchain.md))
+
+### Debug logging
+
+#### `protobuf.debug.logLevel`
+
+- **Type**: `"error"` | `"warn"` | `"info"` | `"debug"` | `"verbose"`
+- **Default**: `"info"`
+- **Description**: Set the language server log level.
+
+#### `protobuf.debug.verboseLogging`
+
+- **Type**: `boolean`
+- **Default**: `false`
+- **Description**: Enable additional debug output. Review logs for source text and private paths before sharing.
 
 ## Variable Substitution
 

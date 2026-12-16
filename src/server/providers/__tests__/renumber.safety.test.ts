@@ -3,6 +3,9 @@ import * as path from 'path';
 import { Language } from 'web-tree-sitter';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { ProtoParser } from '../../core/parser';
+import { CodeActionKind } from 'vscode-languageserver/node';
+import { SemanticAnalyzer } from '../../core/analyzer';
+import { CodeActionsProvider } from '../codeActions';
 import { RenumberProvider } from '../renumber';
 
 import type { IProtoParser } from '../../core/parserFactory';
@@ -42,6 +45,173 @@ describe.each(parserModes)('renumber source preservation and reserved tags (%s)'
       parser = new ProtoParser();
     }
   });
+  it('targets the nested type under the cursor, never another scope with the same leaf name', () => {
+    const text = [
+      'syntax = "proto3";',
+      'message Checkout {',
+      '  message Item { string sku = 13; }',
+      '  enum State { NONE = 0; READY = 7; }',
+      '}',
+      'message Delivery {',
+      '  message Item {',
+      '    reserved 1, 3;',
+      '    // enum State { }',
+      '    string label = 23;',
+      '    int32 count = 42;',
+      '  }',
+      '  enum State { NONE = 0; READY = 9; }',
+      '  string destination = 7;',
+      '}',
+      '// message Delivery { }',
+    ].join('\r\n');
+    const { document, provider } = setup(text);
+    expect(TextDocument.applyEdits(document, provider.renumberMessage(text, uri, 'Delivery.Item'))).toBe(
+      text.replace('label = 23', 'label = 2').replace('count = 42', 'count = 4')
+    );
+    expect(TextDocument.applyEdits(document, provider.renumberEnum(text, uri, 'Delivery.State'))).toBe(
+      text.replace('READY = 9', 'READY = 1')
+    );
+    expect(provider.renumberMessage(text, uri, 'Item')).toEqual([]);
+    expect(provider.renumberEnum(text, uri, 'State')).toEqual([]);
+    expect(provider.getNextFieldNumber(text, uri, 'Delivery.Item')).toBe(43);
+    expect(provider.getNextEnumNumber(text, uri, 'Delivery.State')).toBe(10);
+    expect(provider.renumberFromField(text, uri, document.positionAt(text.indexOf('READY = 9')))).toEqual([]);
+
+    const actions = new CodeActionsProvider(new SemanticAnalyzer(), provider);
+    function at(needle: string, only?: string[]) {
+      const cursor = document.positionAt(text.indexOf(needle));
+      return actions
+        .getCodeActions(uri, { start: cursor, end: cursor }, { diagnostics: [], only }, text)
+        .filter(action => action.title.includes('Renumber'));
+    }
+    for (const [needle, name, cmd] of [
+      ['label = 23', 'Delivery.Item', 'protobuf.renumberMessage'],
+      ['READY = 9', 'Delivery.State', 'protobuf.renumberEnum'],
+      ['destination = 7', 'Delivery', 'protobuf.renumberMessage'],
+    ] as const) {
+      const fixes = at(needle);
+      expect(fixes).toHaveLength(1);
+      expect(fixes[0]?.title).toContain(name);
+      expect(fixes[0]?.command).toMatchObject({ command: cmd, arguments: [uri, name] });
+      expect(fixes[0]?.edit).toBeUndefined();
+    }
+    expect(at('// message Delivery')).toEqual([]);
+    expect(at('label = 23', [CodeActionKind.SourceFixAll])).toEqual([]);
+    const refactors = at('label = 23', [CodeActionKind.RefactorRewrite]);
+    expect(refactors.map(action => action.command?.command)).toEqual([
+      'protobuf.renumberFromCursor',
+      'protobuf.renumberDocument',
+    ]);
+  });
+
+  it('resolves deep targets, exact top-level names and unique legacy short names', () => {
+    const text =
+      'syntax="proto3"; message A { message B { message Item { string x = 9; } enum Mode { NONE=0; ON=7; } } } message Item { string y = 8; }';
+    const { document, provider } = setup(text);
+    expect(TextDocument.applyEdits(document, provider.renumberMessage(text, uri, 'A.B.Item'))).toBe(
+      text.replace('x = 9', 'x = 1')
+    );
+    expect(TextDocument.applyEdits(document, provider.renumberMessage(text, uri, 'Item'))).toBe(
+      text.replace('y = 8', 'y = 1')
+    );
+    expect(provider.renumberEnum(text, uri, 'Mode')).toEqual(provider.renumberEnum(text, uri, 'A.B.Mode'));
+    expect(provider.renumberMessage(text, uri, 'A.Item')).toEqual([]);
+  });
+
+  it('keeps explicit enum aliases together across reservations, gaps and custom increments', () => {
+    const text =
+      'syntax="proto3"; enum Status { option allow_alias = true; reserved 2 to 4; ZERO = 0; STARTED = 11; PENDING = 13; RUNNING = 11; NONE = 0; }';
+    const { provider, document, renumber } = setup(text);
+    provider.updateSettings({ increment: 2 });
+    const want = text.replaceAll('= 11', '= 6').replace('= 13', '= 8');
+    expect(renumber()).toBe(want);
+    expect(TextDocument.applyEdits(document, provider.renumberEnum(text, uri, 'Status'))).toBe(want);
+    expect(provider.renumberEnum(want, uri, 'Status')).toEqual([]);
+    const invalid = text.replace('allow_alias = true', 'allow_alias = false');
+    const repaired = TextDocument.applyEdits(
+      TextDocument.create(uri, 'proto', 1, invalid),
+      provider.renumberEnum(invalid, uri, 'Status')
+    );
+    expect(repaired).toContain('RUNNING = 10; NONE = 12;');
+  });
+
+  it('never assigns numbers to nested declarations or comments in an automatic source action', () => {
+    const text = [
+      'syntax="proto3";',
+      'message Shipment {',
+      '  message Item {',
+      '    string id = 1;',
+      '  }',
+      '  oneof status {',
+      '    string label = 1;',
+      '  }',
+      '  enum Priority { NORMAL = 0; HIGH = 12; }',
+      '  /*',
+      '    string fake;',
+      '  */',
+      '}',
+    ].join('\r\n');
+    const { document, provider } = setup(text);
+    const actions = new CodeActionsProvider(new SemanticAnalyzer(), provider);
+    actions.updateSettings({ renumberOnFormat: true });
+    const cursor = document.positionAt(text.indexOf('Shipment'));
+    const fixes = actions.getCodeActions(
+      uri,
+      { start: cursor, end: cursor },
+      { diagnostics: [], only: [CodeActionKind.SourceFixAll] },
+      text
+    );
+    expect(fixes.filter(action => action.title.includes('Assign'))).toEqual([]);
+  });
+
+  it('inserts just the missing tag before comments and semicolons, honoring future tags and reservations', () => {
+    const text = [
+      'syntax="proto3";',
+      'message Shipment {',
+      '  message Item {',
+      '    reserved 1, 4;',
+      '    string sku /* assigned later */; // preserve',
+      '    string label = 2;',
+      '    map<string,string> metadata;',
+      '  }',
+      '  string untouched = 9;',
+      '}',
+    ].join('\r\n');
+    const { document, provider } = setup(text);
+    const actions = new CodeActionsProvider(new SemanticAnalyzer(), provider);
+    actions.updateSettings({ renumberOnFormat: true });
+    const cursor = document.positionAt(text.indexOf('sku'));
+    const source = (kind: string) =>
+      actions
+        .getCodeActions(uri, { start: cursor, end: cursor }, { diagnostics: [], only: [kind] }, text)
+        .filter(action => action.title.includes('Assign'));
+    const fixes = source(CodeActionKind.SourceFixAll);
+    expect(fixes.map(action => action.title)).toEqual(['Assign field numbers in message Shipment.Item']);
+    const edits = fixes[0]!.edit!.changes![uri]!;
+    expect(edits.every(edit => edit.range.start.character === edit.range.end.character)).toBe(true);
+    expect(TextDocument.applyEdits(document, edits)).toBe(
+      text.replace('sku /*', 'sku = 3 /*').replace('metadata;', 'metadata = 5;')
+    );
+    expect(source(CodeActionKind.SourceOrganizeImports)).toEqual([]);
+  });
+
+  it('repairs only the reported inline tag and skips explicit, oneof and map numbers', () => {
+    const text =
+      'syntax="proto3"; message M { reserved 1 to 3; string first = 4; oneof data { bytes value = 5; } map<string,string> item = 6; string broken = 1; }';
+    const { document, provider } = setup(text);
+    const cursor = document.positionAt(text.indexOf('string broken'));
+    const range = { start: cursor, end: cursor };
+    const actions = new CodeActionsProvider(new SemanticAnalyzer(), provider);
+    const context = { diagnostics: [{ range, message: 'Field number 1 is reserved' }] };
+    const fix = actions
+      .getCodeActions(uri, range, context, text)
+      .find(action => action.title === 'Change field number to 7');
+    expect(TextDocument.applyEdits(document, fix!.edit!.changes![uri]!)).toBe(text.replace('broken = 1', 'broken = 7'));
+    const exhausted = text.replace('1 to 3', '1 to max');
+    const fixes = actions.getCodeActions(uri, range, context, exhausted);
+    expect(fixes.some(action => action.title.startsWith('Change field number'))).toBe(false);
+  });
+
   it('respects nondecimal reservations, group tags, and extension ranges with comments', () => {
     const text = `syntax = "proto2";
 message Test {

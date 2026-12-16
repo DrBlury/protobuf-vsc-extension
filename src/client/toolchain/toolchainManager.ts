@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import { downloadFile } from './download';
+import { probeToolVersion } from './toolVersion';
 import { spawn } from 'child_process';
 // Note: We still need Node.js fs for streaming downloads and chmod operations
 // which VS Code's abstract filesystem doesn't support
@@ -117,7 +118,7 @@ export class ToolchainManager {
 
     // Always check all tools for detection
     for (const name of this.tools.keys()) {
-      await this.checkTool(name, '--version');
+      await this.checkTool(name);
     }
 
     this.updateStatusBar();
@@ -152,18 +153,6 @@ export class ToolchainManager {
         return configuredPath;
       }
       this.outputChannel.appendLine(`  ✗ Configured path not found: ${configuredPath}`);
-      // Show user-visible warning for configured but missing tool path
-      const settingsKey = `${configPath.section}.${configPath.key}`;
-      vscode.window
-        .showWarningMessage(
-          `Protobuf: Configured ${name} path not found: ${configuredPath}. Falling back to auto-detection.`,
-          'Open Settings'
-        )
-        .then(selection => {
-          if (selection === 'Open Settings') {
-            vscode.commands.executeCommand('workbench.action.openSettings', settingsKey);
-          }
-        });
     }
 
     // 2. Check common installation paths first (system tools have priority)
@@ -192,23 +181,16 @@ export class ToolchainManager {
     return binaryName;
   }
 
-  private async checkTool(name: string, versionFlag: string): Promise<void> {
+  private async checkTool(name: string): Promise<void> {
     const toolCmd = await this.findToolPath(name);
-
-    try {
-      const version = await this.getToolVersion(toolCmd, versionFlag);
-      const toolInfo = this.tools.get(name)!;
-      toolInfo.status = ToolStatus.Installed;
-      toolInfo.version = version;
-      toolInfo.path = toolCmd;
-      this.outputChannel.appendLine(`✓ ${name} detected: ${version} (${toolCmd})`);
-    } catch (e) {
-      const toolInfo = this.tools.get(name)!;
-      toolInfo.status = ToolStatus.NotInstalled;
-      toolInfo.path = undefined;
-      toolInfo.version = undefined;
-      this.outputChannel.appendLine(`✗ Could not find ${name}: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    const version = await probeToolVersion(toolCmd);
+    const toolInfo = this.tools.get(name)!;
+    toolInfo.status = version ? ToolStatus.Installed : ToolStatus.NotInstalled;
+    toolInfo.version = version;
+    toolInfo.path = version ? toolCmd : undefined;
+    this.outputChannel.appendLine(
+      version ? `✓ ${name} detected: ${version} (${toolCmd})` : `✗ Could not detect ${name} (${toolCmd})`
+    );
   }
 
   /**
@@ -231,54 +213,6 @@ export class ToolchainManager {
   private getManagedToolPath(name: string): string {
     const ext = os.platform() === 'win32' ? '.exe' : '';
     return path.join(this.binPath, name + ext);
-  }
-
-  private async getToolVersion(cmd: string, flag: string): Promise<string> {
-    return new Promise((resolve, reject) => {
-      // Don't use shell: true initially to properly handle paths with spaces
-      const proc = spawn(cmd, [flag]);
-      let output = '';
-      let errorOutput = '';
-
-      proc.stdout.on('data', (data: Buffer) => (output += data.toString('utf8')));
-      proc.stderr.on('data', (data: Buffer) => (errorOutput += data.toString('utf8')));
-
-      proc.on('close', code => {
-        if (code === 0) {
-          resolve((output || errorOutput).trim());
-        } else {
-          reject(new Error(`Process exited with code ${code}: ${errorOutput || output}`));
-        }
-      });
-
-      proc.on('error', () => {
-        // Fallback: try with shell to pick up PATH from shell configuration
-        // GUI apps on macOS/Linux don't inherit shell PATH
-        // Only use shell fallback for simple command names (no path separators)
-        // to avoid breaking paths with spaces
-        const isSimpleCommand = !cmd.includes(path.sep) && !cmd.includes('/');
-        if (!isSimpleCommand) {
-          reject(new Error(`Command not found: ${cmd}`));
-          return;
-        }
-        const procWithShell = spawn(cmd, [flag], { shell: true });
-        let shellOutput = '';
-        let shellErrorOutput = '';
-
-        procWithShell.stdout.on('data', (data: Buffer) => (shellOutput += data.toString('utf8')));
-        procWithShell.stderr.on('data', (data: Buffer) => (shellErrorOutput += data.toString('utf8')));
-
-        procWithShell.on('close', code => {
-          if (code === 0) {
-            resolve((shellOutput || shellErrorOutput).trim());
-          } else {
-            reject(new Error(`Process exited with code ${code}: ${shellErrorOutput || shellOutput}`));
-          }
-        });
-
-        procWithShell.on('error', err => reject(err));
-      });
-    });
   }
 
   private updateStatusBar(): void {

@@ -1,0 +1,11 @@
+{
+  "name": "Protobuf VSC",
+  "colors": {
+    "ink": "#092658",
+    "paper": "#FFF6E5",
+    "night": "#0C2755",
+    "highlight": "#FBF6E9",
+    "accent": "#FFB825",
+    "secondary": "#7BDCCD"
+  }
+}

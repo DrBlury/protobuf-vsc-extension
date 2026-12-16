@@ -366,8 +366,9 @@ message Outer {
 }`;
       const range: Range = { start: { line: 3, character: 4 }, end: { line: 3, character: 10 } };
       const actions = provider.getCodeActions(text, 'file:///test.proto', range);
-      const innerAction = actions.find(a => a.title?.includes("'Inner'"));
-      expect(innerAction).toBeDefined();
+      const innerAction = actions.find(action => action.command?.command === 'protobuf.renumberMessage');
+      expect(innerAction?.title).toContain('Outer.Inner');
+      expect(innerAction?.command?.arguments).toEqual(['file:///test.proto', 'Outer.Inner']);
     });
 
     it('should not find message when position is outside', () => {

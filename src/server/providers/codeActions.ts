@@ -8,14 +8,13 @@ import { sourceTokens } from './sourceTokens';
 import { missingSemicolonEdits } from './semicolons';
 import { MigrationProvider } from './migration';
 import { CodeActionKind } from 'vscode-languageserver/node';
-import type { ProtoFile, MessageDefinition } from '../core/ast';
+import type { MessageDefinition } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
-import type { RenumberProvider } from './renumber';
-import { FIELD_NUMBER } from '../utils/constants';
+import { NumberRangeError, type RenumberProvider } from './renumber';
 import { logger } from '../utils/logger';
 import type { CodeActionContext, CodeActionsSettings } from './codeActions/index';
 import { DEFAULT_CODE_ACTIONS_SETTINGS, splitLines } from './codeActions/index';
-import { findEnclosingMessageName, findEnclosingEnumName, getWordAtRange } from './codeActions/index';
+import { getWordAtRange } from './codeActions/index';
 
 // Re-export types for external consumers
 export type { CodeActionContext, CodeActionsSettings } from './codeActions/index';
@@ -23,6 +22,17 @@ export type { CodeActionContext, CodeActionsSettings } from './codeActions/index
 /** Plain text of a diagnostic message, which newer LSP versions also allow as MarkupContent. */
 function messageText(diagnostic: { message: string | { value: string } }): string {
   return typeof diagnostic.message === 'string' ? diagnostic.message : diagnostic.message.value;
+}
+
+function numberProposal<T>(prepare: () => T): T | undefined {
+  try {
+    return prepare();
+  } catch (error) {
+    if (error instanceof NumberRangeError) {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 export class CodeActionsProvider {
@@ -49,9 +59,11 @@ export class CodeActionsProvider {
     const getSemicolons = () => (semicolons ??= missingSemicolonEdits(documentText));
 
     // Generate quick fixes for diagnostics
-    for (const diagnostic of context.diagnostics) {
-      const fixes = this.getQuickFixes(uri, diagnostic, documentText, getSemicolons);
-      actions.push(...fixes);
+    if (!requestedKinds || requestedKinds.includes(CodeActionKind.QuickFix)) {
+      for (const diagnostic of context.diagnostics) {
+        const fixes = this.getQuickFixes(uri, diagnostic, documentText, getSemicolons);
+        actions.push(...fixes);
+      }
     }
 
     // Source-organize imports: add missing imports in one go so users can hook this to codeActionsOnSave
@@ -96,21 +108,15 @@ export class CodeActionsProvider {
       !requestedKinds ||
       requestedKinds.some(k => k === CodeActionKind.Source || k.startsWith(CodeActionKind.Source))
     ) {
-      if (this.settings.renumberOnFormat) {
-        const renumberAction = this.createRenumberDocumentAction(uri, documentText);
+      if (
+        this.settings.renumberOnFormat &&
+        (!requestedKinds ||
+          requestedKinds.some(kind => kind === CodeActionKind.Source || kind === CodeActionKind.SourceFixAll))
+      ) {
+        const renumberAction = numberProposal(() => this.createRenumberDocumentAction(uri, documentText, range));
         if (renumberAction) {
           actions.push(renumberAction);
         }
-
-        const messageName = findEnclosingMessageName(range, documentText);
-        if (messageName) {
-          const addNumbers = this.createNumberFieldsInMessageAction(uri, documentText, range, messageName);
-          if (addNumbers) {
-            actions.push(addNumbers);
-          }
-        }
-      } else {
-        logger.info('Skipping renumber source actions because renumberOnFormat=false');
       }
 
       // Only provide semicolon fix when formatter is enabled
@@ -124,30 +130,23 @@ export class CodeActionsProvider {
       }
     }
 
-    // Quick-fix: renumber only the current enum if applicable
-    // Check enum first - if inside an enum, don't show message renumber action
-    const enumName = findEnclosingEnumName(range, documentText);
-    if (enumName) {
-      const enumRenumber = this.createRenumberEnumAction(uri, documentText, enumName);
-      if (enumRenumber) {
-        actions.push(enumRenumber);
-      }
-    } else {
-      // Quick-fix: renumber only the current message if applicable
-      // Only add this if there's no diagnostic-triggered renumber action already added
-      const messageName = findEnclosingMessageName(range, documentText);
-      const hasRenumberDiagnostic = context.diagnostics.some(d => {
-        const msg = messageText(d).toLowerCase();
-        return (
-          msg.includes('not strictly increasing') ||
-          msg.includes('gap in field numbers') ||
-          (msg.includes('duplicate field number') && msg.includes('oneof'))
-        );
-      });
-      if (messageName && !hasRenumberDiagnostic) {
-        const messageRenumber = this.createRenumberMessageAction(uri, documentText, messageName);
-        if (messageRenumber) {
-          actions.push(messageRenumber);
+    // Resolve the innermost declaration once from the current source, not a
+    // preceding line or unrelated diagnostic. Keep these interactive commands
+    // out of source actions such as organize imports and fix-all on save.
+    if (
+      !requestedKinds ||
+      requestedKinds.some(
+        kind =>
+          kind === CodeActionKind.QuickFix ||
+          kind === CodeActionKind.Refactor ||
+          kind === CodeActionKind.RefactorRewrite
+      )
+    ) {
+      const proposals = numberProposal(() => this.renumberProvider.getCodeActions(documentText, uri, range));
+      for (const action of proposals ?? []) {
+        const requested = requestedKinds?.some(kind => action.kind === kind || action.kind?.startsWith(kind + '.'));
+        if (requested ?? action.kind === CodeActionKind.QuickFix) {
+          actions.push(action);
         }
       }
     }
@@ -233,49 +232,18 @@ export class CodeActionsProvider {
     return actions;
   }
 
-  private createRenumberDocumentAction(uri: string, documentText: string): CodeAction | null {
-    const edits = this.renumberProvider.renumberDocument(documentText, uri);
+  private createRenumberDocumentAction(uri: string, documentText: string, range: Range): CodeAction | null {
+    // Match the formatter's field-only policy. Complete missing tags without
+    // simultaneously normalizing the numbers that were already present.
+    const missing = this.renumberProvider.assignMissingNumbers(documentText, uri, range.start);
+    const edits = missing?.edits ?? this.renumberProvider.renumberDocument(documentText, uri, false);
     if (edits.length === 0) {
       return null;
     }
 
     return {
-      title: 'Assign/normalize field numbers',
+      title: missing ? 'Assign field numbers in message ' + missing.name : 'Assign/normalize field numbers',
       kind: CodeActionKind.SourceFixAll,
-      edit: {
-        changes: {
-          [uri]: edits,
-        },
-      },
-    };
-  }
-
-  private createRenumberMessageAction(uri: string, documentText: string, messageName: string): CodeAction | null {
-    const edits = this.renumberProvider.renumberMessage(documentText, uri, messageName);
-    if (edits.length === 0) {
-      return null;
-    }
-
-    return {
-      title: `Renumber fields in message ${messageName}`,
-      kind: CodeActionKind.QuickFix,
-      edit: {
-        changes: {
-          [uri]: edits,
-        },
-      },
-    };
-  }
-
-  private createRenumberEnumAction(uri: string, documentText: string, enumName: string): CodeAction | null {
-    const edits = this.renumberProvider.renumberEnum(documentText, uri, enumName);
-    if (edits.length === 0) {
-      return null;
-    }
-
-    return {
-      title: `Renumber values in enum ${enumName}`,
-      kind: CodeActionKind.QuickFix,
       edit: {
         changes: {
           [uri]: edits,
@@ -488,16 +456,6 @@ export class CodeActionsProvider {
           },
         },
       });
-    }
-
-    if (message.includes('duplicate field number') && message.includes('oneof')) {
-      const messageName = findEnclosingMessageName(diagnostic.range, documentText);
-      if (messageName) {
-        const renumber = this.createRenumberMessageAction(uri, documentText, messageName);
-        if (renumber) {
-          fixes.push(renumber);
-        }
-      }
     }
 
     if (message.includes('should not use modifier') && message.includes('oneof')) {
@@ -828,16 +786,6 @@ export class CodeActionsProvider {
       }
     }
 
-    if (message.includes('not strictly increasing') || message.includes('gap in field numbers')) {
-      const messageName = findEnclosingMessageName(diagnostic.range, documentText);
-      if (messageName) {
-        const renumber = this.createRenumberMessageAction(uri, documentText, messageName);
-        if (renumber) {
-          fixes.push(renumber);
-        }
-      }
-    }
-
     // Incorrect import path for resolved type
     if (message.includes('should be imported via')) {
       const match = messageText(diagnostic).match(/via "([^"]+)" .*"([^"]+)"/i);
@@ -926,66 +874,23 @@ export class CodeActionsProvider {
       );
     }
 
-    // Fix duplicate field number - only if renumbering is enabled
-    if (message.includes('duplicate field number')) {
-      logger.info(`Code action: duplicate field number detected, renumberOnFormat=${this.settings.renumberOnFormat}`);
-
-      if (this.settings.renumberOnFormat) {
-        logger.info(`Code action: offering quick fix for duplicate field number`);
-        const file = this.analyzer.getFile(uri);
-        if (file) {
-          const nextNumber = this.findNextAvailableFieldNumber(file, documentText, diagnostic.range);
-
-          // Find the field number in the line and suggest changing it
-          const lines = splitLines(documentText);
-          const line = lines[diagnostic.range.start.line];
-          if (line) {
-            const numberMatch = line.match(/=\s*(\d+)/);
-
-            if (numberMatch) {
-              const newLine = line.replace(/=\s*\d+/, `= ${nextNumber}`);
-              fixes.push(
-                this.createQuickFix(
-                  `Change field number to ${nextNumber}`,
-                  uri,
-                  {
-                    start: { line: diagnostic.range.start.line, character: 0 },
-                    end: { line: diagnostic.range.start.line, character: line.length },
-                  },
-                  newLine,
-                  diagnostic
-                )
-              );
-            }
-          }
-        }
-      }
-    }
-
-    // Fix reserved field number usage
-    if (message.includes('field number') && message.includes('is reserved')) {
-      const file = this.analyzer.getFile(uri);
-      if (file) {
-        const nextNumber = this.findNextAvailableFieldNumber(file, documentText, diagnostic.range);
-
-        const lines = splitLines(documentText);
-        const line = lines[diagnostic.range.start.line];
-
-        if (line) {
-          const newLine = line.replace(/=\s*\d+/, `= ${nextNumber}`);
-          fixes.push(
-            this.createQuickFix(
-              `Change field number to ${nextNumber}`,
-              uri,
-              {
-                start: { line: diagnostic.range.start.line, character: 0 },
-                end: { line: diagnostic.range.start.line, character: line.length },
-              },
-              newLine,
-              diagnostic
-            )
-          );
-        }
+    const duplicate = this.settings.renumberOnFormat && message.includes('duplicate field number');
+    const reserved =
+      message.includes('field number') && (message.includes('is reserved') || message.includes('is in reserved range'));
+    if (duplicate || reserved) {
+      const replacement = numberProposal(() =>
+        this.renumberProvider.repairFieldNumber(documentText, uri, diagnostic.range.start)
+      );
+      if (replacement) {
+        fixes.push(
+          this.createQuickFix(
+            'Change field number to ' + replacement.newText,
+            uri,
+            replacement.range,
+            replacement.newText,
+            diagnostic
+          )
+        );
       }
     }
 
@@ -1536,111 +1441,6 @@ export class CodeActionsProvider {
     };
   }
 
-  private createNumberFieldsInMessageAction(
-    uri: string,
-    documentText: string,
-    range: Range,
-    messageName: string
-  ): CodeAction | null {
-    const lines = splitLines(documentText);
-
-    // Find message bounds
-    let startLine = -1;
-    for (let i = range.start.line; i >= 0; i--) {
-      if (/^\s*message\s+\w+\s*\{/.test(lines[i]!)) {
-        startLine = i;
-        break;
-      }
-    }
-    if (startLine === -1) {
-      return null;
-    }
-
-    let braceDepth = 0;
-    let endLine = -1;
-    for (let i = startLine; i < lines.length; i++) {
-      for (const ch of lines[i]!) {
-        if (ch === '{') {
-          braceDepth++;
-        }
-        if (ch === '}') {
-          braceDepth--;
-        }
-      }
-      if (braceDepth === 0 && i > startLine) {
-        endLine = i;
-        break;
-      }
-    }
-    if (endLine === -1) {
-      return null;
-    }
-
-    const fieldLike =
-      /^(\s*)(?:optional|required|repeated)?\s*(?:map\s*<[^>]+>\s+|[A-Za-z_][\w.<>,]*\s+)([A-Za-z_][\w]*)(\s*.*)$/;
-
-    const edits: TextEdit[] = [];
-    let nextNumber = 1;
-
-    for (let i = startLine + 1; i < endLine; i++) {
-      const line = lines[i]!;
-      const trimmed = line.trim();
-      if (trimmed === '' || trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('}')) {
-        continue;
-      }
-
-      if (trimmed.includes('=')) {
-        // Already numbered; attempt to keep numbering continuity
-        const match = trimmed.match(/=\s*(\d+)/);
-        if (match?.[1]) {
-          const num = parseInt(match[1], 10);
-          if (!isNaN(num) && num >= nextNumber) {
-            nextNumber = num + 1;
-          }
-        }
-        continue;
-      }
-
-      const m = line.match(fieldLike);
-      if (!m) {
-        continue;
-      }
-
-      // Skip internal reserved range
-      if (nextNumber >= FIELD_NUMBER.RESERVED_RANGE_START && nextNumber <= FIELD_NUMBER.RESERVED_RANGE_END) {
-        nextNumber = 20000;
-      }
-
-      const indent = m[1] ?? '';
-      const suffix = m[3] ?? '';
-      const newLine = `${indent}${m[0].trim()} = ${nextNumber};${suffix.includes(';') ? '' : ''}`;
-
-      edits.push({
-        range: {
-          start: { line: i, character: 0 },
-          end: { line: i, character: line.length },
-        },
-        newText: newLine,
-      });
-
-      nextNumber += 1;
-    }
-
-    if (edits.length === 0) {
-      return null;
-    }
-
-    return {
-      title: `Assign field numbers in message ${messageName}`,
-      kind: CodeActionKind.SourceFixAll,
-      edit: {
-        changes: {
-          [uri]: edits,
-        },
-      },
-    };
-  }
-
   private createQuickFix(
     title: string,
     uri: string,
@@ -1706,76 +1506,6 @@ export class CodeActionsProvider {
         newText: `\n${indent}${unknownName} = 0;`,
       },
     ];
-  }
-
-  private findNextAvailableFieldNumber(_file: ProtoFile, documentText: string, range: Range): number {
-    const lines = splitLines(documentText);
-    const usedNumbers = new Set<number>();
-
-    // Find the containing message
-    let braceCount = 0;
-    let messageStartLine = -1;
-
-    for (let i = range.start.line; i >= 0; i--) {
-      const line = lines[i];
-      if (!line) {
-        continue;
-      }
-      for (let j = line.length - 1; j >= 0; j--) {
-        if (line[j] === '}') {
-          braceCount++;
-        }
-        if (line[j] === '{') {
-          braceCount--;
-          if (braceCount < 0) {
-            messageStartLine = i;
-            break;
-          }
-        }
-      }
-      if (messageStartLine >= 0) {
-        break;
-      }
-    }
-
-    // Collect used field numbers in the message
-    braceCount = 1;
-    for (let i = messageStartLine + 1; i < lines.length && braceCount > 0; i++) {
-      const line = lines[i];
-      if (!line) {
-        continue;
-      }
-
-      // Track nesting
-      for (const char of line) {
-        if (char === '{') {
-          braceCount++;
-        }
-        if (char === '}') {
-          braceCount--;
-        }
-      }
-
-      // Only look at direct children (braceCount === 1)
-      if (braceCount === 1) {
-        const numberMatch = line.match(/=\s*(\d+)\s*[;[]/);
-        if (numberMatch?.[1]) {
-          usedNumbers.add(parseInt(numberMatch[1], 10));
-        }
-      }
-    }
-
-    // Find next available number
-    let nextNumber = 1;
-    while (usedNumbers.has(nextNumber)) {
-      nextNumber++;
-      // Skip reserved range
-      if (nextNumber >= FIELD_NUMBER.RESERVED_RANGE_START && nextNumber <= FIELD_NUMBER.RESERVED_RANGE_END) {
-        nextNumber = 20000;
-      }
-    }
-
-    return nextNumber;
   }
 
   private isInsideMessage(documentText: string, lineNumber: number): boolean {
