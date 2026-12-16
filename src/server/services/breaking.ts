@@ -183,7 +183,7 @@ export class BreakingChangeDetector {
         return { status: 'unavailable', reason: 'Set protobuf.breaking.againstFilePath to an earlier .proto file.' };
       }
       const target = path.resolve(this.workspaceRoot, settings.againstFilePath);
-      if (target === path.resolve(filePath)) {
+      if (path.relative(filePath, target) === '') {
         return { status: 'unavailable', reason: 'Choose a baseline file different from the active schema.' };
       }
       baseline = path.basename(target);
@@ -197,7 +197,7 @@ export class BreakingChangeDetector {
         reason:
           settings.againstStrategy === 'git'
             ? `Could not read this file at ${baseline}. Check the revision and the file’s path in Git.`
-            : `Could not read a nonempty baseline from ${baseline}. Check protobuf.breaking.againstFilePath.`,
+            : `Choose a readable, nonempty file different from the active schema. Check protobuf.breaking.againstFilePath (${baseline}).`,
       };
     }
     const read = (content: string): ProtoFile | undefined => {
@@ -246,7 +246,7 @@ export class BreakingChangeDetector {
     if (this.settings.againstStrategy === 'git') {
       return this.getBaselineFromGit(filePath);
     } else if (this.settings.againstStrategy === 'file') {
-      return this.getBaselineFromFile();
+      return this.getBaselineFromFile(filePath);
     } else {
       return null;
     }
@@ -300,15 +300,30 @@ export class BreakingChangeDetector {
     });
   }
 
-  private async getBaselineFromFile(): Promise<string | null> {
+  private async getBaselineFromFile(activePath: string): Promise<string | null> {
     const baselinePath = this.settings.againstFilePath;
-    if (!baselinePath) {
+    if (!baselinePath.trim()) {
       return null;
     }
 
     const fullPath = path.isAbsolute(baselinePath) ? baselinePath : path.join(this.workspaceRoot, baselinePath);
 
+    if (path.relative(activePath, fullPath) === '') {
+      return null;
+    }
     try {
+      // Links and case aliases can point back to the editor. Compare file
+      // identities so independent, byte-identical snapshots still work.
+      const [baseline, active] = await Promise.all([
+        fs.stat(fullPath, { bigint: true }),
+        fs.stat(activePath, { bigint: true }).catch(() => undefined),
+      ]);
+      if (
+        !baseline.isFile() ||
+        (active && baseline.ino !== 0n && baseline.dev === active.dev && baseline.ino === active.ino)
+      ) {
+        return null;
+      }
       const content = await fs.readFile(fullPath, 'utf-8');
       return content;
     } catch {

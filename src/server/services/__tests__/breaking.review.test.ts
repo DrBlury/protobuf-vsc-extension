@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { URI } from 'vscode-uri';
@@ -67,13 +67,37 @@ describe('Manual schema comparisons', () => {
     expect(git).toHaveBeenCalledWith(
       'git',
       ['show', 'HEAD:./parcel.proto', '--'],
-      expect.objectContaining({ cwd: path.dirname(file), shell: false })
+      expect.objectContaining({ cwd: path.dirname(URI.parse(uri).fsPath), shell: false, timeout: 15_000 })
     );
     for (const ref of ['HEAD~1', '--help', 'HEAD:other.proto', 'not a revision']) {
       detector.updateSettings({ againstGitRef: ref });
       await expect(detector.review(uri, updated, parser)).resolves.toMatchObject({ status: 'unavailable' });
     }
     expect(git).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not compare an editor with itself through a different path to the same file', async () => {
+    await writeFile(file, valid);
+    detector.updateSettings({ againstFilePath: file });
+    await expect(detector.review(uri, updated, parser)).resolves.toMatchObject({
+      status: 'unavailable',
+      reason: expect.stringContaining('different'),
+    });
+
+    const alias = path.join(root, 'alias.proto');
+    await link(file, alias);
+    detector.updateSettings({ againstFilePath: alias });
+    await expect(detector.review(uri, valid, parser)).resolves.toMatchObject({ status: 'unavailable' });
+    await expect(detector.getBaseline(file)).resolves.toBeNull();
+
+    // An independent copy with the same bytes is a legitimate baseline.
+    const copy = path.join(root, 'copy.proto');
+    await writeFile(copy, valid);
+    detector.updateSettings({ againstFilePath: copy });
+    await expect(detector.review(uri, updated, parser)).resolves.toMatchObject({
+      status: 'checked',
+      changes: [{ code: 'FIELD_SAME_TYPE' }],
+    });
   });
 
   it('does not imply success on disabled baselines, invalid input or stale files', async () => {

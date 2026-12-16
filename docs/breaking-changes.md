@@ -31,7 +31,7 @@ Choose a locally available branch, tag or commit. `HEAD` compares edits with the
 }
 ```
 
-Use a nonempty, earlier schema. A relative path uses the first workspace root. Set an absolute path for a different root. This option points at a single file, so adjust it when reviewing a different schema. Choosing `none` disables baseline comparison.
+Use a separate, nonempty copy of an earlier schema. A link to the current file cannot serve as its own baseline. A relative path uses the first workspace root. Set an absolute path for a different root. This option points at a single file, so adjust it when reviewing a different schema. Choosing `none` disables baseline comparison.
 
 ### Background diagnostics
 

@@ -152,7 +152,4 @@ describe('BreakingChangeDetector', () => {
       expect(result).toBeNull();
     });
   });
-
-  // Note: getBaselineFromFile may not exist in the actual implementation
-  // This test is kept for potential future implementation
 });
