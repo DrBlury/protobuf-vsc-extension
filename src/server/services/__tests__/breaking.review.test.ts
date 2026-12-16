@@ -67,8 +67,10 @@ describe('Manual schema comparisons', () => {
     expect(git).toHaveBeenCalledWith(
       'git',
       ['show', 'HEAD:./parcel.proto', '--'],
-      expect.objectContaining({ cwd: path.dirname(URI.parse(uri).fsPath), shell: false, timeout: 15_000 })
+      expect.objectContaining({ shell: false, timeout: 15_000 })
     );
+    const cwd = jest.mocked(git).mock.calls[0]?.[2]?.cwd;
+    expect(path.relative(path.dirname(URI.parse(uri).fsPath), String(cwd))).toBe('');
     for (const ref of ['HEAD~1', '--help', 'HEAD:other.proto', 'not a revision']) {
       detector.updateSettings({ againstGitRef: ref });
       await expect(detector.review(uri, updated, parser)).resolves.toMatchObject({ status: 'unavailable' });
