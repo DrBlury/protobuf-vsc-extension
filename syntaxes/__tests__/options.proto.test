@@ -9,6 +9,17 @@ option java_package = "com.example";
 option java_multiple_files = true;
 //     ^^^^^^^^^^^^^^^^^^^ support.other.option.proto
 
+option optimize_for = CODE_SIZE;
+//     ^^^^^^^^^^^^ support.other.option.proto
+//                  ^ keyword.operator.assignment.proto
+//                    ^^^^^^^^^ constant.language.enum.proto
+
+option (custom.mode) =
+    /* default mode */ kDefault;
+//  ^^^^^^^^^^^^^^^^^^ comment.block.proto
+//                     ^^^^^^^^ constant.language.enum.proto
+//                             ^ punctuation.terminator.proto
+
 message WithMessageOptions {
   option deprecated = true;
 //^^^^^^ keyword.control.option.proto

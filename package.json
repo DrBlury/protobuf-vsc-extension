@@ -1024,7 +1024,7 @@
     "test": "node --no-experimental-webstorage ./node_modules/jest/bin/jest.js",
     "test:watch": "node --no-experimental-webstorage ./node_modules/jest/bin/jest.js --watch",
     "test:coverage": "node --no-experimental-webstorage ./node_modules/jest/bin/jest.js --coverage --runInBand",
-    "test:grammar": "node --require ./scripts/vscode-tmgrammar-glob-compat.cjs ./node_modules/vscode-tmgrammar-test/dist/unit.js -g syntaxes/proto.tmLanguage.json 'syntaxes/__tests__/*.proto.test'",
+    "test:grammar": "node --require ./scripts/vscode-tmgrammar-glob-compat.cjs ./node_modules/vscode-tmgrammar-test/dist/unit.js \"syntaxes/__tests__/*.test\"",
     "test:parsers": "npx ts-node scripts/compare-parsers.ts --ci",
     "test:parsers:all": "npx ts-node scripts/compare-parsers.ts --all",
     "test:docs": "node scripts/check-documentation.cjs",

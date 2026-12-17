@@ -24,6 +24,8 @@ service TestService {
 //                                        ^^^^^^ keyword.control.stream.proto
     option idempotency_level = IDEMPOTENT;
 //  ^^^^^^ keyword.control.option.proto
+//                           ^ keyword.operator.assignment.proto
+//                             ^^^^^^^^^^ constant.language.enum.proto
   }
 }
 

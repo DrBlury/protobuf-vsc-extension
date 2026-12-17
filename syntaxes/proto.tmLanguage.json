@@ -117,14 +117,9 @@
             "1": { "name": "punctuation.terminator.proto" }
           },
           "patterns": [
+            { "include": "#comments" },
             { "include": "#optionName" },
-            { "include": "#strings" },
-            { "include": "#numbers" },
-            { "include": "#constants" },
-            {
-              "match": "(=)",
-              "name": "keyword.operator.assignment.proto"
-            }
+            { "include": "#optionValue" }
           ]
         }
       ]
@@ -410,11 +405,6 @@
         {
           "match": "\\b(java_package|java_outer_classname|java_multiple_files|java_generate_equals_and_hash|java_string_check_utf8|optimize_for|go_package|cc_generic_services|java_generic_services|py_generic_services|php_generic_services|deprecated|cc_enable_arenas|objc_class_prefix|csharp_namespace|swift_prefix|php_class_prefix|php_namespace|php_metadata_namespace|ruby_package|features|unverified_lazy|debug_redact|retention|targets|edition_defaults|uninterpreted_option)\\b",
           "name": "support.other.option.proto"
-        },
-        {
-          "comment": "Field behavior enum values",
-          "match": "\\b(REQUIRED|OUTPUT_ONLY|INPUT_ONLY|IMMUTABLE|OPTIONAL|NON_EMPTY_DEFAULT|IDENTIFIER|UNORDERED_LIST)\\b",
-          "name": "constant.language.field_behavior.proto"
         }
       ]
     },
@@ -429,18 +419,34 @@
       },
       "patterns": [
         { "include": "#comments" },
-        { "include": "#constants" },
-        { "include": "#numbers" },
-        { "include": "#strings" },
         { "include": "#optionName" },
-        { "include": "#subOptionValue" },
-        {
-          "match": "(=)",
-          "name": "keyword.operator.assignment.proto"
-        },
+        { "include": "#optionValue" },
         {
           "match": "(,)",
           "name": "punctuation.separator.proto"
+        }
+      ]
+    },
+    "optionValue": {
+      "begin": "=",
+      "beginCaptures": {
+        "0": { "name": "keyword.operator.assignment.proto" }
+      },
+      "end": "(?=[,;\\]])",
+      "patterns": [
+        { "include": "#comments" },
+        { "include": "#constants" },
+        { "include": "#numbers" },
+        { "include": "#strings" },
+        { "include": "#subOptionValue" },
+        {
+          "comment": "Field behavior enum values",
+          "match": "\\b(REQUIRED|OUTPUT_ONLY|INPUT_ONLY|IMMUTABLE|OPTIONAL|NON_EMPTY_DEFAULT|IDENTIFIER|UNORDERED_LIST)\\b",
+          "name": "constant.language.field_behavior.proto"
+        },
+        {
+          "match": "\\b[A-Za-z_]\\w*\\b",
+          "name": "constant.language.enum.proto"
         }
       ]
     },

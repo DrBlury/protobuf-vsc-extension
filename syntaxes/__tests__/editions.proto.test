@@ -1,6 +1,10 @@
-// SYNTAX TEST "source.proto" "Edition 2023 features"
+// SYNTAX TEST "source.proto" "Edition 2024 features"
 
-edition = "2023";
+edition = "2024";
+
+import 'api.proto';
+//     ^^^^^^^^^^^ string.quoted.single.proto
+//                ^ punctuation.terminator.proto
 
 import option "patch/go.proto";
 // <-- keyword.control.import.proto
@@ -8,9 +12,10 @@ import option "patch/go.proto";
 //            ^^^^^^^^^^^^^^^^ string.quoted.double.proto
 //                            ^ punctuation.terminator.proto
 
-import 'api.proto';
-//     ^^^^^^^^^^^ string.quoted.single.proto
-//                ^ punctuation.terminator.proto
+option features.field_presence = IMPLICIT;
+//     ^^^^^^^^ support.other.option.proto
+//                             ^ keyword.operator.assignment.proto
+//                               ^^^^^^^^ constant.language.enum.proto
 
 message EditionMessage {
   string name = 1;
