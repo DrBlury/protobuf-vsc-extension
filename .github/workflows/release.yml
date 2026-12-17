@@ -102,6 +102,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Test TextMate grammars
+        run: npm run test:grammar
+
       - name: Run regression fixture checks
         run: npm run test:regressions
 
@@ -147,8 +150,11 @@ jobs:
           cat > release-notes.md <<'EOF'
           ## Changes
 
-          - Updates production and development dependencies with compatible security and maintenance releases.
-          - Updates the release-time dependency metadata and security checks.
+          - Fixes textproto highlighting for nested messages, lists, signed numbers, floats, booleans and mixed-case enum values.
+          - Highlights enum values in protobuf options, including Edition 2024 features, field options and RPC options.
+          - Fixes a GitHub Linguist grammar warning and adds regression tests for both languages.
+
+          Thanks to stefanvanburen for the grammar fixes and test cases in #240.
           EOF
 
       - name: Create GitHub Release
