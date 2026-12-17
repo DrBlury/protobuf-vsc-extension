@@ -10,8 +10,9 @@ How to validate
 1. Open `editor-destroys-lines.code-workspace` in VS Code.
 2. Open `repro.proto`.
 3. Edit the enum (for example, add or reorder a value) and save the file.
-4. Observe whether unrelated identifiers get duplicated or corrupted.
+4. Check that `shippingCharges` and `requestingAccountDetails` still have field numbers `1` and `2`.
+5. To reproduce the original numbering, change those fields to `24` and `26`, respectively. Save, edit the enum again, and save once more.
 
 Expected result
 
-- Saving should not alter unrelated lines, duplicate identifiers, or change the intentional field numbers `24` and `26`.
+- Each save should preserve the field names, comments, and assigned numbers, including the nonconsecutive numbers `24` and `26`.
