@@ -28,7 +28,6 @@ import {
   createConnection,
   TextDocuments,
   ProposedFeatures,
-  FoldingRangeKind,
   DidChangeConfigurationNotification,
   DiagnosticSeverity,
   FileChangeType,
@@ -86,6 +85,7 @@ import {
   handleSemanticTokensFull,
   handleInlayHints,
 } from './handlers';
+import { getFoldingRanges } from './providers/folding';
 import { bufConfigProvider } from './services/bufConfig';
 
 // Initialization helpers
@@ -756,51 +756,7 @@ connection.onFoldingRanges((params: FoldingRangeParams): FoldingRange[] => {
     return [];
   }
 
-  const text = document.getText();
-  const lines = text.split('\n');
-  const ranges: FoldingRange[] = [];
-  const stack: { start: number; isComment: boolean }[] = [];
-
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const line = lines[lineIndex]!;
-    const trimmed = line.trim();
-
-    // Multi-line comment start
-    if (trimmed.startsWith('/*') && !trimmed.includes('*/')) {
-      stack.push({ start: lineIndex, isComment: true });
-    }
-
-    // Multi-line comment end
-    if (trimmed.includes('*/') && stack.length > 0 && stack[stack.length - 1]!.isComment) {
-      const startInfo = stack.pop()!;
-      ranges.push({
-        startLine: startInfo.start,
-        endLine: lineIndex,
-        kind: FoldingRangeKind.Comment,
-      });
-    }
-
-    // Block start
-    if (trimmed.includes('{') && !trimmed.startsWith('//')) {
-      stack.push({ start: lineIndex, isComment: false });
-    }
-
-    // Block end
-    if (trimmed.includes('}') && !trimmed.startsWith('//')) {
-      if (stack.length > 0 && !stack[stack.length - 1]!.isComment) {
-        const startInfo = stack.pop()!;
-        if (lineIndex > startInfo.start) {
-          ranges.push({
-            startLine: startInfo.start,
-            endLine: lineIndex,
-            kind: FoldingRangeKind.Region,
-          });
-        }
-      }
-    }
-  }
-
-  return ranges;
+  return getFoldingRanges(document.getText());
 });
 
 // Schema graph

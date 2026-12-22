@@ -9,6 +9,7 @@ import type {
   MessageDefinition,
   EnumDefinition,
   GroupFieldDefinition,
+  ExtendDefinition,
   ServiceDefinition,
   SymbolInfo,
   Location,
@@ -479,27 +480,35 @@ export class SemanticAnalyzer {
       this.extractEnumSymbols(uri, nested, fullName);
     }
 
-    // Extract symbols from groups (proto2)
-    // Groups are like nested messages in terms of symbol extraction
-    for (const group of message.groups) {
-      const groupFullName = fullName ? `${fullName}.${group.name}` : group.name;
+    this.extractGroupSymbols(uri, message.groups, fullName);
+    for (const extend of message.extends ?? []) {
+      this.extractGroupSymbols(uri, extend.groups, fullName);
+    }
+  }
 
-      // Add group as a symbol (groups act as both a field and a message type)
-      this.registerSymbol(groupFullName, {
+  /** A group acts as both a field and a message type declared in the enclosing scope (proto2). */
+  private extractGroupSymbols(uri: string, groups: GroupFieldDefinition[], prefix: string): void {
+    for (const group of groups) {
+      const fullName = prefix ? `${prefix}.${group.name}` : group.name;
+      this.registerSymbol(fullName, {
         name: group.name,
-        fullName: groupFullName,
+        fullName,
         kind: SymbolKind.Message,
         location: { uri, range: group.nameRange },
-        containerName: fullName,
+        containerName: prefix || undefined,
       });
 
-      // Extract nested messages and enums from the group
       for (const nested of group.nestedMessages) {
-        this.extractMessageSymbols(uri, nested, groupFullName);
+        this.extractMessageSymbols(uri, nested, fullName);
       }
 
       for (const nested of group.nestedEnums) {
-        this.extractEnumSymbols(uri, nested, groupFullName);
+        this.extractEnumSymbols(uri, nested, fullName);
+      }
+
+      this.extractGroupSymbols(uri, group.groups, fullName);
+      for (const extend of group.extends ?? []) {
+        this.extractGroupSymbols(uri, extend.groups, fullName);
       }
     }
   }
@@ -780,6 +789,13 @@ export class SemanticAnalyzer {
       }
     }
 
+    for (const group of file.extends.flatMap(extend => extend.groups)) {
+      const symbol = this.findGroupSymbolByFullName(uri, group, packageName, fullName);
+      if (symbol) {
+        return symbol;
+      }
+    }
+
     return undefined;
   }
 
@@ -814,7 +830,7 @@ export class SemanticAnalyzer {
       }
     }
 
-    for (const group of message.groups) {
+    for (const group of [...message.groups, ...(message.extends ?? []).flatMap(extend => extend.groups)]) {
       const symbol = this.findGroupSymbolByFullName(uri, group, fullName, targetFullName);
       if (symbol) {
         return symbol;
@@ -855,7 +871,7 @@ export class SemanticAnalyzer {
       }
     }
 
-    for (const nestedGroup of group.groups) {
+    for (const nestedGroup of [...group.groups, ...(group.extends ?? []).flatMap(extend => extend.groups)]) {
       const symbol = this.findGroupSymbolByFullName(uri, nestedGroup, fullName, targetFullName);
       if (symbol) {
         return symbol;
@@ -918,40 +934,51 @@ export class SemanticAnalyzer {
 
       // Search in extends
       for (const extend of file.extends) {
-        const extendTypeName = extend.extendType ?? extend.messageName;
-        const extendTypeRange = extend.extendTypeRange ?? extend.messageNameRange;
-
-        if (
-          extendTypeName &&
-          this.matchesSymbolInContext(extendTypeName, symbolName, fullyQualifiedName, uri, packageName, definitionUri)
-        ) {
-          if (extendTypeRange) {
-            references.push({ uri, range: extendTypeRange });
-          }
-        }
-        for (const field of extend.fields) {
-          if (
-            this.matchesSymbolInContext(
-              field.fieldType,
-              symbolName,
-              fullyQualifiedName,
-              uri,
-              packageName,
-              definitionUri
-            )
-          ) {
-            references.push({ uri, range: field.fieldTypeRange });
-          }
-        }
+        this.findReferencesInExtend(
+          uri,
+          extend,
+          symbolName,
+          packageName,
+          references,
+          fullyQualifiedName,
+          definitionUri
+        );
       }
     }
 
     return references;
   }
 
+  private findReferencesInExtend(
+    uri: string,
+    extend: ExtendDefinition,
+    symbolName: string,
+    scope: string,
+    references: Location[],
+    fullyQualifiedName?: string,
+    definitionUri?: string
+  ): void {
+    const matches = (typeName: string) =>
+      this.matchesSymbolInContext(typeName, symbolName, fullyQualifiedName, uri, scope, definitionUri);
+    const extendTypeName = extend.extendType ?? extend.messageName;
+    const extendTypeRange = extend.extendTypeRange ?? extend.messageNameRange;
+
+    if (extendTypeName && extendTypeRange && matches(extendTypeName)) {
+      references.push({ uri, range: extendTypeRange });
+    }
+    for (const field of extend.fields) {
+      if (matches(field.fieldType)) {
+        references.push({ uri, range: field.fieldTypeRange });
+      }
+    }
+    for (const group of extend.groups) {
+      this.findReferencesInMessage(uri, group, symbolName, scope, references, fullyQualifiedName, definitionUri);
+    }
+  }
+
   private findReferencesInMessage(
     uri: string,
-    message: MessageDefinition,
+    message: MessageDefinition | GroupFieldDefinition,
     symbolName: string,
     prefix: string,
     references: Location[],
@@ -987,9 +1014,13 @@ export class SemanticAnalyzer {
       }
     }
 
-    // Check nested messages
-    for (const nested of message.nestedMessages) {
+    // Check nested messages and groups
+    for (const nested of [...message.nestedMessages, ...message.groups]) {
       this.findReferencesInMessage(uri, nested, symbolName, fullName, references, fullyQualifiedName, definitionUri);
+    }
+
+    for (const extend of message.extends ?? []) {
+      this.findReferencesInExtend(uri, extend, symbolName, fullName, references, fullyQualifiedName, definitionUri);
     }
   }
 

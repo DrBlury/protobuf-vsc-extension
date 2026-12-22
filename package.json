@@ -1053,8 +1053,8 @@
     "jest": "^30.5.2",
     "jest-util": "^30.5.1",
     "ovsx": "1.5.0",
-    "prettier": "^3.10.2",
-    "tree-sitter-cli": "^0.27.2",
+    "prettier": "^3.10.3",
+    "tree-sitter-cli": "^0.27.3",
     "ts-jest": "^29.4.15",
     "ts-node": "^10.9.2",
     "typescript": "^6.0.3",
@@ -1063,13 +1063,13 @@
   "dependencies": {
     "d3": "7.9.2",
     "elkjs": "0.12.2",
-    "ignore": "^7.0.17",
+    "ignore": "^7.0.18",
     "jspdf": "4.2.1",
     "vscode-languageclient": "^12.0.0",
     "vscode-languageserver": "^11.0.2",
     "vscode-languageserver-textdocument": "^1.0.14",
     "vscode-uri": "^3.2.0",
-    "web-tree-sitter": "^0.27.2",
+    "web-tree-sitter": "^0.27.3",
     "yaml": "^2.9.1"
   },
   "overrides": {

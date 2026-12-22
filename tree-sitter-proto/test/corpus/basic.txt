@@ -354,3 +354,45 @@ message ReservedTest {
             (string_literal))
           (string
             (string_literal)))))))
+
+================================================================================
+Negative enum reservations
+================================================================================
+
+enum E {
+  reserved -5 to -2, 7;
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (enum
+    name: (identifier)
+    body: (enum_body
+      (reserved
+        (ranges
+          (range
+            (int_lit)
+            (int_lit))
+          (range
+            (int_lit)))))))
+
+================================================================================
+Extension parts in option names
+================================================================================
+
+option features.(.pb.cpp).string_type = VIEW;
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (option
+    name: (option_name
+      (identifier)
+      (full_ident
+        (identifier)
+        (identifier))
+      (identifier))
+    value: (constant
+      (full_ident
+        (identifier)))))

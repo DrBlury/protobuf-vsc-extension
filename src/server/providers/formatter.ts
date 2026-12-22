@@ -13,7 +13,7 @@ import type { FormatterSettings, AlignmentData } from './formatter/types';
 import { DEFAULT_SETTINGS } from './formatter/types';
 import { calculateAlignmentInfo } from './formatter/alignment';
 import { getIndent, formatLine, formatLineWithAlignment, formatOptionLine } from './formatter/lineFormatting';
-import { maskNonCode } from './sourceTokens';
+import { maskNonCode, sourceTokens } from './sourceTokens';
 import { renumberFields } from './formatter/renumber';
 
 // Re-export types for backwards compatibility
@@ -59,6 +59,30 @@ class Indentation {
     }
     return indent;
   }
+}
+
+type CommentContinuation = 'block' | 'trailing';
+
+/**
+ * Lines that begin inside a block comment. A 'block' comment starts its own
+ * line; a 'trailing' one follows code.
+ */
+function commentContinuations(text: string): Map<number, CommentContinuation> {
+  const result = new Map<number, CommentContinuation>();
+  let line = 0;
+  let offset = 0;
+  for (const token of sourceTokens(text)) {
+    if (token.kind !== 'comment' || !token.text.includes('\n')) {
+      continue;
+    }
+    line += text.slice(offset, token.start).split('\n').length - 1;
+    const ownsLine = !text.slice(text.lastIndexOf('\n', token.start - 1) + 1, token.start).trim();
+    for (const end = line + token.text.split('\n').length - 1; line < end;) {
+      result.set(++line, token.start === 0 || ownsLine ? 'block' : 'trailing');
+    }
+    offset = token.end;
+  }
+  return result;
 }
 
 export class ProtoFormatter {
@@ -200,7 +224,7 @@ export class ProtoFormatter {
       indentation.consume(codeLines[i]!);
     }
 
-    const formatted = this.formatRangeWithIndent(rangeText, indentation);
+    const formatted = this.formatRangeWithIndent(rangeText, indentation, commentContinuations(text).get(startLine));
 
     return [
       {
@@ -232,7 +256,7 @@ export class ProtoFormatter {
 
     const formattedLines: string[] = [];
     const indentation = new Indentation();
-    let inBlockComment = false;
+    const comments = commentContinuations(preprocessedText);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const trimmedLine = line.trim();
@@ -240,17 +264,13 @@ export class ProtoFormatter {
       const inFieldOptions = indentation.inFieldOptions;
       const indentLevel = indentation.consume(codeLine);
 
-      // Handle block comments
-      if (inBlockComment) {
-        formattedLines.push(`${getIndent(indentLevel, this.settings)} ${trimmedLine}`);
-        if (trimmedLine.includes('*/')) {
-          inBlockComment = false;
-        }
+      const commentLine = this.formatCommentContinuation(line, indentLevel, comments.get(i));
+      if (commentLine !== undefined) {
+        formattedLines.push(commentLine);
         continue;
       }
 
-      if (trimmedLine.startsWith('/*') && !trimmedLine.includes('*/')) {
-        inBlockComment = true;
+      if (comments.get(i + 1) === 'block') {
         formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
         continue;
       }
@@ -292,21 +312,39 @@ export class ProtoFormatter {
     return result;
   }
 
-  private formatRangeWithIndent(text: string, indentation: Indentation): string {
+  /** Block comment content is never reformatted as code; only a comment that owns its lines is re-indented. */
+  private formatCommentContinuation(line: string, indentLevel: number, kind?: CommentContinuation): string | undefined {
+    if (!kind) {
+      return undefined;
+    }
+    const trimmed = line.trim();
+    if (!trimmed) {
+      return '';
+    }
+    return kind === 'block' ? `${getIndent(indentLevel, this.settings)} ${trimmed}` : line.trimEnd();
+  }
+
+  private formatRangeWithIndent(text: string, indentation: Indentation, startsIn?: CommentContinuation): string {
     // Preprocess: join multi-line field declarations (unless preserveMultiLineFields is enabled)
     const preprocessedText = this.settings.preserveMultiLineFields ? text : this.joinMultiLineFieldDeclarations(text);
     const lines = splitLines(preprocessedText);
-    const codeLines = maskNonCode(preprocessedText).split('\n');
+    // Restore the comment opener that precedes the range, so its text isn't read as code.
+    const opener = startsIn === 'block' ? '/*\n' : startsIn ? ';/*\n' : '\n';
+    const codeLines = maskNonCode(opener + preprocessedText).split('\n');
+    const comments = commentContinuations(opener + preprocessedText);
     const formattedLines: string[] = [];
 
     for (let index = 0; index < lines.length; index++) {
       const line = lines[index]!;
       const trimmedLine = line.trim();
       const inFieldOptions = indentation.inFieldOptions;
-      const indentLevel = indentation.consume(codeLines[index]!);
-      if (trimmedLine === '') {
+      const indentLevel = indentation.consume(codeLines[index + 1]!);
+      const commentLine = this.formatCommentContinuation(line, indentLevel, comments.get(index + 1));
+      if (commentLine !== undefined) {
+        formattedLines.push(commentLine);
+      } else if (trimmedLine === '') {
         formattedLines.push('');
-      } else if (inFieldOptions && !trimmedLine.startsWith('//')) {
+      } else if (comments.get(index + 2) === 'block' || (inFieldOptions && !trimmedLine.startsWith('//'))) {
         formattedLines.push(getIndent(indentLevel, this.settings) + trimmedLine);
       } else {
         formattedLines.push(formatLine(trimmedLine, indentLevel, this.settings, line));

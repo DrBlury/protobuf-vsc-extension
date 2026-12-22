@@ -63,9 +63,9 @@ function parseIntegerLiteral(value: string): number {
 
 /**
  * Parse a float literal string, handling special values 'inf' and 'nan' as per protobuf spec.
- * Also handles +/- prefixes.
+ * Also handles +/- prefixes and hexadecimal or octal integers.
  */
-function parseFloatLiteral(value: string): number {
+export function parseFloatLiteral(value: string): number {
   const trimmed = value.trim().toLowerCase();
 
   // Handle special float values per spec: floatLit = ... | "inf" | "nan"
@@ -77,6 +77,10 @@ function parseFloatLiteral(value: string): number {
   }
   if (trimmed === 'nan' || trimmed === '+nan' || trimmed === '-nan') {
     return NaN;
+  }
+
+  if (/^[+-]?0(?:x[\da-f]+|[0-7]+)$/.test(trimmed)) {
+    return parseIntegerLiteral(trimmed);
   }
 
   // Handle explicit positive sign
@@ -589,65 +593,13 @@ export class ProtoParser {
 
   private parseOption(): OptionStatement {
     const startToken = this.expect('identifier', 'option');
-    let name = '';
-
-    // Handle parenthesized option names
-    if (this.match('punctuation', '(')) {
-      this.advance();
-      const qualifiedName = this.parseQualifiedIdentifier();
-      name = `(${qualifiedName.value})`;
-      this.expect('punctuation', ')');
-    } else {
-      name = this.expect('identifier').value;
-    }
-
-    // Handle nested option names (like .cel after the parenthesized part)
-    while (this.match('punctuation', '.')) {
-      this.advance();
-      if (this.match('identifier')) {
-        name += '.' + this.advance()!.value;
-      }
-    }
-
+    const name = this.parseOptionName();
     this.expect('punctuation', '=');
 
-    let value: string | number | boolean;
-    let endRange: Range;
-
-    // Check for aggregate option value (braces)
-    if (this.match('punctuation', '{')) {
-      // Parse aggregate option value - skip everything until matching closing brace
-      value = this.parseAggregateOptionValue();
-      endRange = this.peek()?.range || startToken.range;
-      this.expect('punctuation', ';');
-    } else {
-      const valueToken = this.advance()!;
-      endRange = valueToken.range;
-
-      if (valueToken.type === 'string') {
-        // Handle string concatenation per spec: strLit = strLitSingle { strLitSingle }
-        let strValue = valueToken.value.slice(1, -1);
-        while (this.match('string')) {
-          const nextStr = this.advance()!;
-          strValue += nextStr.value.slice(1, -1);
-          endRange = nextStr.range;
-        }
-        value = strValue;
-      } else if (valueToken.type === 'number') {
-        value = parseFloatLiteral(valueToken.value);
-      } else if (valueToken.value === 'true') {
-        value = true;
-      } else if (valueToken.value === 'false') {
-        value = false;
-      } else if (valueToken.value === 'inf' || valueToken.value === 'nan') {
-        // Handle inf/nan as identifier tokens (they're parsed as identifiers)
-        value = parseFloatLiteral(valueToken.value);
-      } else {
-        value = valueToken.value;
-      }
-
-      this.expect('punctuation', ';');
-    }
+    const isAggregate = this.match('punctuation', '{');
+    const value = this.parseOptionValue();
+    const semicolon = this.expect('punctuation', ';');
+    const endRange = isAggregate ? semicolon.range : this.tokens[this.pos - 2]!.range;
 
     const node: OptionStatement = {
       type: 'option',
@@ -657,6 +609,55 @@ export class ProtoParser {
     };
     this.attachComment(node, startToken);
     return node;
+  }
+
+  /**
+   * Parse an option name. Extension parts may appear anywhere in the path:
+   * deprecated, (foo).bar, (.pkg.foo).(pkg.bar), features.(pb.cpp).string_type
+   */
+  private parseOptionName(): string {
+    const parts: string[] = [];
+    do {
+      if (this.match('punctuation', '(')) {
+        this.advance();
+        parts.push(`(${this.parseQualifiedIdentifier().value})`);
+        this.expect('punctuation', ')');
+      } else {
+        parts.push(this.expect('identifier').value);
+      }
+    } while (this.match('punctuation', '.') && this.advance());
+    return parts.join('.');
+  }
+
+  private parseOptionValue(): string | number | boolean {
+    if (this.match('punctuation', '{')) {
+      return this.parseAggregateOptionValue();
+    }
+
+    let sign = '';
+    if (this.match('punctuation', '-') || this.match('punctuation', '+')) {
+      sign = this.advance()!.value;
+    }
+    const token = this.advance();
+    if (!token) {
+      throw new Error('Expected option value, got end of file');
+    }
+    if (token.type === 'string') {
+      // Handle string concatenation per spec: strLit = strLitSingle { strLitSingle }
+      let value = token.value.slice(1, -1);
+      while (this.match('string')) {
+        value += this.advance()!.value.slice(1, -1);
+      }
+      return value;
+    }
+    // inf and nan are tokenized as identifiers
+    if (token.type === 'number' || token.value === 'inf' || token.value === 'nan') {
+      return parseFloatLiteral(sign + token.value);
+    }
+    if (!sign && (token.value === 'true' || token.value === 'false')) {
+      return token.value === 'true';
+    }
+    return sign + token.value;
   }
 
   /**
@@ -749,10 +750,13 @@ export class ProtoParser {
           message.nestedEnums.push(this.parseEnum());
           break;
         case 'oneof':
-          message.oneofs.push(this.parseOneof());
+          message.oneofs.push(this.parseOneof(message.groups));
           break;
         case 'option':
           message.options.push(this.parseOption());
+          break;
+        case 'extend':
+          (message.extends ??= []).push(this.parseExtend());
           break;
         case 'reserved':
           message.reserved.push(this.parseReserved());
@@ -883,75 +887,10 @@ export class ProtoParser {
         continue;
       }
 
-      let name = '';
       const optionStart = this.peek()?.range.start || startBracket.range.start;
-      if (this.match('punctuation', '(')) {
-        this.advance();
-        const qualifiedName = this.parseQualifiedIdentifier().value;
-        name = `(${qualifiedName})`;
-        this.expect('punctuation', ')');
-
-        // Handle suffix like .cel, .string.min_len
-        while (this.match('punctuation', '.')) {
-          this.advance();
-          name += '.' + this.expect('identifier').value;
-        }
-      } else {
-        name = this.expect('identifier').value;
-        // Handle dotted names like features.field_presence
-        while (this.match('punctuation', '.')) {
-          this.advance();
-          name += '.' + this.expect('identifier').value;
-        }
-      }
-
+      const name = this.parseOptionName();
       this.expect('punctuation', '=');
-
-      let value: string | number | boolean;
-
-      // Check for aggregate option value (braces)
-      if (this.match('punctuation', '{')) {
-        value = this.parseAggregateOptionValue();
-      } else if (this.match('punctuation', '-') || this.match('punctuation', '+')) {
-        // Handle signed values: -inf, +inf, -nan, +nan, -123, +456
-        const signToken = this.advance()!;
-        const sign = signToken.value;
-        const nextToken = this.advance()!;
-
-        if (nextToken.value === 'inf' || nextToken.value === 'nan') {
-          // -inf, +inf, -nan, +nan
-          value = parseFloatLiteral(sign + nextToken.value);
-        } else if (nextToken.type === 'number') {
-          // -123, +456
-          value = parseFloatLiteral(sign + nextToken.value);
-        } else {
-          // Negative identifier (shouldn't happen in valid proto)
-          value = sign + nextToken.value;
-        }
-      } else {
-        const valueToken = this.advance()!;
-
-        if (valueToken.type === 'string') {
-          // Handle string concatenation per spec: strLit = strLitSingle { strLitSingle }
-          let strValue = valueToken.value.slice(1, -1);
-          while (this.match('string')) {
-            const nextStr = this.advance()!;
-            strValue += nextStr.value.slice(1, -1);
-          }
-          value = strValue;
-        } else if (valueToken.type === 'number') {
-          value = parseFloatLiteral(valueToken.value);
-        } else if (valueToken.value === 'true') {
-          value = true;
-        } else if (valueToken.value === 'false') {
-          value = false;
-        } else if (valueToken.value === 'inf' || valueToken.value === 'nan') {
-          // Handle inf/nan as identifier tokens
-          value = parseFloatLiteral(valueToken.value);
-        } else {
-          value = valueToken.value;
-        }
-      }
+      const value = this.parseOptionValue();
 
       const valueEndPos = this.peek()?.range.start || optionStart;
       const optionRange = { start: optionStart, end: valueEndPos };
@@ -997,7 +936,11 @@ export class ProtoParser {
     return node;
   }
 
-  private parseOneof(): OneofDefinition {
+  /**
+   * @param groups Receives groups declared in the oneof. A group also declares
+   * a message type, which belongs to the scope that encloses the oneof.
+   */
+  private parseOneof(groups: GroupFieldDefinition[]): OneofDefinition {
     const startToken = this.expect('identifier', 'oneof');
     const nameToken = this.expect('identifier');
     this.expect('punctuation', '{');
@@ -1019,6 +962,8 @@ export class ProtoParser {
 
       if (token.value === 'option') {
         (oneof.options ??= []).push(this.parseOption());
+      } else if (token.value === 'group') {
+        groups.push(this.parseGroup());
       } else if (token.type === 'identifier' || (token.type === 'punctuation' && token.value === '.')) {
         // Handle fields - type can start with '.' for fully-qualified names
         oneof.fields.push(this.parseField());
@@ -1238,7 +1183,13 @@ export class ProtoParser {
 
       // Handle fields - type can start with '.' for fully-qualified names
       if (token.type === 'identifier' || (token.type === 'punctuation' && token.value === '.')) {
-        extend.fields.push(this.parseField());
+        const hasModifier = ['optional', 'required', 'repeated'].includes(token.value);
+        if (this.tokens[this.pos + (hasModifier ? 1 : 0)]?.value === 'group') {
+          const modifier = hasModifier ? (this.advance()!.value as GroupFieldDefinition['modifier']) : undefined;
+          extend.groups.push(this.parseGroup(modifier));
+        } else {
+          extend.fields.push(this.parseField());
+        }
       } else {
         this.advance();
       }
@@ -1264,6 +1215,9 @@ export class ProtoParser {
       if (this.match('string')) {
         const nameToken = this.advance()!;
         names.push(nameToken.value.slice(1, -1));
+      } else if (this.match('identifier')) {
+        // Editions reserve names as identifiers
+        names.push(this.advance()!.value);
       } else if (this.match('number')) {
         const startNum = parseIntegerLiteral(this.advance()!.value);
         let endNum: number | 'max' = startNum;
@@ -1347,6 +1301,7 @@ export class ProtoParser {
     const nameToken = this.expect('identifier');
     this.expect('punctuation', '=');
     const numberToken = this.expect('number');
+    const fieldOptions = this.parseFieldOptions();
     this.expect('punctuation', '{');
 
     const group: GroupFieldDefinition = {
@@ -1355,6 +1310,7 @@ export class ProtoParser {
       name: nameToken.value,
       nameRange: nameToken.range,
       number: parseIntegerLiteral(numberToken.value),
+      ...(fieldOptions && { fieldOptions }),
       fields: [],
       nestedMessages: [],
       nestedEnums: [],
@@ -1383,10 +1339,13 @@ export class ProtoParser {
           group.nestedEnums.push(this.parseEnum());
           break;
         case 'oneof':
-          group.oneofs.push(this.parseOneof());
+          group.oneofs.push(this.parseOneof(group.groups));
           break;
         case 'option':
           group.options.push(this.parseOption());
+          break;
+        case 'extend':
+          (group.extends ??= []).push(this.parseExtend());
           break;
         case 'reserved':
           group.reserved.push(this.parseReserved());

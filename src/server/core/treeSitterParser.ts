@@ -57,6 +57,7 @@ import type {
   Range,
   Position,
 } from './ast';
+import { parseFloatLiteral } from './parser';
 
 import { MAX_FIELD_NUMBER } from './ast';
 import { logger } from '../utils/logger';
@@ -578,6 +579,11 @@ export class TreeSitterProtoParser {
     return text.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\r\n]*/g, ' ');
   }
 
+  /** Type name as referenced, without the whitespace and comments allowed around its dots. */
+  private getTypeName(node: Node): string {
+    return this.stripDeclarationComments(getText(node)).replace(/\s+/g, '');
+  }
+
   private parseSyntax(node: Node): SyntaxStatement {
     const text = getText(node);
     const version = text.includes('proto2') ? 'proto2' : 'proto3';
@@ -635,24 +641,7 @@ export class TreeSitterProtoParser {
     const name = this.stripDeclarationComments(nameNode?.text ?? fallback?.[1] ?? '').replace(/\s+/g, '');
     const valueText = (valueNode?.text ?? fallback?.[2] ?? '').trim();
 
-    // Parse value based on type
-    let value: string | number | boolean = valueText;
-    if (valueText === 'true') {
-      value = true;
-    } else if (valueText === 'false') {
-      value = false;
-    } else if (/^-?\d+$/.test(valueText)) {
-      value = parseInt(valueText, 10);
-    } else if (/^-?\d+\.\d+$/.test(valueText)) {
-      value = parseFloat(valueText);
-    } else if (
-      (valueText.startsWith('"') && valueText.endsWith('"')) ||
-      (valueText.startsWith("'") && valueText.endsWith("'"))
-    ) {
-      // Remove quotes from string values
-      value = valueText.slice(1, -1);
-    }
-    // else keep as identifier/enum value
+    const value = this.parseOptionValue(valueText);
 
     return {
       type: 'option',
@@ -706,6 +695,9 @@ export class TreeSitterProtoParser {
               break;
             case 'oneof':
               message.oneofs.push(this.parseOneof(child));
+              // A group also declares a message type, which belongs to the
+              // scope that encloses the oneof.
+              message.groups.push(...getChildren(child, 'group').map(group => this.parseGroup(group)));
               break;
             case 'option':
               message.options.push(this.parseOption(child));
@@ -724,6 +716,9 @@ export class TreeSitterProtoParser {
               break;
             case 'group':
               message.groups.push(this.parseGroup(child));
+              break;
+            case 'extend':
+              (message.extends ??= []).push(this.parseExtend(child));
               break;
           }
         } catch (error) {
@@ -835,7 +830,7 @@ export class TreeSitterProtoParser {
       return {
         type: 'field',
         modifier: modifierNode ? (getText(modifierNode) as FieldDefinition['modifier']) : undefined,
-        fieldType: getText(typeNode),
+        fieldType: this.getTypeName(typeNode),
         fieldTypeRange: nodeToRange(typeNode),
         name: getText(nameNode),
         nameRange: nodeToRange(nameNode),
@@ -980,10 +975,11 @@ export class TreeSitterProtoParser {
 
     while (i < text.length) {
       const char = text[i]!;
-      const prevChar = i > 0 ? text[i - 1] : '';
 
       if (inString) {
-        if (char === stringChar && prevChar !== '\\') {
+        if (char === '\\') {
+          i++; // Skip the escaped character
+        } else if (char === stringChar) {
           inString = false;
         }
         i++;
@@ -1040,36 +1036,14 @@ export class TreeSitterProtoParser {
 
       // Match option patterns: name = value or (name).path = value
       // Pattern breakdown:
-      // - \([\w.]+\)(?:\.[\w]+)* : parenthesized name like (custom.option).path.subpath
-      // - [\w.]+ : simple dotted name like deprecated or json_name
+      // - \([^()]+\) : extension part like (custom.option)
+      // - \w+ : simple part like deprecated or json_name
+      // Parts are joined by dots in any order, like features.(pb.cpp).string_type
       // Use [\s\S] instead of . to match newlines in multi-line values
-      const optMatch = trimmed.match(/^(\([\w.]+\)(?:\.[\w]+)*|[\w.]+)\s*=\s*([\s\S]+)$/);
+      const optMatch = trimmed.match(/^((?:\([^()]+\)|\w+)(?:\s*\.\s*(?:\([^()]+\)|\w+))*)\s*=\s*([\s\S]+)$/);
       if (optMatch) {
-        const name = optMatch[1]!;
-        const valueStr = optMatch[2]!.trim();
-        let value: string | number | boolean = valueStr;
-
-        // Parse the value - handle all numeric formats including +/- prefixes, inf, nan
-        if (valueStr === 'true') {
-          value = true;
-        } else if (valueStr === 'false') {
-          value = false;
-        } else if (valueStr === 'inf' || valueStr === '+inf') {
-          value = Infinity;
-        } else if (valueStr === '-inf') {
-          value = -Infinity;
-        } else if (valueStr === 'nan' || valueStr === '+nan' || valueStr === '-nan') {
-          value = NaN;
-        } else if (/^[+-]?\d+$/.test(valueStr)) {
-          value = parseInt(valueStr, 10);
-        } else if (/^[+-]?\d*\.\d+(?:e[+-]?\d+)?$/i.test(valueStr) || /^[+-]?\.\d+(?:e[+-]?\d+)?$/i.test(valueStr)) {
-          value = parseFloat(valueStr);
-        } else if (valueStr.startsWith('"') || valueStr.startsWith("'")) {
-          // Handle string concatenation per protobuf spec: strLit = strLitSingle { strLitSingle }
-          // Adjacent string literals like "foo" "bar" 'baz' should be concatenated
-          value = this.parseStringConcatenation(valueStr);
-        }
-        // Else keep as identifier/enum value string
+        const name = optMatch[1]!.replace(/\s+/g, '');
+        const value = this.parseOptionValue(optMatch[2]!);
 
         // Calculate proper range for this option if baseRange is provided
         let optRange: Range = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
@@ -1109,6 +1083,21 @@ export class TreeSitterProtoParser {
     }
 
     return options;
+  }
+
+  private parseOptionValue(source: string): string | number | boolean {
+    const text = source.trim();
+    if (text === 'true' || text === 'false') {
+      return text === 'true';
+    }
+    if (/^[+-]?\s*(?:\.?\d[\w.+-]*|inf|nan)$/.test(text)) {
+      return parseFloatLiteral(text.replace(/\s+/g, ''));
+    }
+    if (text.startsWith('"') || text.startsWith("'")) {
+      return this.parseStringConcatenation(this.stripComments(text));
+    }
+    // Keep identifiers, enum values and aggregates as written
+    return text;
   }
 
   /**
@@ -1153,7 +1142,6 @@ export class TreeSitterProtoParser {
     for (let i = 0; i < str.length; i++) {
       const char = str[i]!;
       const nextChar = i + 1 < str.length ? str[i + 1] : '';
-      const prevChar = i > 0 ? str[i - 1] : '';
 
       // Handle block comment
       if (inBlockComment) {
@@ -1176,7 +1164,10 @@ export class TreeSitterProtoParser {
       // Handle string content
       if (inString) {
         result += char;
-        if (char === stringChar && prevChar !== '\\') {
+        if (char === '\\' && nextChar) {
+          result += nextChar;
+          i++; // Skip the escaped character
+        } else if (char === stringChar) {
           inString = false;
         }
         continue;
@@ -1222,7 +1213,6 @@ export class TreeSitterProtoParser {
     for (let i = 0; i < str.length; i++) {
       const char = str[i]!;
       const nextChar = i + 1 < str.length ? str[i + 1] : '';
-      const prevChar = i > 0 ? str[i - 1] : '';
 
       // Handle block comment end
       if (inBlockComment) {
@@ -1247,7 +1237,10 @@ export class TreeSitterProtoParser {
       // Handle string content
       if (inString) {
         current += char;
-        if (char === stringChar && prevChar !== '\\') {
+        if (char === '\\' && nextChar) {
+          current += nextChar;
+          i++; // Skip the escaped character
+        } else if (char === stringChar) {
           inString = false;
         }
         continue;
@@ -1296,7 +1289,7 @@ export class TreeSitterProtoParser {
 
   private parseIntegerLiteral(value: string): number {
     const sign = value.trim().startsWith('-') ? -1 : 1;
-    const unsigned = value.trim().replace(/^[+-]/, '');
+    const unsigned = value.trim().replace(/^[+-]\s*/, '');
     const radix = /^0x/i.test(unsigned) ? 16 : /^0[0-7]+$/.test(unsigned) ? 8 : 10;
     return sign * parseInt(unsigned, radix);
   }
@@ -1314,7 +1307,7 @@ export class TreeSitterProtoParser {
           ? this.parseFieldOptionsFromString(getText(optionsNode), nodeToRange(optionsNode))
           : undefined,
         keyType: getText(keyNode),
-        valueType: getText(valueNode),
+        valueType: this.getTypeName(valueNode),
         valueTypeRange: nodeToRange(valueNode),
         name: getText(nameNode),
         nameRange: nodeToRange(nameNode),
@@ -1384,6 +1377,10 @@ export class TreeSitterProtoParser {
     const match = text.match(/(?:(optional|required|repeated)\s+)?group\s+(\w+)\s*=\s*(0[xX][\da-fA-F]+|\d+)/);
     const nameNode = getField(node, 'name');
     const name = nameNode?.text ?? match?.[2] ?? '';
+    const optionsNode = getField(node, 'options');
+    const fieldOptions = optionsNode
+      ? this.parseFieldOptionsFromString(getText(optionsNode), nodeToRange(optionsNode))
+      : [];
     const group: GroupFieldDefinition = {
       type: 'group',
       modifier: (getField(node, 'modifier')?.text ?? match?.[1]) as GroupFieldDefinition['modifier'],
@@ -1392,6 +1389,7 @@ export class TreeSitterProtoParser {
         ? nodeToRange(nameNode)
         : this.rangeFromOffsets(node, text, text.indexOf(name, text.indexOf('group') + 5), name.length),
       number: this.parseIntegerLiteral(getField(node, 'number')?.text ?? match?.[3] ?? '0'),
+      ...(fieldOptions.length && { fieldOptions }),
       fields: [],
       nestedMessages: [],
       nestedEnums: [],
@@ -1600,7 +1598,7 @@ export class TreeSitterProtoParser {
     const text = getText(node);
     const typeNode = getField(node, 'type');
     const match = text.match(/extend\s+(\.?\w+(?:\.\w+)*)/);
-    const extendType = (typeNode ? getText(typeNode) : match?.[1]) ?? '';
+    const extendType = (typeNode ? this.getTypeName(typeNode) : match?.[1]) ?? '';
     const extendTypeRange = typeNode ? nodeToRange(typeNode) : nodeToRange(node);
 
     const extendDef: ExtendDefinition = {
@@ -1629,7 +1627,9 @@ export class TreeSitterProtoParser {
   private parseRanges(text: string, max: number): ReservedStatement['ranges'] {
     const ranges: ReservedStatement['ranges'] = [];
     for (const part of text.split(',')) {
-      const match = part.trim().match(/^(0[xX][\da-fA-F]+|\d+)(?:\s+to\s+(0[xX][\da-fA-F]+|\d+|max))?$/);
+      const match = part
+        .trim()
+        .match(/^(-?\s*(?:0[xX][\da-fA-F]+|\d+))(?:\s+to\s+(-?\s*(?:0[xX][\da-fA-F]+|\d+)|max))?$/);
       if (match) {
         const start = this.parseIntegerLiteral(match[1]!);
         const end = match[2] === 'max' ? max : match[2] ? this.parseIntegerLiteral(match[2]) : start;

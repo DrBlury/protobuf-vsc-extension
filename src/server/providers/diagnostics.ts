@@ -11,6 +11,7 @@ import type {
   ProtoFile,
   MessageDefinition,
   EnumDefinition,
+  ExtendDefinition,
   ServiceDefinition,
   OneofDefinition,
   FieldDefinition,
@@ -1395,6 +1396,8 @@ export class DiagnosticsProvider {
       for (const group of message.groups) {
         visitGroup(group, containerName);
       }
+
+      visitExtends(message.extends ?? [], containerName);
     };
 
     const visitGroup = (group: GroupFieldDefinition, container: string) => {
@@ -1425,6 +1428,24 @@ export class DiagnosticsProvider {
       for (const nestedGroup of group.groups) {
         visitGroup(nestedGroup, groupName);
       }
+
+      visitExtends(group.extends ?? [], groupName);
+    };
+
+    // Extend statements count as type usage (extendee and field types)
+    const visitExtends = (extensions: ExtendDefinition[], scope: string) => {
+      for (const extend of extensions) {
+        const extendType = extend.extendType ?? extend.messageName;
+        if (extendType) {
+          this.addResolvedTypeUri(extendType, uri, scope, used);
+        }
+        for (const field of extend.fields) {
+          this.addResolvedTypeUri(field.fieldType, uri, scope, used);
+        }
+        for (const group of extend.groups) {
+          visitGroup(group, scope);
+        }
+      }
     };
 
     for (const message of file.messages) {
@@ -1449,19 +1470,7 @@ export class DiagnosticsProvider {
       void enumDef;
     }
 
-    // Extend statements should count as type usage (extendee and field types)
-    for (const extend of file.extends) {
-      const extendType = extend.extendType ?? extend.messageName;
-      if (extendType) {
-        this.addResolvedTypeUri(extendType, uri, packageName, used);
-      }
-      for (const field of extend.fields) {
-        this.addResolvedTypeUri(field.fieldType, uri, packageName, used);
-      }
-      for (const group of extend.groups) {
-        visitGroup(group, packageName);
-      }
-    }
+    visitExtends(file.extends, packageName);
 
     // Option references to extensions should count as usage
     this.collectOptionExtensionUris(file, uri, used);
@@ -1519,9 +1528,11 @@ export class DiagnosticsProvider {
       for (const group of message.groups) {
         visitGroupOptions(group);
       }
+      visitExtendOptions(message.extends ?? []);
     };
 
     const visitGroupOptions = (group: GroupFieldDefinition): void => {
+      visitFieldOptions(group.fieldOptions);
       visitOptions(group.options);
       for (const field of [...group.fields, ...group.maps]) {
         visitFieldOptions(field.options);
@@ -1540,6 +1551,18 @@ export class DiagnosticsProvider {
       }
       for (const nestedGroup of group.groups) {
         visitGroupOptions(nestedGroup);
+      }
+      visitExtendOptions(group.extends ?? []);
+    };
+
+    const visitExtendOptions = (extensions: ExtendDefinition[]): void => {
+      for (const extend of extensions) {
+        for (const field of extend.fields) {
+          visitFieldOptions(field.options);
+        }
+        for (const group of extend.groups) {
+          visitGroupOptions(group);
+        }
       }
     };
 
@@ -1567,14 +1590,7 @@ export class DiagnosticsProvider {
       }
     }
 
-    for (const extend of file.extends) {
-      for (const field of extend.fields) {
-        visitFieldOptions(field.options);
-      }
-      for (const group of extend.groups) {
-        visitGroupOptions(group);
-      }
-    }
+    visitExtendOptions(file.extends);
   }
 
   private buildExtensionIndex(uris: string[]): Map<string, string> {

@@ -10,6 +10,9 @@ module.exports = grammar({
 
   word: ($) => $.identifier,
 
+  // "a." may continue a plain name or lead to a parenthesized extension part.
+  conflicts: ($) => [[$.option_name, $.full_ident]],
+
   rules: {
     source_file: ($) =>
       seq(
@@ -139,7 +142,7 @@ module.exports = grammar({
         "oneof",
         field("name", $.identifier),
         "{",
-        repeat(choice($.oneof_field, $.option, $.empty_statement)),
+        repeat(choice($.oneof_field, $.group, $.option, $.empty_statement)),
         "}"
       ),
 
@@ -161,6 +164,7 @@ module.exports = grammar({
         field("name", $.identifier),
         "=",
         field("number", $.int_lit),
+        optional(field("options", $.field_options)),
         $.message_body
       ),
 
@@ -181,7 +185,14 @@ module.exports = grammar({
     enum_body: ($) =>
       seq(
         "{",
-        repeat(choice($.enum_field, $.option, $.reserved, $.empty_statement)),
+        repeat(
+          choice(
+            $.enum_field,
+            $.option,
+            alias($.enum_reserved, $.reserved),
+            $.empty_statement
+          )
+        ),
         "}"
       ),
 
@@ -247,6 +258,23 @@ module.exports = grammar({
     range: ($) =>
       choice($.int_lit, seq($.int_lit, "to", choice($.int_lit, "max"))),
 
+    // Unlike field numbers, reserved enum values may be negative.
+    enum_reserved: ($) =>
+      seq("reserved", choice(alias($.enum_ranges, $.ranges), $.field_names), ";"),
+
+    enum_ranges: ($) =>
+      seq(
+        alias($.enum_range, $.range),
+        repeat(seq(",", alias($.enum_range, $.range)))
+      ),
+
+    enum_range: ($) =>
+      seq(
+        optional("-"),
+        $.int_lit,
+        optional(seq("to", choice(seq(optional("-"), $.int_lit), "max")))
+      ),
+
     field_names: ($) =>
       seq(
         choice($.string, $.identifier),
@@ -269,12 +297,19 @@ module.exports = grammar({
     field_option: ($) =>
       seq(field("name", $.option_name), "=", field("value", $.constant)),
 
-    // Option name (can be compound with parentheses)
+    // Option name. Extension parts may appear anywhere in the path, for example
+    // (foo).bar, (.pkg.foo).(pkg.bar) or features.(pb.cpp).string_type
     option_name: ($) =>
       choice(
         $.full_ident,
-        seq("(", $.full_ident, ")", optional(seq(".", $.full_ident)))
+        seq(
+          repeat(seq($.identifier, ".")),
+          $._extension_name,
+          repeat(seq(".", choice($.identifier, $._extension_name)))
+        )
       ),
+
+    _extension_name: ($) => seq("(", optional("."), $.full_ident, ")"),
 
     // Types
     type: ($) => choice($.scalar_type, $.message_type),
@@ -335,12 +370,19 @@ module.exports = grammar({
     // Message value (for aggregate options)
     // Based on real-world usage from grpc-gateway and other projects
     // Handles flexible syntax: optional colons, optional separators, nested blocks
-    message_value: ($) => seq("{", repeat($.message_field), "}"),
+    message_value: ($) =>
+      choice(
+        seq("{", repeat($.message_field), "}"),
+        seq("<", repeat($.message_field), ">")
+      ),
 
     message_field: ($) =>
       seq(
-        // Field name: can be identifier or extension name in brackets
-        choice($.identifier, seq("[", $.full_ident, "]")),
+        // Field name: an identifier, or an extension name or Any type URL in brackets
+        choice(
+          $.identifier,
+          seq("[", $.full_ident, optional(seq("/", $.full_ident)), "]")
+        ),
         // Colon is optional in text format
         optional(":"),
         // Value

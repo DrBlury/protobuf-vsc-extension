@@ -431,6 +431,16 @@
             "named": true
           }
         ]
+      },
+      "options": {
+        "multiple": false,
+        "required": false,
+        "types": [
+          {
+            "type": "field_options",
+            "named": true
+          }
+        ]
       }
     },
     "children": {
@@ -708,6 +718,10 @@
           "named": true
         },
         {
+          "type": "group",
+          "named": true
+        },
+        {
           "type": "oneof_field",
           "named": true
         },
@@ -800,6 +814,10 @@
       "types": [
         {
           "type": "full_ident",
+          "named": true
+        },
+        {
+          "type": "identifier",
           "named": true
         }
       ]
@@ -1116,6 +1134,10 @@
   },
   {
     "type": ".",
+    "named": false
+  },
+  {
+    "type": "/",
     "named": false
   },
   {

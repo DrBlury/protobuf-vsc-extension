@@ -52,12 +52,12 @@ export function formatLine(
 
   // Handle multi-line field continuation (e.g., "    1;  // comment")
   // This is a line that starts with a number followed by semicolon
-  const multiLineContinuation = line.match(/^(\d+)\s*(.*)$/);
+  const multiLineContinuation = line.match(/^(\d+)(\s*)(.*)$/);
   if (multiLineContinuation) {
-    const [, number, rest] = multiLineContinuation;
+    const [, number, space, rest] = multiLineContinuation;
     // Use a deeper indent for continuation lines
     const continuationIndent = getIndent(indentLevel + 2, settings);
-    return `${continuationIndent}${number}${rest}`;
+    return `${continuationIndent}${number}${space && !/^[;,]/.test(rest!) ? ' ' : ''}${rest}`;
   }
 
   // Format field definitions with alignment
@@ -157,11 +157,11 @@ export function formatLineWithAlignment(
   }
 
   // Handle multi-line field continuation (e.g., "    1;  // comment")
-  const multiLineContinuation = line.match(/^(\d+)\s*(.*)$/);
+  const multiLineContinuation = line.match(/^(\d+)(\s*)(.*)$/);
   if (multiLineContinuation) {
-    const [, number, rest] = multiLineContinuation;
+    const [, number, space, rest] = multiLineContinuation;
     const continuationIndent = getIndent(indentLevel + 2, settings);
-    return `${continuationIndent}${number}${rest}`;
+    return `${continuationIndent}${number}${space && !/^[;,]/.test(rest!) ? ' ' : ''}${rest}`;
   }
 
   // Format field definitions with alignment

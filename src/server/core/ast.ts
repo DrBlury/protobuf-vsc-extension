@@ -83,6 +83,8 @@ export interface MessageDefinition extends ProtoNode {
   extensions: ExtensionsStatement[];
   maps: MapFieldDefinition[];
   groups: GroupFieldDefinition[];
+  /** Extensions declared in this scope */
+  extends?: ExtendDefinition[];
 }
 
 export interface FieldDefinition extends ProtoNode {
@@ -113,6 +115,8 @@ export interface GroupFieldDefinition extends ProtoNode {
   name: string;
   nameRange: Range;
   number: number;
+  /** Options of the group field itself, from `group Foo = 1 [...] {` */
+  fieldOptions?: FieldOption[];
   fields: FieldDefinition[];
   nestedMessages: MessageDefinition[];
   nestedEnums: EnumDefinition[];
@@ -122,6 +126,8 @@ export interface GroupFieldDefinition extends ProtoNode {
   extensions: ExtensionsStatement[];
   maps: MapFieldDefinition[];
   groups: GroupFieldDefinition[];
+  /** Extensions declared in this scope */
+  extends?: ExtendDefinition[];
 }
 
 export interface FieldOption extends ProtoNode {

@@ -150,15 +150,16 @@ jobs:
           cat > release-notes.md <<'EOF'
           ## Changes
 
-          - Fixes textproto highlighting for nested messages, lists, signed numbers, floats, booleans and mixed-case enum values.
-          - Highlights enum values in protobuf options, including Edition 2024 features, field options and RPC options.
-          - Fixes a GitHub Linguist grammar warning and adds regression tests for both languages.
-
-          Thanks to stefanvanburen for the grammar fixes and test cases in #240.
+          - Renaming a message now updates references inside proto2 groups and nested `extend` blocks.
+          - The formatter no longer joins wrapped ranges such as `10 to 20`, leaves the text of trailing block comments alone, and aligns block comments when formatting a selection.
+          - Accepts more valid syntax: negative enum reservations, option names such as `features.(pb.cpp).string_type`, groups with options or inside a `oneof`, nested `extend` blocks and identifier reservations in editions.
+          - Keeps field options that follow a string ending in an escaped backslash.
+          - Code folding ignores braces in strings and comments.
+          - Updates dependencies, including web-tree-sitter 0.27.3.
           EOF
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           files: |
