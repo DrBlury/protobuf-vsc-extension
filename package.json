@@ -1043,7 +1043,7 @@
     "@types/jest": "^30.0.0",
     "@types/node": "^26.6.12",
     "@types/vscode": "1.109.0",
-    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
     "@typescript-eslint/parser": "^8.59.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.28.2",
