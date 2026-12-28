@@ -21,6 +21,22 @@ describe('CodeActionsProvider Organize Imports', () => {
     codeActionsProvider = new CodeActionsProvider(analyzer, renumberProvider);
   });
 
+  it('only prepares requested source actions on save (#284)', () => {
+    const text = 'import "z.proto";\nimport "a.proto";\nmessage M {\n  string id = 1\n}';
+    const range = Range.create(0, 0, 4, 1);
+    const diagnostics = [{ range, message: 'Unused import "z.proto"' }];
+    const kinds = (only: string) =>
+      codeActionsProvider
+        .getCodeActions('file:///test.proto', range, { diagnostics, only: [only] }, text)
+        .map(action => action.kind);
+
+    expect(kinds('source.organizeImports')).toEqual(['source.organizeImports']);
+    expect(kinds('source.fixAll')).toEqual(['source.fixAll']);
+    expect(kinds('source.fixAll.eslint')).toEqual([]);
+    expect(kinds('source.organizeImports.other')).toEqual([]);
+    expect(kinds('source')).toEqual(['source.organizeImports', 'source.fixAll']);
+  });
+
   describe('Import Grouping', () => {
     it('keeps multiline trailing comments intact and preserves CRLF when sorting', () => {
       const last = 'import "z.proto"; /* note\r\n   continued */';

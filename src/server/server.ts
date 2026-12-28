@@ -30,6 +30,7 @@ import {
   ProposedFeatures,
   DidChangeConfigurationNotification,
   DiagnosticSeverity,
+  CodeActionKind,
   FileChangeType,
 } from 'vscode-languageserver/node';
 
@@ -951,8 +952,18 @@ connection.onRenameRequest((params: RenameParams) => {
 });
 
 // Code Actions
-connection.onCodeAction((params: CodeActionParams): CodeAction[] => {
-  refreshPendingDocuments();
+connection.onCodeAction((params: CodeActionParams, token): CodeAction[] => {
+  if (token.isCancellationRequested) {
+    return [];
+  }
+  // Source actions use the current buffer and the supplied diagnostics. Leave
+  // pending workspace and import analysis on its normal validation timer.
+  const sourceOnly = params.context.only?.every(
+    kind => kind === CodeActionKind.Source || kind.startsWith(CodeActionKind.Source + '.')
+  );
+  if (!sourceOnly) {
+    refreshPendingDocuments();
+  }
   return handleCodeActions(params, documents, providers.codeActions);
 });
 

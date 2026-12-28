@@ -3,6 +3,7 @@
  */
 
 import { createMockVscode } from './client/__tests__/testUtils';
+import { CancellationTokenSource } from 'vscode-languageserver/node';
 import type * as fsUtils from './client/utils/fsUtils';
 
 // Mock VS Code API
@@ -68,6 +69,7 @@ const createTestConfiguration = (getImpl: (key: string, defaultValue?: any) => a
 });
 
 const mockVscode = createMockVscode();
+Object.assign(mockVscode, { CancellationTokenSource, CodeActionTriggerKind: { Invoke: 1, Automatic: 2 } });
 mockVscode.window.createOutputChannel = jest.fn();
 mockVscode.window.showErrorMessage = jest.fn().mockResolvedValue(undefined);
 mockVscode.window.showInformationMessage = jest.fn().mockResolvedValue(undefined);
@@ -281,6 +283,78 @@ describe('Extension Activation', () => {
       expect(mockVscode.workspace.applyEdit).not.toHaveBeenCalled();
     }
   );
+
+  describe('code actions on save (#284)', () => {
+    const context = { only: { value: 'source.fixAll' }, triggerKind: 2 };
+    const range = new MockRange(0, 0, 3, 0);
+    const actions = [{ title: 'Add missing semicolons' }];
+
+    beforeEach(async () => {
+      mockVscode.window.createOutputChannel.mockReturnValue(createTestOutputChannel());
+      await activate(mockExtensionContext as any);
+    });
+
+    it.each(['timeout', 'cancel'])('releases the save even if the server never replies on %s', async reason => {
+      const request = new CancellationTokenSource();
+      const next = jest.fn().mockReturnValue(new Promise(() => {}));
+      const result = capturedLanguageClientOptions.middleware.provideCodeActions(
+        { version: 1 },
+        range,
+        context,
+        request.token,
+        next
+      );
+      const serverToken = next.mock.calls[0][3];
+      if (reason === 'cancel') {
+        request.cancel();
+      } else {
+        jest.advanceTimersByTime(1500);
+      }
+      await expect(result).resolves.toEqual([]);
+      expect(serverToken.isCancellationRequested).toBe(true);
+      expect(request.token.isCancellationRequested).toBe(reason === 'cancel');
+    });
+
+    it.each(['unchanged', 'changed', 'closed'])('only returns edits for the same open version (%s)', async state => {
+      const document = { version: 1, isClosed: false };
+      const request = new CancellationTokenSource();
+      const timers = jest.getTimerCount();
+      const result = capturedLanguageClientOptions.middleware.provideCodeActions(
+        document,
+        range,
+        context,
+        request.token,
+        async () => actions
+      );
+      if (state === 'changed') {
+        document.version++;
+      }
+      document.isClosed = state === 'closed';
+      expect(await result).toEqual(state === 'unchanged' ? actions : []);
+      expect(jest.getTimerCount()).toBe(timers);
+    });
+
+    it('passes interactive requests through and skips unrelated or already cancelled requests', async () => {
+      const request = new CancellationTokenSource();
+      const next = jest.fn().mockResolvedValue(actions);
+      const provide = (value: string, triggerKind = 2) =>
+        capturedLanguageClientOptions.middleware.provideCodeActions(
+          {},
+          range,
+          { only: { value }, triggerKind },
+          request.token,
+          next
+        );
+      expect(await provide('quickfix')).toBe(actions);
+      expect(await provide('source.organizeImports', 1)).toBe(actions);
+      expect(next.mock.calls[0][3]).toBe(request.token);
+      expect(next.mock.calls[1][3]).toBe(request.token);
+      expect(await provide('source.fixAll.eslint')).toEqual([]);
+      request.cancel();
+      expect(await provide('source.organizeImports')).toEqual([]);
+      expect(next).toHaveBeenCalledTimes(2);
+    });
+  });
 
   it('runs generate-on-save using the document workspace settings and literal executable path', async () => {
     mockVscode.window.createOutputChannel.mockReturnValue(createTestOutputChannel());

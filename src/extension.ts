@@ -45,6 +45,7 @@ const workspacePathFilters = new Map<string, { signature: string; filter: Worksp
 // Debounce map for dependency suggestions to avoid multiple prompts
 const dependencySuggestionDebounce = new Map<string, ReturnType<typeof setTimeout>>();
 const saveStateTracker = new SaveStateTracker();
+const SOURCE_ACTION_TIMEOUT_MS = 1500;
 let modificationsModeWarningShown = false;
 
 function clearWorkspacePathFilters(): void {
@@ -869,6 +870,41 @@ breaking:
             await next(event);
           }
         },
+      },
+      provideCodeActions: async (document, range, context, token, next) => {
+        const kind = context.only?.value;
+        if (
+          context.triggerKind !== vscode.CodeActionTriggerKind.Automatic ||
+          !(kind === 'source' || kind?.startsWith('source.'))
+        ) {
+          return next(document, range, context, token);
+        }
+        if (token.isCancellationRequested || !['source', 'source.fixAll', 'source.organizeImports'].includes(kind)) {
+          return [];
+        }
+
+        // VS Code waits for automatic source actions before writing the file.
+        // Cancelling an LSP request alone still waits for the server to reply.
+        const version = document.version;
+        const request = new vscode.CancellationTokenSource();
+        const cancelled = new Promise<[]>(resolve => {
+          request.token.onCancellationRequested(() => resolve([]));
+        });
+        const listener = token.onCancellationRequested(() => request.cancel());
+        const timeout = setTimeout(() => {
+          request.cancel();
+          outputChannel.appendLine(`Skipped ${kind} after ${SOURCE_ACTION_TIMEOUT_MS} ms to allow saving.`);
+        }, SOURCE_ACTION_TIMEOUT_MS);
+        try {
+          const actions = await Promise.race([next(document, range, context, request.token), cancelled]);
+          return request.token.isCancellationRequested || document.isClosed || document.version !== version
+            ? []
+            : actions;
+        } finally {
+          clearTimeout(timeout);
+          listener.dispose();
+          request.dispose();
+        }
       },
       provideDocumentFormattingEdits: (document, options, token, next) => {
         if (shouldSkipFormatRequest(document)) {

@@ -10,6 +10,12 @@ Code Actions appear as lightbulb icons (💡) when:
 - You select code that can be refactored
 - You right-click on code
 
+## Saving a proto file
+
+By default, an explicit save requests `source.fixAll` for `.proto` files. If the language server takes longer than 1.5 seconds to answer an automatic source action, Protobuf VSC cancels that request and lets the save continue. It ignores late edits and logs the skipped action in the Output panel.
+
+You can run **Source Action...** from the Command Palette to retry a fix manually. Manual requests have no 1.5-second limit.
+
 ## Types of Code Actions
 
 ### Quick Fixes
@@ -67,12 +73,14 @@ message User {
 
 **Fix:** Click lightbulb → "Convert 'optional' to 'features.field_presence = EXPLICIT'"
 
-**Auto-fix on save:** Add this to your VS Code settings to automatically fix editions modifiers when saving:
+The extension enables this setting for `.proto` files by default.
 
 ```jsonc
 {
-  "editor.codeActionsOnSave": {
-    "source.fixAll": "explicit",
+  "[proto]": {
+    "editor.codeActionsOnSave": {
+      "source.fixAll": "explicit",
+    },
   },
 }
 ```

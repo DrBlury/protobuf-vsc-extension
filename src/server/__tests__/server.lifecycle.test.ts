@@ -132,6 +132,46 @@ describe('language server document lifecycle', () => {
     expect(mockSendDiagnostics).toHaveBeenCalledWith({ uri: firstUri, version: 2, diagnostics: [] });
   });
 
+  it('fixes the current text on save without refreshing pending documents or preparing refactors (#284)', async () => {
+    change(firstUri, 1, 'message Example {\n  string id = 1\n}');
+    change(secondUri, 1, 'syntax = "proto3";\nmessage Unrelated {}');
+    const parse = jest.spyOn(mockProviders.parser, 'parse');
+    const range = { start: { line: 0, character: 0 }, end: { line: 2, character: 1 } };
+    const actions = mockHandlers.get('onCodeAction')!(
+      {
+        textDocument: { uri: firstUri },
+        range,
+        context: { only: ['source.fixAll'], diagnostics: [{ range, message: 'Gap in field numbers' }] },
+      },
+      { isCancellationRequested: false }
+    );
+    expect(parse).not.toHaveBeenCalled();
+    expect(actions).toEqual([
+      expect.objectContaining({
+        kind: 'source.fixAll',
+        edit: { changes: { [firstUri]: [expect.objectContaining({ newText: '  string id = 1;' })] } },
+      }),
+    ]);
+    await flushValidation();
+    expect(validate).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips cancelled code actions and still refreshes symbols for interactive requests', () => {
+    change(firstUri, 1, 'syntax = "proto2";\nmessage Example {\n  required string id = 1;\n}');
+    const parse = jest.spyOn(mockProviders.parser, 'parse');
+    const params = {
+      textDocument: { uri: firstUri },
+      range: { start: { line: 1, character: 0 }, end: { line: 1, character: 7 } },
+      context: { only: ['refactor.rewrite'], diagnostics: [] },
+    };
+    const codeActions = mockHandlers.get('onCodeAction')!;
+    expect(codeActions(params, { isCancellationRequested: true })).toEqual([]);
+    expect(parse).not.toHaveBeenCalled();
+    expect(codeActions(params, { isCancellationRequested: false })).toContainEqual(
+      expect.objectContaining({ title: 'Convert message to proto3 style' })
+    );
+  });
+
   it('does not validate a document closed before its timer runs', async () => {
     const document = change(firstUri);
     mockDocuments.delete(firstUri);

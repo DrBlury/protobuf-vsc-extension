@@ -53,13 +53,16 @@ export class CodeActionsProvider {
   getCodeActions(uri: string, range: Range, context: CodeActionContext, documentText: string): CodeAction[] {
     const actions: CodeAction[] = [];
 
-    const requestedKinds = context.only;
+    // A request for a parent includes its children, never the reverse. In
+    // particular, source.fixAll.eslint must not run protobuf fixes on save.
+    const wants = (kind: CodeActionKind): boolean =>
+      !context.only || context.only.some(parent => !parent || kind === parent || kind.startsWith(parent + '.'));
 
     let semicolons: Map<number, TextEdit> | undefined;
     const getSemicolons = () => (semicolons ??= missingSemicolonEdits(documentText));
 
     // Generate quick fixes for diagnostics
-    if (!requestedKinds || requestedKinds.includes(CodeActionKind.QuickFix)) {
+    if (wants(CodeActionKind.QuickFix)) {
       for (const diagnostic of context.diagnostics) {
         const fixes = this.getQuickFixes(uri, diagnostic, documentText, getSemicolons);
         actions.push(...fixes);
@@ -67,19 +70,18 @@ export class CodeActionsProvider {
     }
 
     // Source-organize imports: add missing imports in one go so users can hook this to codeActionsOnSave
-    if (
-      !requestedKinds ||
-      requestedKinds.some(
-        k => k === CodeActionKind.SourceOrganizeImports || k.startsWith(CodeActionKind.SourceOrganizeImports)
-      )
-    ) {
+    if (wants(CodeActionKind.SourceOrganizeImports)) {
       const missingImports = this.extractMissingImportPaths(context.diagnostics, documentText);
       if (missingImports.length > 0) {
         actions.push(this.createAddMissingImportsAction(uri, missingImports, documentText));
       }
-      const fixImports = this.createFixImportsAction(uri, context.diagnostics, documentText);
-      if (fixImports) {
-        actions.push(fixImports);
+      // The combined fix also removes unused imports. Keep it an interactive
+      // choice, separate from automatic sorting or fixing on save.
+      if (!context.only) {
+        const fixImports = this.createFixImportsAction(uri, context.diagnostics, documentText, missingImports);
+        if (fixImports) {
+          actions.push(fixImports);
+        }
       }
       // Add organize imports action (sort and remove duplicates)
       const organizeImports = this.createOrganizeImportsAction(uri, documentText);
@@ -88,31 +90,13 @@ export class CodeActionsProvider {
       }
     }
 
-    // Source.fixAll: Fix all editions-related issues (optional/required modifiers)
-    if (
-      !requestedKinds ||
-      requestedKinds.some(k => k === CodeActionKind.SourceFixAll || k.startsWith(CodeActionKind.SourceFixAll))
-    ) {
+    if (wants(CodeActionKind.SourceFixAll)) {
       const editionsFixAction = this.createFixEditionsModifiersAction(uri, documentText);
       if (editionsFixAction) {
         actions.push(editionsFixAction);
       }
-    }
 
-    // Add refactoring actions based on selection
-    const refactorings = this.getRefactoringActions(uri, range, documentText);
-    actions.push(...refactorings);
-
-    // Source action to renumber/complete missing field tags across the document
-    if (
-      !requestedKinds ||
-      requestedKinds.some(k => k === CodeActionKind.Source || k.startsWith(CodeActionKind.Source))
-    ) {
-      if (
-        this.settings.renumberOnFormat &&
-        (!requestedKinds ||
-          requestedKinds.some(kind => kind === CodeActionKind.Source || kind === CodeActionKind.SourceFixAll))
-      ) {
+      if (this.settings.renumberOnFormat) {
         const renumberAction = numberProposal(() => this.createRenumberDocumentAction(uri, documentText, range));
         if (renumberAction) {
           actions.push(renumberAction);
@@ -130,30 +114,27 @@ export class CodeActionsProvider {
       }
     }
 
-    // Resolve the innermost declaration once from the current source, not a
-    // preceding line or unrelated diagnostic. Keep these interactive commands
-    // out of source actions such as organize imports and fix-all on save.
-    if (
-      !requestedKinds ||
-      requestedKinds.some(
-        kind =>
-          kind === CodeActionKind.QuickFix ||
-          kind === CodeActionKind.Refactor ||
-          kind === CodeActionKind.RefactorRewrite
-      )
-    ) {
-      const proposals = numberProposal(() => this.renumberProvider.getCodeActions(documentText, uri, range));
-      for (const action of proposals ?? []) {
-        const requested = requestedKinds?.some(kind => action.kind === kind || action.kind?.startsWith(kind + '.'));
-        if (requested ?? action.kind === CodeActionKind.QuickFix) {
+    if (wants(CodeActionKind.RefactorExtract) || wants(CodeActionKind.RefactorRewrite)) {
+      for (const action of this.getRefactoringActions(uri, range, documentText)) {
+        if (action.kind && wants(action.kind)) {
           actions.push(action);
         }
       }
     }
 
-    // Generate scaffolding actions based on selection
-    const scaffolding = this.getScaffoldingActions(uri, range, documentText);
-    actions.push(...scaffolding);
+    // Keep interactive renumber commands out of source actions on save.
+    if (wants(CodeActionKind.QuickFix) || wants(CodeActionKind.RefactorRewrite)) {
+      const proposals = numberProposal(() => this.renumberProvider.getCodeActions(documentText, uri, range));
+      for (const action of proposals ?? []) {
+        if (context.only ? action.kind && wants(action.kind) : action.kind === CodeActionKind.QuickFix) {
+          actions.push(action);
+        }
+      }
+    }
+
+    if (wants(CodeActionKind.Refactor)) {
+      actions.push(...this.getScaffoldingActions(uri, range, documentText));
+    }
 
     return actions;
   }
@@ -1380,10 +1361,13 @@ export class CodeActionsProvider {
     return Array.from(imports);
   }
 
-  private createFixImportsAction(uri: string, diagnostics: Diagnostic[], documentText: string): CodeAction | null {
+  private createFixImportsAction(
+    uri: string,
+    diagnostics: Diagnostic[],
+    documentText: string,
+    missingImports: string[]
+  ): CodeAction | null {
     const lines = splitLines(documentText);
-
-    const missingImports = this.extractMissingImportPaths(diagnostics, documentText);
 
     const unusedImportLines: TextEdit[] = [];
     for (const diagnostic of diagnostics) {
