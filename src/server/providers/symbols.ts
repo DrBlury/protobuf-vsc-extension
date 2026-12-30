@@ -6,9 +6,22 @@
 import type { DocumentSymbol, SymbolInformation, Range } from 'vscode-languageserver/node';
 import { SymbolKind as VSCodeSymbolKind } from 'vscode-languageserver/node';
 
-import type { MessageDefinition, EnumDefinition, ServiceDefinition, Range as AstRange } from '../core/ast';
+import type {
+  SymbolInfo,
+  MessageDefinition,
+  GroupFieldDefinition,
+  ExtendDefinition,
+  EnumDefinition,
+  ServiceDefinition,
+  Range as AstRange,
+  FieldDefinition,
+} from '../core/ast';
 import { SymbolKind } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
+
+function bySource(a: DocumentSymbol, b: DocumentSymbol): number {
+  return a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character;
+}
 
 export class SymbolProvider {
   private analyzer: SemanticAnalyzer;
@@ -56,71 +69,45 @@ export class SymbolProvider {
       }
     }
 
-    return symbols;
+    this.addExtensions(file.extends, symbols);
+    return symbols.sort(bySource);
   }
 
   getWorkspaceSymbols(query: string): SymbolInformation[] {
-    const symbols = this.analyzer.getAllSymbols();
-    const results: Array<SymbolInformation & { score: number }> = [];
-
-    const lowerQuery = query.toLowerCase();
-
-    for (const symbol of symbols) {
-      // Only include main symbol types
-      if (symbol.kind === SymbolKind.Field || symbol.kind === SymbolKind.EnumValue) {
+    const matches: Array<{ symbol: SymbolInfo; score: number }> = [];
+    const lowerQuery = query.trim().replace(/^\./, '').replace(/\s+/g, '_').toLowerCase();
+    for (const symbol of this.analyzer.getAllSymbols()) {
+      const member = symbol.kind === SymbolKind.Field || symbol.kind === SymbolKind.EnumValue;
+      // Preserve the top-level overview for an empty query. A package or type
+      // name alone should not crowd out its peers with all of its fields.
+      if (!symbol.name || (member && !lowerQuery)) {
         continue;
       }
-
-      if (!query) {
-        // No query - return all symbols
-        results.push({
-          name: symbol.name,
-          kind: this.toVSCodeSymbolKind(symbol.kind),
-          location: {
-            uri: symbol.location.uri,
-            range: this.toRange(symbol.location.range),
-          },
-          containerName: symbol.containerName,
-          score: 0,
-        });
-        continue;
-      }
-
-      // Calculate match score
-      const score = this.calculateMatchScore(symbol, lowerQuery);
-      if (score > 0) {
-        results.push({
-          name: symbol.name,
-          kind: this.toVSCodeSymbolKind(symbol.kind),
-          location: {
-            uri: symbol.location.uri,
-            range: this.toRange(symbol.location.range),
-          },
-          containerName: symbol.containerName,
-          score,
-        });
+      const score = lowerQuery ? this.calculateMatchScore(symbol, lowerQuery, !member || lowerQuery.includes('.')) : 0;
+      if (!lowerQuery || score > 0) {
+        matches.push({ symbol, score });
       }
     }
-
-    // Sort by score (higher is better), then by name
-    results.sort((a, b) => {
-      if (b.score !== a.score) {
-        return b.score - a.score;
-      }
-      return a.name.localeCompare(b.name);
-    });
-
-    // Return top 100 results
-    return results.slice(0, 100).map(({ score: _score, ...rest }) => rest);
+    matches.sort((a, b) => b.score - a.score || a.symbol.name.localeCompare(b.symbol.name));
+    return matches.slice(0, 100).map(({ symbol }) => ({
+      name: symbol.name,
+      kind: this.toVSCodeSymbolKind(symbol.kind),
+      location: { uri: symbol.location.uri, range: this.toRange(symbol.location.range) },
+      containerName: symbol.containerName,
+    }));
   }
 
   /**
    * Calculate match score for fuzzy search
    * Higher score = better match
    */
-  private calculateMatchScore(symbol: { name: string; fullName: string }, query: string): number {
+  private calculateMatchScore(
+    symbol: { name: string; fullName: string },
+    query: string,
+    matchContainer = true
+  ): number {
     const nameLower = symbol.name.toLowerCase();
-    const fullNameLower = symbol.fullName.toLowerCase();
+    const fullNameLower = matchContainer ? symbol.fullName.toLowerCase() : '';
 
     // Exact match gets highest score
     if (nameLower === query) {
@@ -161,20 +148,16 @@ export class SymbolProvider {
       return 200;
     }
 
-    // Check if query matches parts of the name (e.g., "UserMsg" matches "UserMessage")
-    const nameParts = nameLower.split(/(?=[A-Z])|_/).filter(p => p.length > 0);
-    const queryParts = query.split(/(?=[A-Z])|_/).filter(p => p.length > 0);
-    let partsMatch = 0;
-    for (const qp of queryParts) {
-      for (const np of nameParts) {
-        if (np.startsWith(qp) || np.includes(qp)) {
-          partsMatch++;
-          break;
-        }
+    // Match separated words against camel-case and snake-case identifiers.
+    if (query.includes('_')) {
+      const parts = symbol.name
+        .split(/(?=[A-Z])|_/)
+        .filter(Boolean)
+        .map(part => part.toLowerCase());
+      const words = query.split('_').filter(Boolean);
+      if (words.length && words.every(word => parts.some(part => part.includes(word)))) {
+        return 100;
       }
-    }
-    if (partsMatch === queryParts.length && partsMatch > 0) {
-      return 100;
     }
 
     return 0;
@@ -196,24 +179,42 @@ export class SymbolProvider {
     return true;
   }
 
-  private messageToSymbol(message: MessageDefinition): DocumentSymbol {
-    const children: DocumentSymbol[] = [];
+  private fieldToSymbol(field: FieldDefinition): DocumentSymbol {
+    const range = this.toRange(field.range);
+    return {
+      name: field.name,
+      detail: `${field.fieldType} = ${field.number}`,
+      kind: VSCodeSymbolKind.Field,
+      range,
+      selectionRange: this.safeSelectionRange(range, this.toRange(field.nameRange)),
+    };
+  }
 
-    // Fields - skip fields with empty names
-    for (const field of message.fields) {
-      if (!field.name) {
+  private addExtensions(extensions: ExtendDefinition[] | undefined, symbols: DocumentSymbol[]): void {
+    for (const extension of extensions ?? []) {
+      if (!extension.extendType) {
         continue;
       }
-      const fieldRange = this.toRange(field.range);
-      const fieldSelectionRange = this.toRange(field.nameRange);
-      children.push({
-        name: field.name,
-        detail: `${field.fieldType} = ${field.number}`,
-        kind: VSCodeSymbolKind.Field,
-        range: fieldRange,
-        selectionRange: this.safeSelectionRange(fieldRange, fieldSelectionRange),
+      const range = this.toRange(extension.range);
+      const children = extension.fields.filter(field => field.name).map(field => this.fieldToSymbol(field));
+      for (const group of extension.groups) {
+        if (group.name) {
+          children.push(this.messageToSymbol(group));
+        }
+      }
+      symbols.push({
+        name: `extend ${extension.extendType}`,
+        kind: VSCodeSymbolKind.Struct,
+        range,
+        selectionRange: this.safeSelectionRange(range, this.toRange(extension.extendTypeRange)),
+        children: children.sort(bySource),
       });
     }
+  }
+
+  private messageToSymbol(message: MessageDefinition | GroupFieldDefinition): DocumentSymbol {
+    const children = message.fields.filter(field => field.name).map(field => this.fieldToSymbol(field));
+    this.addExtensions(message.extends, children);
 
     // Map fields - skip fields with empty names
     for (const mapField of message.maps) {
@@ -236,19 +237,7 @@ export class SymbolProvider {
       if (!oneof.name) {
         continue;
       }
-      const oneofChildren = oneof.fields
-        .filter(f => f.name) // Filter out fields with empty names
-        .map(f => {
-          const fRange = this.toRange(f.range);
-          const fSelectionRange = this.toRange(f.nameRange);
-          return {
-            name: f.name,
-            detail: `${f.fieldType} = ${f.number}`,
-            kind: VSCodeSymbolKind.Field,
-            range: fRange,
-            selectionRange: this.safeSelectionRange(fRange, fSelectionRange),
-          };
-        });
+      const oneofChildren = oneof.fields.filter(field => field.name).map(field => this.fieldToSymbol(field));
 
       const oneofRange = this.toRange(oneof.range);
       const oneofSelectionRange = this.toRange(oneof.nameRange);
@@ -262,7 +251,7 @@ export class SymbolProvider {
     }
 
     // Nested messages
-    for (const nested of message.nestedMessages) {
+    for (const nested of [...message.nestedMessages, ...message.groups]) {
       if (nested.name) {
         children.push(this.messageToSymbol(nested));
       }
@@ -282,7 +271,7 @@ export class SymbolProvider {
       kind: VSCodeSymbolKind.Class,
       range: messageRange,
       selectionRange: this.safeSelectionRange(messageRange, messageSelectionRange),
-      children,
+      children: children.sort(bySource),
     };
   }
 
@@ -316,8 +305,8 @@ export class SymbolProvider {
     const children = service.rpcs
       .filter(rpc => rpc.name) // Filter out RPCs with empty names
       .map(rpc => {
-        const inputDesc = rpc.inputStream ? `stream ${rpc.inputType}` : rpc.inputType;
-        const outputDesc = rpc.outputStream ? `stream ${rpc.outputType}` : rpc.outputType;
+        const inputDesc = (rpc.requestStreaming ? 'stream ' : '') + rpc.requestType;
+        const outputDesc = (rpc.responseStreaming ? 'stream ' : '') + rpc.responseType;
         const rpcRange = this.toRange(rpc.range);
         const rpcSelectionRange = this.toRange(rpc.nameRange);
 

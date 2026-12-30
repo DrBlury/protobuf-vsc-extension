@@ -16,7 +16,7 @@ export function isTypeContext(text: string): boolean {
   }
 
   // Allow package-qualified type names like google.protobuf.Timestamp
-  const typeFragment = '[A-Za-z_][\\w.]*';
+  const typeFragment = '(?:\\.?[A-Za-z_][\\w.]*|\\.)';
 
   const withModifier = new RegExp(`^\\s*(?:optional|required|repeated)\\s+${typeFragment}$`);
   const modifierOnly = /^\s*(?:optional|required|repeated)\s+$/;
@@ -29,21 +29,22 @@ export function isTypeContext(text: string): boolean {
  * Extract type prefix from text being typed
  */
 export function getTypePrefix(text: string): TypePrefix | undefined {
-  const match = text.match(/([A-Za-z_][\w.]*)$/);
+  const match = text.match(/(\.?[A-Za-z_][\w.]*|\.)$/);
   if (!match) {
     return undefined;
   }
 
   const full = match[1]!;
-  const parts = full.split('.');
+  const parts = full.replace(/^\./, '').split('.');
+  const absolute = full.startsWith('.') ? { absolute: true } : {};
 
   if (parts.length === 1) {
-    return { partial: parts[0]! };
+    return { ...absolute, partial: parts[0]! };
   }
 
   const partial = parts.pop() || '';
   const qualifier = parts.join('.');
-  return { qualifier, partial };
+  return { ...absolute, qualifier, partial };
 }
 
 /**

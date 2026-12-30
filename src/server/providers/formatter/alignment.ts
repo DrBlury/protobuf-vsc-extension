@@ -47,28 +47,22 @@ export function parseMapTypes(mapContent: string): { keyType: string; valueType:
   return { keyType, valueType };
 }
 
-/**
- * Check if a line is a field declaration (message field or enum value)
+/** Use the same type spelling for alignment, rendering and joining split fields.
+ * Match only complete type/name prefixes. Quoted values, incomplete maps and
+ * comments within a type must not be reconstructed as field declarations.
  */
-function isFieldLine(trimmedLine: string): boolean {
-  // Field pattern: [modifier] type name = number
-  if (/^(?:(optional|required|repeated)\s+)?\S+\s+\w+\s*=/.test(trimmedLine)) {
-    return true;
+export function fieldAssignment(line: string): { type: string; name: string; tail: string } | undefined {
+  const map = /^map\s*<\s*([A-Za-z_]\w*\s*,\s*\.?[A-Za-z_][\w.]*)\s*>\s*([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(line);
+  if (map) {
+    const { keyType, valueType } = parseMapTypes(map[1]!);
+    return { type: `map<${keyType}, ${valueType}>`, name: map[2]!, tail: map[3]! };
   }
-  // Map field pattern: map<K, V> name = number
-  if (/^map\s*<.+>\s+\w+\s*=/.test(trimmedLine)) {
-    return true;
+
+  const field = /^(?:(optional|required|repeated)\s+)?(\.?[A-Za-z_][\w.]*)\s+([A-Za-z_]\w*)\s*=\s*(.*)$/.exec(line);
+  if (field && field[2] !== 'option') {
+    return { type: field[1] ? field[1] + ' ' + field[2] : field[2]!, name: field[3]!, tail: field[4]! };
   }
-  // Enum value pattern: NAME = number (but not option, syntax, edition)
-  if (
-    /^\w+\s*=/.test(trimmedLine) &&
-    !trimmedLine.startsWith('option') &&
-    !trimmedLine.startsWith('syntax') &&
-    !trimmedLine.startsWith('edition')
-  ) {
-    return true;
-  }
-  return false;
+  return undefined;
 }
 
 /**
@@ -83,26 +77,14 @@ function isOptionKeyLine(trimmedLine: string): boolean {
  * Extract field info for alignment calculation
  */
 function getFieldInfo(trimmedLine: string): { typeLength: number; nameLength: number } | null {
-  // Field pattern: [modifier] type name = number
-  const fieldMatch = trimmedLine.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=/);
-  if (fieldMatch) {
-    const [, modifier, type, name] = fieldMatch;
-    const typeWithModifier = modifier ? `${modifier} ${type}` : type!;
-    return { typeLength: typeWithModifier.length, nameLength: name!.length };
-  }
-
-  // Map field pattern: map<K, V> name = number
-  const mapMatch = trimmedLine.match(/^map\s*<(.+)>\s+(\w+)\s*=/);
-  if (mapMatch) {
-    const [, mapContent, name] = mapMatch;
-    const { keyType, valueType } = parseMapTypes(mapContent!);
-    const mapType = `map<${keyType}, ${valueType}>`;
-    return { typeLength: mapType.length, nameLength: name!.length };
+  const field = fieldAssignment(trimmedLine);
+  if (field) {
+    return { typeLength: field.type.length, nameLength: field.name.length };
   }
 
   // Enum value pattern: NAME = number
   const enumMatch = trimmedLine.match(/^(\w+)\s*=/);
-  if (enumMatch && !trimmedLine.startsWith('option')) {
+  if (enumMatch && !/^(?:option|syntax|edition)\b/.test(trimmedLine)) {
     const [, name] = enumMatch;
     return { typeLength: 0, nameLength: name!.length };
   }
@@ -238,7 +220,7 @@ export function calculateAlignmentInfo(
     }
 
     // Check if this is a field line
-    if (isFieldLine(trimmedLine) && depth > 0) {
+    if (depth > 0 && getFieldInfo(trimmedLine)) {
       // Check if we should continue the current group or start a new one
       if (currentGroup && !currentGroup.isOptionBlock && currentGroup.depth === depth) {
         // Continue current group

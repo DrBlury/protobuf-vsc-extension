@@ -417,6 +417,56 @@ describe('SchemaGraphPanel', () => {
       );
     });
 
+    it('opens extension groups at their original spelling and file, ignoring paths in the click message', async () => {
+      const receive = await open();
+      const extension = {
+        kind: 'extend',
+        type: 'group ItemData',
+        name: 'more.itemdata',
+        sourceName: 'ItemData',
+        uri: 'file:///workspace/extra.proto',
+        nameRange: fieldRange,
+      };
+      mockClient.sendRequest.mockResolvedValueOnce({ ...graph, nodes: [{ ...graph.nodes[0], fields: [extension] }] });
+      await receive({ type: 'refresh' });
+      const doc = { getText: jest.fn().mockReturnValue('ItemData') };
+      mockVscode.workspace.openTextDocument.mockResolvedValue(doc);
+      await receive({ type: 'navigate', id, field: 0, uri: 'file:///other.proto' });
+      expect(mockVscode.workspace.openTextDocument).toHaveBeenCalledWith(
+        expect.objectContaining({ fsPath: '/workspace/extra.proto' })
+      );
+      expect(mockVscode.window.showTextDocument).toHaveBeenCalledWith(
+        doc,
+        expect.objectContaining({ selection: fieldRange })
+      );
+    });
+
+    it('clears stale declarations and exports when a different source fails to load', async () => {
+      const receive = await open();
+      const sourceUri = 'file:///workspace/other.proto';
+      mockClient.sendRequest.mockRejectedValueOnce(new Error('Unavailable'));
+      SchemaGraphPanel.createOrShow(mockExtensionUri as never, mockClient, { uri: sourceUri, scope: 'file' });
+      await Promise.resolve();
+      await receive({ type: 'copy', id });
+      await receive({ type: 'export', format: 'svg', data: '<svg/>' });
+      expect(mockVscode.env.clipboard.writeText).not.toHaveBeenCalled();
+      expect(showSaveDialog).not.toHaveBeenCalled();
+      expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ payload: { sourceUri, scope: 'file', nodes: [], edges: [] } })
+      );
+    });
+
+    it('skips saving an outdated diagram after a refresh while the save dialog was open', async () => {
+      const receive = await open();
+      showSaveDialog.mockImplementationOnce(async () => {
+        await receive({ type: 'refresh' });
+        return { fsPath: '/tmp/graph.svg' };
+      });
+      await receive({ type: 'export', format: 'svg', data: '<svg/>' });
+      expect(showSaveDialog).toHaveBeenCalled();
+      expect(mockVscode.workspace.fs.writeFile).not.toHaveBeenCalled();
+    });
+
     it('refreshes moved symbols instead of opening a stale range', async () => {
       const receive = await open();
       mockVscode.workspace.openTextDocument.mockResolvedValue({ getText: () => 'Other' });
@@ -457,6 +507,25 @@ describe('SchemaGraphPanel', () => {
         jest.advanceTimersByTime(500);
         expect(mockClient.sendRequest).toHaveBeenCalledTimes(2);
         expect(watcher.dispose).toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('discards an in-flight result as soon as the source closes or the workspace changes', async () => {
+      jest.useFakeTimers();
+      try {
+        const receive = await open();
+        const close = (mockVscode.workspace.onDidCloseTextDocument as jest.Mock).mock.calls[0][0];
+        const folders = (mockVscode.workspace.onDidChangeWorkspaceFolders as jest.Mock).mock.calls[0][0];
+        const pending = receive({ type: 'refresh' });
+        close({ languageId: 'proto' });
+        folders();
+        await pending;
+        expect(mockWebviewPanel.webview.postMessage).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(400);
+        expect(mockClient.sendRequest).toHaveBeenCalledTimes(3);
+        expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith({ type: 'graph-data', payload: graph });
       } finally {
         jest.useRealTimers();
       }

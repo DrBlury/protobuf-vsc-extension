@@ -39,7 +39,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; message Test { string tags = 1; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_SAME_LABEL' }]);
     });
 
     it('should allow field deletion when number is reserved', () => {
@@ -73,8 +73,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      // Enum value name changes may or may not be detected as breaking depending on implementation
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'ENUM_VALUE_SAME_NAME' }]);
     });
   });
 
@@ -141,18 +140,19 @@ describe('BreakingChangeDetector Edge Cases', () => {
   });
 
   describe('field presence and options', () => {
-    it('should detect field option changes', () => {
+    it('checks the JSON key on rename even when the ordinary rename rule is off', () => {
+      detector.updateSettings({ rules: ['FIELD_SAME_JSON_NAME'] });
       const current = parser.parse(
-        'syntax = "proto3"; message Test { string name = 1 [deprecated = true]; }',
+        'syntax = "proto3"; message Test { string alternate = 1 [json_name = "displayName"]; }',
         'file:///test.proto'
       );
       const baseline = parser.parse('syntax = "proto3"; message Test { string name = 1; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_SAME_JSON_NAME' }]);
     });
 
-    it('should detect field deprecation changes', () => {
+    it('permits deprecation without changing the existing field contract', () => {
       const current = parser.parse(
         'syntax = "proto3"; message Test { string name = 1 [deprecated = true]; }',
         'file:///test.proto'
@@ -160,7 +160,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; message Test { string name = 1; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toEqual([]);
     });
   });
 
@@ -174,8 +174,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; message Test { string old_name = 1; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      const nameChangeErrors = diagnostics.filter(d => d.message.includes('name') && d.message.includes('changed'));
-      expect(nameChangeErrors.length).toBe(0);
+      expect(diagnostics).toEqual([]);
     });
 
     it('should detect field deletion when number not reserved', () => {
@@ -184,7 +183,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; message Test { string name = 1; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED' }]);
     });
   });
 
@@ -200,18 +199,21 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_NO_DELETE' }]);
     });
 
     it('should detect oneof to regular field change', () => {
-      const current = parser.parse('syntax = "proto3"; message Test { string choice = 1; }', 'file:///test.proto');
+      const current = parser.parse(
+        'syntax = "proto3"; message Test { string a = 1; oneof choice { int32 b = 2; } }',
+        'file:///test.proto'
+      );
       const baseline = parser.parse(
         'syntax = "proto3"; message Test { oneof choice { string a = 1; int32 b = 2; } }',
         'file:///test.proto'
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_SAME_ONEOF' }]);
     });
   });
 
@@ -227,7 +229,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'RPC_SAME_CLIENT_STREAMING' }]);
     });
 
     it('should detect server streaming changes', () => {
@@ -241,7 +243,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'RPC_SAME_SERVER_STREAMING' }]);
     });
   });
 
@@ -257,34 +259,34 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'ENUM_VALUE_SAME_NUMBER' }]);
     });
 
     it('should detect enum alias removal', () => {
       const current = parser.parse('syntax = "proto3"; enum Status { UNKNOWN = 0; ACTIVE = 1; }', 'file:///test.proto');
       const baseline = parser.parse(
-        'syntax = "proto3"; enum Status { UNKNOWN = 0; ACTIVE = 1; OK = 1; }',
+        'syntax = "proto3"; enum Status { option allow_alias = true; UNKNOWN = 0; ACTIVE = 1; OK = 1; }',
         'file:///test.proto'
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'ENUM_VALUE_NO_DELETE' }]);
     });
   });
 
   describe('message set wire format', () => {
     it('should detect message set wire format changes', () => {
       const current = parser.parse(
-        'syntax = "proto3"; message Test { option message_set_wire_format = false; }',
+        'syntax = "proto2"; message Test { option message_set_wire_format = false; extensions 4 to max; }',
         'file:///test.proto'
       );
       const baseline = parser.parse(
-        'syntax = "proto3"; message Test { option message_set_wire_format = true; }',
+        'syntax = "proto2"; message Test { option message_set_wire_format = true; extensions 4 to max; }',
         'file:///test.proto'
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT' }]);
     });
   });
 
@@ -295,30 +297,30 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; package myapp.v1;', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'PACKAGE_NO_DELETE' }]);
     });
 
     it('should detect package name changes', () => {
-      detector.updateSettings({ rules: ['PACKAGE_NO_DELETE'] });
+      detector.updateSettings({ rules: ['PACKAGE_SAME_NAME'] });
       const current = parser.parse('syntax = "proto3"; package myapp.v2;', 'file:///test.proto');
       const baseline = parser.parse('syntax = "proto3"; package myapp.v1;', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'PACKAGE_SAME_NAME' }]);
     });
   });
 
   describe('standard descriptor accessor', () => {
     it('should detect removal of standard descriptor accessor', () => {
       detector.updateSettings({ rules: ['MESSAGE_NO_REMOVE_STANDARD_DESCRIPTOR_ACCESSOR'] });
-      const current = parser.parse('syntax = "proto3"; message Test {}', 'file:///test.proto');
-      const baseline = parser.parse(
-        'syntax = "proto3"; message Test { optional .google.protobuf.DescriptorProto descriptor = 999; }',
+      const current = parser.parse(
+        'syntax = "proto3"; message Test { option no_standard_descriptor_accessor = true; }',
         'file:///test.proto'
       );
+      const baseline = parser.parse('syntax = "proto3"; message Test {}', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'MESSAGE_NO_REMOVE_STANDARD_DESCRIPTOR_ACCESSOR' }]);
     });
   });
 
@@ -329,7 +331,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; message Test { reserved 1, 2, 3; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'RESERVED_MESSAGE_NO_DELETE' }]);
     });
 
     it('should detect reserved name changes', () => {
@@ -341,7 +343,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'RESERVED_MESSAGE_NO_DELETE' }]);
     });
   });
 
@@ -355,7 +357,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       const baseline = parser.parse('syntax = "proto3"; message Test { string name = 1; }', 'file:///test.proto');
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_SAME_JSON_NAME' }]);
     });
   });
 
@@ -369,7 +371,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_SAME_ONEOF' }]);
     });
 
     it('should detect field moving between oneofs', () => {
@@ -384,7 +386,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'FIELD_SAME_ONEOF' }]);
     });
   });
 
@@ -398,7 +400,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toMatchObject([{ code: 'ENUM_VALUE_NO_DELETE_UNLESS_NUMBER_RESERVED' }]);
     });
 
     it('should allow enum value deletion when number reserved', () => {
@@ -410,7 +412,7 @@ describe('BreakingChangeDetector Edge Cases', () => {
       );
 
       const diagnostics = detector.detectBreakingChanges(current, baseline);
-      expect(diagnostics.length).toBeGreaterThanOrEqual(0);
+      expect(diagnostics).toEqual([]);
     });
   });
 });

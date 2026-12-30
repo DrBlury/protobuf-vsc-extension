@@ -9,6 +9,7 @@ import { DiagnosticSeverity } from 'vscode-languageserver/node';
 import * as path from 'path';
 import { bufConfigProvider } from './bufConfig';
 import { logger } from '../utils/logger';
+import { discoverWorkspaceFiles, workspaceSourceRoot } from '../../shared/workspaceFileDiscovery';
 import { pathToUri } from '../utils/utils';
 
 /**
@@ -41,6 +42,8 @@ export interface ExternalLinterSettings {
   apiLinterConfigPath: string;
   /** Proto include paths, passed to linters that resolve imports themselves */
   includePaths: string[];
+  protoSrcsDir?: string;
+  ignorePatterns?: string[];
   runOnSave: boolean;
 }
 
@@ -218,7 +221,10 @@ export class ExternalLinterProvider {
       throw new Error(`${linter} could not be started: ${reason}. Ensure ${linter} is installed and accessible.`);
     }
 
-    const results = parse(result.stdout || result.stderr);
+    let results = parse(result.stdout);
+    if (!results.length && result.stderr) {
+      results = parse(result.stderr);
+    }
     if (results.length === 0 && result.code !== 0) {
       const output = (result.stderr || result.stdout).trim().slice(0, MAX_FAILURE_OUTPUT_LENGTH);
       const status = result.code === null ? 'was terminated' : `exited with code ${result.code}`;
@@ -298,14 +304,16 @@ export class ExternalLinterProvider {
     // This respects the user's preference over auto-detection
     if (this.settings.bufConfigPath) {
       const configArg = '--config';
-      const configPath = this.settings.bufConfigPath;
+      const configPath = path.isAbsolute(this.settings.bufConfigPath)
+        ? this.settings.bufConfigPath
+        : path.resolve(this.workspaceRoot, this.settings.bufConfigPath);
       args.push(configArg, configPath);
 
       // Validate the config path as well
       validateLinterArgs([configArg, configPath]);
 
       // Use the config file's directory as cwd for consistent behavior
-      cwd = path.dirname(path.resolve(this.workspaceRoot, this.settings.bufConfigPath));
+      cwd = path.dirname(configPath);
       logger.debug(`Using user-configured buf config: ${this.settings.bufConfigPath}`);
     } else if (filePath) {
       // Only auto-detect if user hasn't explicitly configured a path
@@ -319,12 +327,18 @@ export class ExternalLinterProvider {
     }
 
     if (filePath) {
-      args.push('--path', filePath);
+      // A child process may see a physical cwd while the editor uses a
+      // symlinked workspace path (e.g. /tmp on macOS).
+      args.push('--path', cwd ? path.relative(cwd, filePath) : filePath);
     }
 
     logger.debug(`Running buf lint with args: ${args.join(' ')} in ${cwd}`);
 
-    return this.runAndParse(this.settings.bufPath, args, cwd, output => this.parseBufOutput(output));
+    const findings = await this.runAndParse(this.settings.bufPath, args, cwd, output => this.parseBufOutput(output));
+    return findings.map(result => ({
+      ...result,
+      file: result.file && !path.isAbsolute(result.file) ? path.join(cwd, result.file) : result.file,
+    }));
   }
 
   private async runProtolint(filePath?: string): Promise<LintResult[]> {
@@ -359,31 +373,55 @@ export class ExternalLinterProvider {
     // Add proto paths for imports
     const protoPaths = [...new Set([...this.settings.includePaths, this.workspaceRoot].filter(Boolean))];
     let cwd = this.workspaceRoot;
-    // For workspace-wide linting, we need to specify proto files
-    // api-linter requires explicit file paths
-    let target = '.';
-
+    let targets: string[];
     if (filePath) {
       // api-linter resolves files against its proto paths and cannot open an
       // absolute path, so name the file relative to the root that contains it.
       const relative = this.relativeToProtoPath(filePath, protoPaths);
       if (relative) {
-        target = relative;
+        targets = [relative];
       } else {
         cwd = path.dirname(filePath);
         protoPaths.push(cwd);
-        target = path.basename(filePath);
+        targets = [path.basename(filePath)];
       }
+    } else {
+      if (!cwd) {
+        throw new Error('Open a workspace folder to run api-linter.');
+      }
+      // api-linter expects explicit proto paths, not a directory. Keep paths
+      // workspace-relative so that reports map back to the correct editor.
+      const files = await discoverWorkspaceFiles(workspaceSourceRoot(cwd, this.settings.protoSrcsDir ?? ''), {
+        rootDir: cwd,
+        ignorePatterns: this.settings.ignorePatterns,
+      });
+      targets = files.map(file => path.relative(cwd, file).split(path.sep).join('/'));
+      protoPaths.splice(protoPaths.indexOf(cwd), 1);
+      protoPaths.unshift(cwd);
     }
 
     for (const protoPath of protoPaths) {
       args.push('-I', protoPath);
     }
-    args.push(target);
 
     logger.debug(`Running api-linter with args: ${args.join(' ')}`);
 
-    return this.runAndParse(this.settings.apiLinterPath, args, cwd, output => this.parseApiLinterOutput(output));
+    const results: LintResult[] = [];
+    // Bound the command line on large workspaces.
+    for (let i = 0; i < targets.length;) {
+      const batch = [...args];
+      let length = 0;
+      do {
+        const name = targets[i++]!;
+        batch.push(name);
+        length += name.length + 3;
+      } while (i < targets.length && length < 16000);
+      const findings = await this.runAndParse(this.settings.apiLinterPath, batch, cwd, output =>
+        this.parseApiLinterOutput(output)
+      );
+      results.push(...findings);
+    }
+    return results;
   }
 
   /**
@@ -407,46 +445,35 @@ export class ExternalLinterProvider {
   private parseBufOutput(output: string): LintResult[] {
     const results: LintResult[] = [];
 
-    try {
-      // Buf outputs one JSON object per line
-      const lines = output
-        .trim()
-        .split('\n')
-        .filter(l => l.trim());
-
-      for (const line of lines) {
-        try {
-          const item = JSON.parse(line);
-
-          // Buf format: {"path":"file.proto","start_line":1,"start_column":1,"end_line":1,"end_column":10,"type":"FAILURE_TYPE","message":"..."}
-          results.push({
-            file: item.path || '',
-            line: item.start_line || 1,
-            column: item.start_column || 1,
-            endLine: item.end_line,
-            endColumn: item.end_column,
-            rule: item.type || 'BUF_LINT',
-            message: item.message || '',
-            severity: 'warning',
-          });
-        } catch {
-          // Skip malformed lines
+    for (const line of output.trim().split('\n')) {
+      try {
+        const item = JSON.parse(line);
+        if (typeof item?.path !== 'string' || !item.path) {
+          continue;
         }
-      }
-    } catch {
-      // If JSON parsing fails, try regex parsing
-      const errorRegex = /^(.+?):(\d+):(\d+):(.+)$/gm;
-      let match;
-
-      while ((match = errorRegex.exec(output)) !== null) {
         results.push({
-          file: match[1]!,
-          line: parseInt(match[2]!, 10),
-          column: parseInt(match[3]!, 10),
-          rule: 'BUF_LINT',
-          message: match[4]!.trim(),
+          file: item.path,
+          line: item.start_line || 1,
+          column: item.start_column || 1,
+          endLine: item.end_line,
+          endColumn: item.end_column,
+          rule: item.type || 'BUF_LINT',
+          message: item.message || '',
           severity: 'warning',
         });
+      } catch {
+        // Some versions emit compiler errors as text even with JSON enabled.
+        const match = /^(.+?\.proto):(\d+):(\d+):(.+)$/.exec(line);
+        if (match) {
+          results.push({
+            file: match[1]!,
+            line: parseInt(match[2]!, 10),
+            column: parseInt(match[3]!, 10),
+            rule: 'BUF_LINT',
+            message: match[4]!.trim(),
+            severity: 'warning',
+          });
+        }
       }
     }
 
@@ -463,7 +490,7 @@ export class ExternalLinterProvider {
       if (data.lints && Array.isArray(data.lints)) {
         for (const lint of data.lints) {
           results.push({
-            file: lint.filename || '',
+            file: data.basedir && lint.filename ? path.resolve(data.basedir, lint.filename) : lint.filename || '',
             line: lint.line || 1,
             column: lint.column || 1,
             rule: lint.rule || 'PROTOLINT',
@@ -540,7 +567,7 @@ export class ExternalLinterProvider {
       //         start_position: {line_number: 10, column_number: 3}
       // For simplicity, we recommend users use --output-format=json
       // but we can still try basic text parsing
-      const problemRegex = /^(.+?):(\d+):(\d+):\s*(.+)$/gm;
+      const problemRegex = /^(?:\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}\s+)?(.+?):(\d+):(\d+):\s*(.+)$/gm;
       let match;
 
       while ((match = problemRegex.exec(output)) !== null) {
@@ -593,13 +620,21 @@ export class ExternalLinterProvider {
   }
 
   private matchesFile(resultFile: string, targetFile: string): boolean {
-    const normalizedResult = path.normalize(resultFile).toLowerCase();
-    const normalizedTarget = path.normalize(targetFile).toLowerCase();
-
+    if (!resultFile || !targetFile) {
+      return false;
+    }
+    const normalize = (file: string) => {
+      const normalized = path.posix.normalize(file.replace(/\\/g, '/'));
+      return process.platform === 'linux' ? normalized : normalized.toLowerCase();
+    };
+    const result = normalize(resultFile);
+    const target = normalize(targetFile);
+    // A linter can report a path relative to an include directory. Only
+    // allow whole path segments to match, never a conflicting absolute path.
     return (
-      normalizedTarget.endsWith(normalizedResult) ||
-      normalizedResult.endsWith(normalizedTarget) ||
-      path.basename(normalizedResult) === path.basename(normalizedTarget)
+      result === target ||
+      (!path.win32.isAbsolute(result) && target.endsWith('/' + result)) ||
+      (!path.win32.isAbsolute(target) && result.endsWith('/' + target))
     );
   }
 

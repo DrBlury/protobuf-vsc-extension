@@ -77,12 +77,12 @@ export class ProviderRegistry {
     // Initialize providers (depend on analyzer)
     this.diagnostics = new DiagnosticsProvider(this.analyzer);
     this.formatter = new ProtoFormatter(this.clangFormat, this.bufFormat);
-    this.completion = new CompletionProvider(this.analyzer);
+    this.renumber = new RenumberProvider(this.parser);
+    this.completion = new CompletionProvider(this.analyzer, this.renumber);
     this.hover = new HoverProvider(this.analyzer);
     this.definition = new DefinitionProvider(this.analyzer);
     this.references = new ReferencesProvider(this.analyzer);
     this.symbols = new SymbolProvider(this.analyzer);
-    this.renumber = new RenumberProvider(this.parser);
     this.rename = new RenameProvider(this.analyzer);
     this.codeActions = new CodeActionsProvider(this.analyzer, this.renumber);
     this.schemaGraph = new SchemaGraphProvider(this.analyzer);

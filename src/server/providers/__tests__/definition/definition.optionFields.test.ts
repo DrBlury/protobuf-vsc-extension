@@ -35,6 +35,7 @@ message HttpRule {
   }
   string body = 7;
   Custom custom = 8;
+  map<string, string> metadata = 9;
 }
 message Custom { string body = 1; }
 `;
@@ -128,7 +129,20 @@ message CreateDemoRequest {}
     const definition = provider.getDefinition(uri, { line, character: 9 }, text.split('\n')[line], text);
     expect(definition).toMatchObject({
       uri: 'file:///third_party/google/api/http.proto',
-      range: { start: { line: 11 } },
+      range: { start: { line: 12 } },
+    });
+  });
+
+  it('navigates from an aggregate option map key to the map declaration', () => {
+    const text = loadWorkspaceFiles().replace('body: "demo"', 'metadata { key: "team" value: "demo" }');
+    const uri = 'file:///api/demo.proto';
+    analyzer.updateFile(uri, parser.parse(text, uri));
+    const lines = text.split('\n');
+    const line = lines.findIndex(value => value.includes('metadata'));
+    const position = { line, character: lines[line]!.indexOf('metadata') };
+    expect(provider.getDefinition(uri, position, lines[line]!, text)).toMatchObject({
+      uri: 'file:///third_party/google/api/http.proto',
+      range: { start: { line: 10, character: 22 }, end: { line: 10, character: 30 } },
     });
   });
 

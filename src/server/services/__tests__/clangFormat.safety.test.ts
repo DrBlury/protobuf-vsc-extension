@@ -39,7 +39,17 @@ it('uses real byte offsets for mixed line endings and decodes file URIs', async 
   const decodedPath = URI.parse('file:///project%20space/a.proto').fsPath;
   expect(args).toContain(`--offset=${Buffer.byteLength('// €\nmessage A {\r\n ')}`);
   expect(args).toContain(`--assume-filename=${decodedPath}`);
-  expect(mockSpawn.mock.calls[0]![2]).toEqual({ cwd: path.dirname(decodedPath) });
+  expect(mockSpawn.mock.calls[0]![2]).toEqual({ cwd: path.dirname(decodedPath), timeout: 30_000 });
+});
+
+it('treats a successful exit without formatted source as a failure instead of deleting the document', async () => {
+  mockSpawn.mockReturnValue(processMock());
+  const provider = new ClangFormatProvider();
+  provider.updateSettings({ enabled: true });
+  const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 12 } };
+  await expect(provider.formatRange('message A {}', range)).resolves.toBeNull();
+  mockSpawn.mockReturnValue(processMock());
+  await expect(provider.formatDocument('message A {}')).resolves.toEqual([]);
 });
 
 it('handles a formatter closing stdin without an unhandled EPIPE', async () => {

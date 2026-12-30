@@ -187,15 +187,9 @@ import "myproject/v1/user.proto";
 
 ### Refactoring Actions
 
-#### 1. Convert to Proto3
+#### 1. Convert a message to proto3 style
 
-**When it appears:** When working with proto2 messages
-
-**What it does:**
-
-- Removes `required` modifiers
-- Removes default values
-- Converts to proto3 style
+On a proto2 message declaration, **Convert message to proto3 style** changes `required` labels to `optional` and removes explicit defaults in the selected message and its nested messages. The file keeps its proto2 syntax declaration. To migrate the entire file, use [Migrate File to Proto3](migration.md).
 
 **Example:**
 
@@ -211,21 +205,17 @@ message User {
 **After conversion:**
 
 ```proto
-syntax = "proto3";
+syntax = "proto2";
 
 message User {
-  string name = 1;
-  string email = 2;
+  optional string name = 1;
+  optional string email = 2;
 }
 ```
 
 #### 2. Add Field Options
 
-**When it appears:** When right-clicking on a field
-
-**What it does:** Adds common field options
-
-**Options available:**
+Place the cursor on the field you want to change. The following actions append to the existing option list or create one. Each action appears only when the field lacks that option.
 
 - `[deprecated = true]` - Mark field as deprecated
 - `[json_name = "camelCase"]` - Set JSON field name
@@ -252,16 +242,18 @@ Changing existing field tags or enum numbers can make old data mean something di
 
 Place the cursor in a message or enum and open **Quick Fix**. When numbers would change, the action names the enclosing declaration, including parents such as `Delivery.Item`. The Command Palette also offers four scopes.
 
-| Protobuf command | Scope |
-| --- | --- |
-| Renumber Fields in Message | The message at the cursor, or a message you select |
-| Renumber Fields from Cursor | The current field and following fields in the same message |
-| Renumber Enum Values | One enum you select |
+| Protobuf command                | Scope                                                          |
+| ------------------------------- | -------------------------------------------------------------- |
+| Renumber Fields in Message      | The message at the cursor, or a message you select             |
+| Renumber Fields from Cursor     | The current field and following fields in the same message     |
+| Renumber Enum Values            | One enum you select                                            |
 | Renumber All Fields in Document | Messages and enums throughout the file, including nested types |
 
 Check the filename, lines and old → new numbers in the confirmation. **Review changes** opens a searchable list. Selecting a change takes you to its original number without editing it. Run the command again when ready and choose **Apply changes** to apply the complete proposal. Dismissing either view cancels. If the document changes during review, the extension discards the proposal.
 
 By default, the extension skips reserved tags and the internal range 19000–19999. Enum values with `option allow_alias = true` keep their aliases. The separate `protobuf.renumber.onFormat` setting defaults to `false`. Enabling it allows automatic field numbering during formatting and source fixes without the interactive review.
+
+Proto2 groups have their own numbering scope. For example, selecting `Log.Entry` renumbers the fields inside the `Entry` group and keeps the group tag in `Log`. Whole-document numbering visits each group separately, including extension groups. The same applies to field numbering when you enable `protobuf.renumber.onFormat`. If a declaration is incomplete, fix the syntax error before renumbering.
 
 For example, consider this unpublished message.
 

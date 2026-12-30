@@ -4,6 +4,7 @@
  */
 
 import * as vscode from 'vscode';
+import { previewConstraints } from './constraintPreview';
 
 export interface ProtovalidateRule {
   fieldName: string;
@@ -78,157 +79,23 @@ export class ProtovalidatePlaygroundManager {
     });
   }
 
-  private async validateData(data: { rule: ProtovalidateRule; jsonValue: string }) {
-    // Client-side validation simulation
-    // In a real implementation, this would use protovalidate library
-    // For now, we provide helpful feedback based on the rule type
-    const { rule, jsonValue } = data;
+  private async validateData(data: { rule: ProtovalidateRule; jsonValue: string; requestId?: number }) {
+    const { rule, jsonValue, requestId } = data;
 
     try {
       const parsedValue = JSON.parse(jsonValue);
-      const result = this.simulateValidation(rule, parsedValue);
-      this.panel?.webview.postMessage({ command: 'validationResult', result });
+      const result = previewConstraints(rule.ruleText, parsedValue);
+      this.panel?.webview.postMessage({ command: 'validationResult', requestId, result });
     } catch (e) {
       this.panel?.webview.postMessage({
         command: 'validationResult',
+        requestId,
         result: {
           valid: false,
           error: `Invalid JSON: ${e instanceof Error ? e.message : String(e)}`,
         },
       });
     }
-  }
-
-  private simulateValidation(
-    rule: ProtovalidateRule,
-    value: unknown
-  ): { valid: boolean; error?: string; info?: string } {
-    const ruleText = rule.ruleText;
-
-    // String validations
-    if (typeof value === 'string') {
-      if (ruleText.includes('min_len')) {
-        const match = ruleText.match(/min_len\s*=\s*(\d+)/);
-        if (match) {
-          const minLen = parseInt(match[1]!, 10);
-          if (value.length < minLen) {
-            return { valid: false, error: `String length ${value.length} is less than minimum ${minLen}` };
-          }
-        }
-      }
-      if (ruleText.includes('max_len')) {
-        const match = ruleText.match(/max_len\s*=\s*(\d+)/);
-        if (match) {
-          const maxLen = parseInt(match[1]!, 10);
-          if (value.length > maxLen) {
-            return { valid: false, error: `String length ${value.length} exceeds maximum ${maxLen}` };
-          }
-        }
-      }
-      if (ruleText.includes('pattern')) {
-        const match = ruleText.match(/pattern\s*=\s*["']([^"']+)["']/);
-        if (match) {
-          try {
-            const regex = new RegExp(match[1]!);
-            if (!regex.test(value)) {
-              return { valid: false, error: `String does not match pattern: ${match[1]}` };
-            }
-          } catch {
-            return { valid: false, error: `Invalid regex pattern: ${match[1]}` };
-          }
-        }
-      }
-      if (ruleText.includes('email') && ruleText.includes('true')) {
-        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-        if (!emailRegex.test(value)) {
-          return { valid: false, error: 'String is not a valid email address' };
-        }
-      }
-      if (ruleText.includes('uuid') && ruleText.includes('true')) {
-        const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-        if (!uuidRegex.test(value)) {
-          return { valid: false, error: 'String is not a valid UUID' };
-        }
-      }
-    }
-
-    // Numeric validations
-    if (typeof value === 'number') {
-      if (ruleText.includes('gt')) {
-        const match = ruleText.match(/\bgt\s*=\s*(\d+)/);
-        if (match) {
-          const gtVal = parseInt(match[1]!, 10);
-          if (value <= gtVal) {
-            return { valid: false, error: `Value ${value} must be greater than ${gtVal}` };
-          }
-        }
-      }
-      if (ruleText.includes('gte')) {
-        const match = ruleText.match(/gte\s*=\s*(\d+)/);
-        if (match) {
-          const gteVal = parseInt(match[1]!, 10);
-          if (value < gteVal) {
-            return { valid: false, error: `Value ${value} must be greater than or equal to ${gteVal}` };
-          }
-        }
-      }
-      if (ruleText.includes('lt')) {
-        const match = ruleText.match(/\blt\s*=\s*(\d+)/);
-        if (match) {
-          const ltVal = parseInt(match[1]!, 10);
-          if (value >= ltVal) {
-            return { valid: false, error: `Value ${value} must be less than ${ltVal}` };
-          }
-        }
-      }
-      if (ruleText.includes('lte')) {
-        const match = ruleText.match(/lte\s*=\s*(\d+)/);
-        if (match) {
-          const lteVal = parseInt(match[1]!, 10);
-          if (value > lteVal) {
-            return { valid: false, error: `Value ${value} must be less than or equal to ${lteVal}` };
-          }
-        }
-      }
-    }
-
-    // Array validations
-    if (Array.isArray(value)) {
-      if (ruleText.includes('min_items')) {
-        const match = ruleText.match(/min_items\s*=\s*(\d+)/);
-        if (match) {
-          const minItems = parseInt(match[1]!, 10);
-          if (value.length < minItems) {
-            return { valid: false, error: `Array has ${value.length} items, minimum is ${minItems}` };
-          }
-        }
-      }
-      if (ruleText.includes('max_items')) {
-        const match = ruleText.match(/max_items\s*=\s*(\d+)/);
-        if (match) {
-          const maxItems = parseInt(match[1]!, 10);
-          if (value.length > maxItems) {
-            return { valid: false, error: `Array has ${value.length} items, maximum is ${maxItems}` };
-          }
-        }
-      }
-      if (ruleText.includes('unique') && ruleText.includes('true')) {
-        const uniqueSet = new Set(value.map(v => JSON.stringify(v)));
-        if (uniqueSet.size !== value.length) {
-          return { valid: false, error: 'Array contains duplicate items' };
-        }
-      }
-    }
-
-    // CEL expression - can't validate client-side, provide helpful info
-    if (ruleText.includes('cel') || ruleText.includes('expression')) {
-      return {
-        valid: true,
-        info: 'CEL expressions require server-side validation. Use the CEL Playground link to test your expression.',
-      };
-    }
-
-    return { valid: true };
   }
 
   private getHtmlContent(): string {
@@ -409,8 +276,7 @@ export class ProtovalidatePlaygroundManager {
             <h3>Validation Rule</h3>
             <div id="ruleContent">
                 <div class="placeholder">
-                    Click "Test in Protovalidate Playground" on a validation rule to load it here,
-                    or enter a rule manually below.
+                    Click "Test in Protovalidate Playground" on a validation rule to load it here.
                 </div>
             </div>
             <div class="rule-meta" id="ruleMeta" style="display: none;">
@@ -446,6 +312,7 @@ export class ProtovalidatePlaygroundManager {
 
         <div class="section">
             <h3>Result</h3>
+            <p>Local preview of supported rules. Pattern checks use JavaScript regular expressions.</p>
             <div id="resultOutput">
                 <div class="placeholder">Enter a value and click Validate to see the result</div>
             </div>
@@ -466,6 +333,12 @@ export class ProtovalidatePlaygroundManager {
             const celLink = document.getElementById('celLink');
 
             let currentRule = null;
+            let requestId = 0;
+            function resetResult() {
+                requestId++;
+                resultOutput.innerHTML = '<div class="placeholder">Enter a value and click Validate to see the result</div>';
+            }
+            jsonInput.addEventListener('input', resetResult);
 
             // Handle messages from extension
             window.addEventListener('message', event => {
@@ -474,9 +347,10 @@ export class ProtovalidatePlaygroundManager {
                     case 'setRule':
                         currentRule = message.rule;
                         displayRule(currentRule);
+                        resetResult();
                         break;
                     case 'validationResult':
-                        displayResult(message.result);
+                        if (message.requestId === requestId) displayResult(message.result);
                         break;
                 }
             });
@@ -496,12 +370,10 @@ export class ProtovalidatePlaygroundManager {
             }
 
             function displayResult(result) {
-                if (result.valid) {
-                    if (result.info) {
-                        resultOutput.innerHTML = '<div class="result-box result-info">ℹ️ ' + escapeHtml(result.info) + '</div>';
-                    } else {
-                        resultOutput.innerHTML = '<div class="result-box result-valid">✓ Validation passed</div>';
-                    }
+                if (result.info) {
+                    resultOutput.innerHTML = '<div class="result-box result-info">ℹ️ ' + escapeHtml(result.info) + '</div>';
+                } else if (result.valid) {
+                    resultOutput.innerHTML = '<div class="result-box result-valid">✓ Validation passed in local preview</div>';
                 } else {
                     resultOutput.innerHTML = '<div class="result-box result-invalid">✗ ' + escapeHtml(result.error || 'Validation failed') + '</div>';
                 }
@@ -528,6 +400,7 @@ export class ProtovalidatePlaygroundManager {
                 vscode.postMessage({
                     command: 'validateData',
                     data: {
+                        requestId: ++requestId,
                         rule: currentRule,
                         jsonValue: value
                     }
@@ -536,7 +409,7 @@ export class ProtovalidatePlaygroundManager {
 
             clearBtn.addEventListener('click', () => {
                 jsonInput.value = '';
-                resultOutput.innerHTML = '<div class="placeholder">Enter a value and click Validate to see the result</div>';
+                resetResult();
             });
 
             docsLink.addEventListener('click', (e) => {
@@ -553,6 +426,7 @@ export class ProtovalidatePlaygroundManager {
             document.querySelectorAll('.example-chip').forEach(chip => {
                 chip.addEventListener('click', () => {
                     jsonInput.value = chip.dataset.value;
+                    resetResult();
                 });
             });
             vscode.postMessage({ command: 'ready' });

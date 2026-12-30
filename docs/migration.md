@@ -1,79 +1,26 @@
 # Proto2 to Proto3 Migration
 
-The migration command converts supported proto2 syntax to proto3 syntax.
-
-## Overview
-
-The migration feature:
-
-- **Converts syntax** - Changes `syntax = "proto2"` to `syntax = "proto3"`
-- **Removes required fields** - Removes `required` keyword (not supported in proto3)
-- **Removes default values** - Removes `default` option values (not supported in proto3)
-- **Safe conversion** - Makes only safe, automatic changes
+Use **Protobuf: Migrate File to Proto3** to convert the active schema. The command edits one open file at a time and leaves its imports and dependencies in place.
 
 ## Usage
 
-### Running Migration
+1. Open a proto2 schema in VS Code. A schema without a syntax declaration is treated as proto2.
+2. Open the Command Palette with `Cmd+Shift+P` on macOS or `Ctrl+Shift+P` on Windows and Linux.
+3. Run **Protobuf: Migrate File to Proto3**. The command applies the edits directly in the editor. Use **Undo** to revert the migration.
+4. Review the diff, compile the migrated schema and test the clients that use it.
 
-1. **From Command Palette**:
-   - Press `Cmd/Ctrl+Shift+P`
-   - Run: `Protobuf: Migrate File to Proto3`
-   - Review the changes in the diff view
-   - Apply the changes
+If the document changes while the command prepares its edits, run it again against the latest version.
 
-2. **Prerequisites**:
-   - Open a `.proto` file with proto2 syntax
-   - File should be parseable
+## What Gets Changed
 
-### What Gets Changed
+- The command changes the syntax version to `proto3` or adds a missing declaration. It preserves any leading byte-order mark.
+- It changes `required` to `optional` and keeps existing `optional` labels. Explicit field presence is retained, but a missing value no longer violates a required-field constraint.
+- It removes explicit `default` options, including those on custom option declarations. It keeps other options and comments. An absent field can return a different value after migration.
+- It applies the same rules inside nested messages. Field names, field numbers and enum numbers stay unchanged.
 
-The migration automatically:
+## Example
 
-1. **Updates syntax declaration**:
-
-   ```protobuf
-   // Before
-   syntax = "proto2";
-
-   // After
-   syntax = "proto3";
-   ```
-
-2. **Removes required fields**:
-
-   ```protobuf
-   // Before
-   required string name = 1;
-
-   // After
-   string name = 1;
-   ```
-
-3. **Removes default values**:
-
-   ```protobuf
-   // Before
-   string status = 1 [default = "active"];
-
-   // After
-   string status = 1;
-   ```
-
-4. **Cleans up empty options**:
-
-   ```protobuf
-   // Before
-   string name = 1 [];
-
-   // After
-   string name = 1;
-   ```
-
-## Examples
-
-### Simple Migration
-
-**Before (proto2)**:
+**Before**
 
 ```protobuf
 syntax = "proto2";
@@ -81,141 +28,41 @@ package example;
 
 message User {
   required string name = 1;
-  optional string email = 2 [default = ""];
-  required int32 age = 3;
+  optional string status = 2 [default = "active", deprecated = true];
+  repeated string roles = 3;
 }
 ```
 
-**After (proto3)**:
+**After formatting**
 
 ```protobuf
 syntax = "proto3";
 package example;
 
 message User {
-  string name = 1;
-  string email = 2;
-  int32 age = 3;
+  optional string name = 1;
+  optional string status = 2 [deprecated = true];
+  repeated string roles = 3;
 }
 ```
 
-### Complex Migration
-
-**Before (proto2)**:
-
-```protobuf
-syntax = "proto2";
-package example;
-
-message Order {
-  required string id = 1;
-  optional Status status = 2 [default = PENDING];
-  repeated Item items = 3;
-}
-
-enum Status {
-  PENDING = 0;
-  COMPLETED = 1;
-}
-```
-
-**After (proto3)**:
-
-```protobuf
-syntax = "proto3";
-package example;
-
-message Order {
-  string id = 1;
-  Status status = 2;
-  repeated Item items = 3;
-}
-
-enum Status {
-  PENDING = 0;
-  COMPLETED = 1;
-}
-```
+In this example, a consumer that previously read `"active"` for an absent `status` must now handle that default in application code. If a name is still mandatory, validate it in the application.
 
 ## Limitations
 
-### What Migration Doesn't Do
+The command skips a file already using proto3. If it detects an unsupported conversion, it leaves the whole file unchanged and explains what needs attention.
 
-The migration feature does **not** handle:
+- Fix syntax errors and finish incomplete declarations first. Editions require a separate migration.
+- Choose a zero-valued first member for every enum. Review reserved values and existing consumers before changing a declaration.
+- Resolve field names that conflict under proto3 JSON naming rules, including names from maps and oneofs.
+- Review groups, MessageSet, extension ranges and ordinary extensions manually. Proto3 supports extensions that define custom options on the standard descriptor option messages.
+- Migrate imported proto2 enums before using them in proto3 fields. The command checks dependencies the language server can resolve.
 
-1. **Field presence** - Proto3 doesn't distinguish between unset and default values
-2. **Extension fields** - Extensions work differently in proto3
-3. **Groups** - Groups are not supported in proto3
-4. **Custom options** - May need manual review
-5. **Complex default values** - Some defaults may need manual removal
-6. **Import changes** - Doesn't modify imports
-
-### Manual Review Required
-
-After migration, you should:
-
-1. **Review field semantics** - Check if field presence matters
-2. **Test thoroughly** - Ensure your code still works
-3. **Update client code** - Update code that relies on proto2 features
-4. **Check extensions** - Review extension usage
-5. **Verify defaults** - Ensure default value removal is acceptable
-
-## Best Practices
-
-### Before Migration
-
-1. **Backup your files** - Commit changes or create backups
-2. **Review proto2 features** - Understand what will change
-3. **Test in isolation** - Migrate one file at a time
-4. **Check dependencies** - Ensure dependencies support proto3
-
-### After Migration
-
-1. **Review changes** - Check the diff carefully
-2. **Run tests** - Ensure everything still works
-3. **Update documentation** - Update any proto2-specific docs
-4. **Test clients** - Verify client code compatibility
-5. **Check breaking changes** - Ensure no breaking changes for consumers
-
-### Migration Strategy
-
-1. **Start small** - Migrate simple files first
-2. **Test incrementally** - Test after each migration
-3. **Document changes** - Keep track of what changed
-4. **Coordinate with team** - Ensure everyone is aware
-5. **Version appropriately** - Consider versioning your API
-
-## Troubleshooting
-
-### No Changes Applied
-
-If no changes are made:
-
-1. File may already be proto3
-2. File may not have proto2-specific features
-3. Check the file syntax declaration
-
-### Syntax Errors After Migration
-
-If you get syntax errors:
-
-1. Review the changes carefully
-2. Check for manual fixes needed
-3. Verify all required fields were removed
-4. Ensure default values were properly removed
-
-### Incomplete Migration
-
-If migration seems incomplete:
-
-1. Some changes require manual intervention
-2. Review the Limitations section
-3. Check for complex cases not handled automatically
-4. Make manual changes as needed
+The migration command does not run `protoc`. Compile the result with your project's imports and compiler version, then check generated APIs, serialization and compatibility with older consumers.
 
 ## Commands
 
-- `protobuf.migrateToProto3` - Migrate current file to proto3
+- `protobuf.migrateToProto3` runs the file migration.
 
 ## Related Features
 

@@ -2,24 +2,22 @@
  * Completion Provider for Protocol Buffers
  */
 
-import type { CompletionItem, Position, Range } from 'vscode-languageserver/node';
+import type { CompletionItem, Position } from 'vscode-languageserver/node';
 import { CompletionItemKind, InsertTextFormat, TextEdit } from 'vscode-languageserver/node';
 
-import type { MessageDefinition, SymbolInfo } from '../core/ast';
-import { BUILTIN_TYPES, SymbolKind } from '../core/ast';
+import type { MessageType, ProtoFile, SymbolInfo } from '../core/ast';
+import { BUILTIN_TYPES, SymbolKind, messageTypesIn } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
-import { FIELD_NUMBER } from '../utils/constants';
+import { GOOGLE_WELL_KNOWN_PROTOS } from '../utils/googleWellKnown';
+import { isPositionInRange } from '../utils/utils';
+import { completionContext, identifierRange, optionNames, quotedRange } from './completion/cursor';
+import { sourceTokens } from './sourceTokens';
+import { ImportEdits } from './codeActions/imports';
+import { defaultSettings, type Settings } from '../utils/types';
+import { ProtoParser } from '../core/parser';
+import { RenumberProvider } from './renumber';
 import type { TypePrefix } from './completion/index';
-import {
-  isTypeContext,
-  getTypePrefix,
-  isKeywordContext,
-  getContainerBounds,
-  getContainerInfo,
-  isFieldAssignmentContext,
-  isEnumValueContext,
-  isFieldNameContext,
-} from './completion/index';
+import { isTypeContext, getTypePrefix, isKeywordContext, isFieldNameContext } from './completion/index';
 import {
   getEditionFeatureNameCompletions,
   getEditionFeatureValueCompletions,
@@ -27,11 +25,27 @@ import {
   getFieldFeaturesOptionCompletion,
 } from './completion/editionFeatures';
 
+function isGoogleTypeFile(uri: string): boolean {
+  const index = uri.lastIndexOf('/google/');
+  return index >= 0 && Object.hasOwn(GOOGLE_WELL_KNOWN_PROTOS, uri.slice(index + 1));
+}
+
 export class CompletionProvider {
   private analyzer: SemanticAnalyzer;
 
-  constructor(analyzer: SemanticAnalyzer) {
+  private settings = defaultSettings.protobuf.completion;
+  private autoSuggestNext = defaultSettings.protobuf.renumber.autoSuggestNext;
+
+  constructor(
+    analyzer: SemanticAnalyzer,
+    private readonly renumber = new RenumberProvider(new ProtoParser())
+  ) {
     this.analyzer = analyzer;
+  }
+
+  updateSettings(settings: Settings['protobuf']['completion'], autoSuggestNext: boolean): void {
+    this.settings = settings;
+    this.autoSuggestNext = autoSuggestNext;
   }
 
   getCompletions(
@@ -43,15 +57,57 @@ export class CompletionProvider {
   ): CompletionItem[] {
     const completions: CompletionItem[] = [];
 
-    // Determine context
-    const beforeCursor = lineText.substring(0, position.character);
+    const rawPrefix = lineText.substring(0, position.character);
     const afterCursor = lineText.substring(position.character);
-    const hasAssignmentAfterCursor = /\s*=/.test(afterCursor);
-    const hasContentAfterCursor = afterCursor.trim().length > 0;
+    const context = completionContext(documentText, position, rawPrefix);
+    if (!context) {
+      return [];
+    }
+    const beforeCursor = context.line;
     const typePrefix = getTypePrefix(beforeCursor);
 
-    // Check if we're inside field options brackets [...]
-    const isInsideFieldOptions = this.isInsideFieldOptions(beforeCursor);
+    if (context.quote && /^\s*import\s+(?:(?:weak|public|option)\s+)?$/.test(context.statement)) {
+      const { delimiter, character } = context.quote;
+      const range = quotedRange(position, character + 1, delimiter, afterCursor);
+      return this.getImportCompletions(uri).map(item => {
+        const path = item.label.replaceAll('\\', '\\\\').replaceAll(delimiter, '\\' + delimiter);
+        return { ...item, textEdit: TextEdit.replace(range, path) };
+      });
+    }
+
+    if (/^\s*edition\s*=\s*$/.test(context.statement)) {
+      if (context.quote) {
+        const { delimiter, character } = context.quote;
+        const range = quotedRange(position, character + 1, delimiter, afterCursor);
+        const suffix = afterCursor[range.end.character - position.character] === delimiter ? '' : delimiter;
+        return getEditionVersionCompletions().map(item => ({
+          ...item,
+          textEdit: TextEdit.replace(range, item.label + suffix),
+        }));
+      }
+      const existing = /^(?:"[^"]*"|'[^']*')/.exec(afterCursor)?.[0] ?? '';
+      const range = { start: position, end: { line: position.line, character: position.character + existing.length } };
+      return getEditionVersionCompletions().map(item => ({
+        ...item,
+        textEdit: TextEdit.replace(range, item.insertText!),
+      }));
+    }
+
+    if (documentText) {
+      const celContext = this.getCelContext(uri, position, documentText, rawPrefix);
+      if (celContext) {
+        return this.getCelCompletions(rawPrefix, celContext);
+      }
+      if (documentText.includes('google.api')) {
+        const googleApiCompletions = this.getGoogleApiCompletions(uri, position, rawPrefix, documentText);
+        if (googleApiCompletions.length > 0) {
+          return googleApiCompletions;
+        }
+      }
+    }
+    if (context.quote) {
+      return [];
+    }
 
     // Edition statement completion (at beginning of line)
     if (beforeCursor.trim() === 'edition' || (beforeCursor.trim() === '' && lineText.trim().startsWith('edition'))) {
@@ -68,30 +124,15 @@ export class CompletionProvider {
       ];
     }
 
-    // Edition version completion (after "edition =")
-    if (beforeCursor.match(/edition\s*=\s*"?$/)) {
-      return getEditionVersionCompletions();
-    }
-
     // Edition features completion - check for "features." context (both in options and field options)
-    if (beforeCursor.match(/features\.$/)) {
-      return getEditionFeatureNameCompletions();
+    const featurePrefix = /\bfeatures\.(\w*)$/.exec(beforeCursor);
+    if (featurePrefix) {
+      return optionNames(getEditionFeatureNameCompletions(), position, featurePrefix[1]!, afterCursor);
     }
 
-    // Edition feature value completion - check for "features.{feature_name} ="
-    const featureNames = [
-      'field_presence',
-      'enum_type',
-      'repeated_field_encoding',
-      'utf8_validation',
-      'message_encoding',
-      'json_format',
-    ];
-    const featurePattern = new RegExp(`features\\.(${featureNames.join('|')})\\s*=\\s*$`);
-    const featureMatch = beforeCursor.match(featurePattern);
-    if (featureMatch) {
-      const featureName = featureMatch[1]!;
-      return getEditionFeatureValueCompletions(featureName);
+    const featureValue = /\bfeatures\.(\w+)\s*=\s*(\w*)$/.exec(context.statement);
+    if (featureValue) {
+      return optionNames(getEditionFeatureValueCompletions(featureValue[1]!), position, featureValue[2]!, afterCursor);
     }
 
     // "option features." completion at statement level
@@ -106,96 +147,82 @@ export class CompletionProvider {
       });
     }
 
-    // Inside field options brackets - offer features and other options
-    if (isInsideFieldOptions) {
-      // Check if typing 'f' or 'fe' etc. for features
-      const lastWord = beforeCursor.match(/[\w.]*$/)?.[0] || '';
-      if (lastWord === '' || 'features'.startsWith(lastWord.toLowerCase())) {
-        completions.push({
-          label: 'features',
-          kind: CompletionItemKind.Module,
-          detail: 'Edition features',
-          documentation: 'Configure edition-specific field behavior (field_presence, enum_type, etc.)',
-          insertText: 'features.',
-          sortText: '0features',
-        });
-      }
-    }
-
-    // CEL expression completions - check this first as it's a specific context
-    if (documentText) {
-      const celContext = this.getCelContext(position, documentText);
-      if (celContext) {
-        return this.getCelCompletions(uri, position, beforeCursor, celContext);
-      }
-    }
-
-    // Google API completions - check for HTTP, field_behavior, resource options
-    if (documentText) {
-      const googleApiCompletions = this.getGoogleApiCompletions(uri, position, beforeCursor, documentText);
-      if (googleApiCompletions.length > 0) {
-        return googleApiCompletions;
+    if (context.options !== undefined) {
+      const options = this.getFieldOptionCompletions(
+        context.options,
+        position,
+        afterCursor,
+        context.statement,
+        this.analyzer.getFile(uri)
+      );
+      if (options) {
+        return options;
       }
     }
 
     // Map key type completion (inside map<...>)
-    const mapKeyCompletions = this.getMapKeyTypeCompletions(position, beforeCursor);
+    const mapKeyCompletions = this.getMapKeyTypeCompletions(position, context.statement, afterCursor);
     if (mapKeyCompletions.length > 0) {
       return mapKeyCompletions;
     }
 
     // RPC request/response type completions
-    const rpcTypeCompletions = this.getRpcTypeCompletions(uri, position, beforeCursor, typePrefix);
+    const rpcTypeCompletions = this.getRpcTypeCompletions(
+      uri,
+      position,
+      context.statement,
+      typePrefix,
+      documentText,
+      afterCursor
+    );
     if (rpcTypeCompletions.length > 0) {
       return rpcTypeCompletions;
     }
 
-    // Import path completion
-    if (/(?:^|;)\s*import\s+(?:(?:weak|public|option)\s+)?(?:"[^"]*|'[^']*)$/.test(beforeCursor)) {
-      return this.getImportCompletions(uri);
+    // Map values support the same type names and auto-imports as ordinary fields.
+    const mapValue = /\bmap\s*<\s*\w+\s*,\s*[\w.]*$/.test(context.statement);
+    if (mapValue || isTypeContext(beforeCursor)) {
+      completions.push(...this.getTypeCompletions(uri, position, typePrefix, documentText, afterCursor));
     }
 
-    // Type completion after field modifier or for field type
-    if (isTypeContext(beforeCursor)) {
-      completions.push(...this.getTypeCompletions(uri, position, typePrefix));
+    if (!mapValue && isKeywordContext(beforeCursor) && !/\w\s+$/.test(beforeCursor)) {
+      completions.push(...this.getKeywordCompletions(position, beforeCursor, afterCursor, this.analyzer.getFile(uri)));
     }
 
-    // Keyword completions
-    if (isKeywordContext(beforeCursor)) {
-      completions.push(...this.getKeywordCompletions(position, beforeCursor));
-    }
-
-    // Enum value number suggestion right after the value name
-    if (
-      isEnumValueContext(beforeCursor, position, documentText) &&
-      !hasAssignmentAfterCursor &&
-      !hasContentAfterCursor
-    ) {
-      completions.push(...this.getEnumValueAssignmentCompletions(position, documentText));
-    }
-
-    // Field number suggestion - now with context-aware suggestions
-    if (beforeCursor.match(/=\s*$/) && !hasContentAfterCursor) {
-      completions.push(...this.getFieldNumberCompletions(uri, position, documentText));
-    }
-
-    // Auto-assign field number and semicolon right after field name
-    if (isFieldAssignmentContext(beforeCursor) && !hasAssignmentAfterCursor && !hasContentAfterCursor) {
-      completions.push(...this.getFieldAssignmentCompletions(uri, position, documentText));
+    if (this.autoSuggestNext && documentText && /^\s*(?:$|;|\}|\[|\/\/|\/\*)/.test(afterCursor)) {
+      completions.push(
+        ...this.getNumberCompletions(uri, position, context.statement, context.prior, documentText, afterCursor)
+      );
     }
 
     // Field name suggestions based on type
-    if (isFieldNameContext(beforeCursor)) {
-      const typeMatch = beforeCursor.match(/(?:optional|required|repeated)?\s*([A-Za-z_][\w.<>,]+)\s+$/);
+    if (isFieldNameContext(beforeCursor) && /^\s*(?:$|=)/.test(afterCursor)) {
+      const typeMatch = beforeCursor.match(/^\s*(?:(?:optional|required|repeated)\s+)?\.?([A-Za-z_][\w.]*)\s+$/);
       if (typeMatch) {
         const typeName = typeMatch[1]!;
-        const nameSuggestions = this.getFieldNameSuggestions(typeName);
+        const { message } = this.getTypeScope(this.analyzer.getFile(uri), position);
+        const unavailable = new Set(
+          message
+            ? [
+                ...message.fields.map(field => field.name),
+                ...message.maps.map(field => field.name),
+                ...message.groups.map(group => group.name.toLowerCase()),
+                ...message.oneofs.flatMap(oneof => [oneof.name, ...oneof.fields.map(field => field.name)]),
+                ...message.reserved.flatMap(statement => statement.names),
+              ]
+            : []
+        );
+        const nameSuggestions = this.getFieldNameSuggestions(typeName, unavailable);
         for (const suggestion of nameSuggestions) {
+          const insertText = /^\s*=/.test(afterCursor)
+            ? suggestion + (afterCursor.startsWith('=') ? ' ' : '')
+            : suggestion + ' = ';
           completions.push({
             label: suggestion,
             kind: CompletionItemKind.Field,
             detail: `Suggested field name for ${typeName}`,
-            insertText: `${suggestion} = `,
+            insertText,
+            textEdit: TextEdit.insert(position, insertText),
             insertTextFormat: InsertTextFormat.Snippet,
             sortText: '0' + suggestion,
           });
@@ -205,7 +232,9 @@ export class CompletionProvider {
 
     // Option completions
     if (this.shouldShowOptionCompletions(beforeCursor)) {
-      completions.push(...this.getOptionCompletions(beforeCursor));
+      const options = this.getOptionCompletions(beforeCursor);
+      const partial = /^\s*option\s+(\w*)$/.exec(beforeCursor);
+      completions.push(...(partial ? optionNames(options, position, partial[1]!, afterCursor) : options));
     }
 
     return completions;
@@ -216,38 +245,68 @@ export class CompletionProvider {
    */
   private shouldShowOptionCompletions(beforeCursor: string): boolean {
     return (
-      beforeCursor.includes('option') || beforeCursor.includes('buf.validate') || beforeCursor.includes('features')
+      /\boption\b/.test(beforeCursor) || beforeCursor.includes('buf.validate') || beforeCursor.includes('features')
     );
   }
 
-  /**
-   * Check if cursor is inside field options brackets [...]
-   */
-  private isInsideFieldOptions(beforeCursor: string): boolean {
-    let bracketDepth = 0;
-    let braceDepth = 0;
-
-    for (let i = 0; i < beforeCursor.length; i++) {
-      const char = beforeCursor[i];
-      if (char === '[') {
-        bracketDepth++;
-      }
-      if (char === ']') {
-        bracketDepth--;
-      }
-      if (char === '{') {
-        braceDepth++;
-      }
-      if (char === '}') {
-        braceDepth--;
-      }
+  private getFieldOptionCompletions(
+    options: string,
+    position: Position,
+    afterCursor: string,
+    statement: string,
+    file: ProtoFile | undefined
+  ): CompletionItem[] | undefined {
+    const bool = /(?:^|,)\s*(?:deprecated|packed|lazy)\s*=\s*(\w*)$/.exec(options);
+    if (bool) {
+      return optionNames(
+        ['true', 'false'].map(label => ({ label, kind: CompletionItemKind.Value })),
+        position,
+        bool[1]!,
+        afterCursor
+      );
     }
-
-    // We're inside field options if we have unclosed brackets and no unclosed braces
-    return bracketDepth > 0 && braceDepth === 0;
+    const name = /(?:^|,)\s*(\w*)$/.exec(options);
+    if (!name) {
+      return undefined;
+    }
+    const fields: CompletionItem[] = [
+      { label: 'deprecated', kind: CompletionItemKind.Property, insertText: 'deprecated = true' },
+      {
+        label: 'json_name',
+        kind: CompletionItemKind.Property,
+        insertText: 'json_name = "${1:name}"',
+        insertTextFormat: InsertTextFormat.Snippet,
+      },
+      ...this.getBufValidateTopLevelOptions().filter(item => item.label === '(buf.validate.field)'),
+      ...this.getGoogleApiTopLevelOptions().filter(
+        item => item.label === '(google.api.field_behavior)' || item.label === '(google.api.resource_reference)'
+      ),
+    ];
+    if (!file?.syntax || file.edition) {
+      fields.push({ label: 'features', kind: CompletionItemKind.Module, insertText: 'features.' });
+    }
+    if (
+      !file?.edition &&
+      /^\s*repeated\s+(?:s?fixed(?:32|64)|[us]?int(?:32|64)|double|float|bool)\s+\w+\s*=/.test(statement)
+    ) {
+      fields.push({ label: 'packed', kind: CompletionItemKind.Property, insertText: 'packed = true' });
+    }
+    const existing = new Set([...options.matchAll(/(?:^|,)\s*(\w+)\s*=/g)].map(match => match[1]));
+    return optionNames(
+      fields.filter(item => !existing.has(item.label)),
+      position,
+      name[1]!,
+      afterCursor
+    );
   }
 
-  private getTypeCompletions(uri: string, position: Position, prefix?: TypePrefix): CompletionItem[] {
+  private getTypeCompletions(
+    uri: string,
+    position: Position,
+    prefix?: TypePrefix,
+    documentText?: string,
+    afterCursor = ''
+  ): CompletionItem[] {
     const completions: CompletionItem[] = [];
 
     const qualifier = prefix?.qualifier?.toLowerCase();
@@ -257,18 +316,18 @@ export class CompletionProvider {
 
     // Calculate the range of text to replace
     // This includes both the qualifier (e.g., "google.protobuf.") and the partial (e.g., "Time")
-    const prefixLength = (prefix?.qualifier ? prefix.qualifier.length + 1 : 0) + (prefix?.partial?.length || 0);
-    const replaceRange: Range = {
-      start: { line: position.line, character: position.character - prefixLength },
-      end: { line: position.line, character: position.character },
-    };
+    const prefixLength =
+      (prefix?.absolute ? 1 : 0) +
+      (prefix?.qualifier ? prefix.qualifier.length + 1 : 0) +
+      (prefix?.partial?.length || 0);
+    const replaceRange = identifierRange(position, prefixLength, afterCursor, true);
 
     // Get current file's package for determining if full qualification is needed
     const currentFile = this.analyzer.getFile(uri);
     const currentPackage = currentFile?.package?.name || '';
 
     // Built-in types
-    if (!hasQualifier) {
+    if (!hasQualifier && !prefix?.absolute) {
       for (const type of BUILTIN_TYPES) {
         if (hasPartial && !type.toLowerCase().startsWith(partial)) {
           continue;
@@ -285,20 +344,33 @@ export class CompletionProvider {
 
     // Custom types from analyzer
     const typeSymbols = this.analyzer.getTypeCompletions(uri);
+    const visible = new Set(this.analyzer.getVisibleFileUris(uri));
+    const scope = this.getTypeScope(currentFile, position).name;
+    // A qualified name can begin at any enclosing message or package.
+    // A leading dot restricts lookup to the root.
+    const qualifiedPrefixes: string[] = [];
+    if (hasQualifier && scope && !prefix?.absolute) {
+      const parts = scope.toLowerCase().split('.');
+      while (parts.length) {
+        qualifiedPrefixes.push(parts.join('.') + '.');
+        parts.pop();
+      }
+    }
+    qualifiedPrefixes.push('');
+    const imports = new Map<string, TextEdit | undefined>();
+    let edits: ImportEdits | undefined;
     for (const symbol of typeSymbols) {
       const fullNameLower = symbol.fullName.toLowerCase();
       const nameLower = symbol.name.toLowerCase();
 
+      let qualifiedName: string | undefined;
       if (hasQualifier) {
-        const qualifierWithDot = `${qualifier}.`;
-        if (!fullNameLower.startsWith(qualifierWithDot)) {
+        const requested = qualifier + '.' + partial;
+        const base = qualifiedPrefixes.find(parent => fullNameLower.startsWith(parent + requested));
+        if (base === undefined) {
           continue;
         }
-
-        const remainder = fullNameLower.slice(qualifierWithDot.length);
-        if (hasPartial && !remainder.startsWith(partial)) {
-          continue;
-        }
+        qualifiedName = symbol.fullName.slice(base.length);
       } else if (hasPartial) {
         if (!nameLower.startsWith(partial) && !fullNameLower.startsWith(partial)) {
           continue;
@@ -307,7 +379,39 @@ export class CompletionProvider {
 
       // Determine whether to use short name or fully qualified name
       // Check if the short name can be resolved from the current context
-      const insertText = this.getInsertTextForType(symbol, currentPackage, uri, position);
+      const target = symbol.location.uri;
+      if (!this.settings.includeGoogleTypes && isGoogleTypeFile(target)) {
+        continue;
+      }
+      const insertText = prefix?.absolute
+        ? '.' + symbol.fullName
+        : this.getInsertTextForType(symbol, currentPackage, uri, scope, visible.has(target), qualifiedName);
+
+      if (
+        this.settings.autoImport &&
+        documentText &&
+        uri.endsWith('.proto') &&
+        !visible.has(target) &&
+        !imports.has(target)
+      ) {
+        edits ??= new ImportEdits(documentText);
+        const path = this.analyzer.getImportPathForFile(uri, target);
+        // Decline ambiguous imports, including files shadowed in another root.
+        const importEdit =
+          path.endsWith('.proto') &&
+          !path.startsWith('../') &&
+          !edits.has(path) &&
+          this.analyzer.resolveImportToUri(uri, path) === target
+            ? edits.add([path])
+            : undefined;
+        imports.set(target, importEdit);
+      }
+      const importEdit = imports.get(target);
+      const insertAt = importEdit?.range.start;
+      const beforeEdit =
+        insertAt &&
+        (insertAt.line < replaceRange.start.line ||
+          (insertAt.line === replaceRange.start.line && insertAt.character < replaceRange.start.character));
 
       completions.push({
         label: symbol.name,
@@ -318,49 +422,59 @@ export class CompletionProvider {
         documentation: `${symbol.kind} defined in ${symbol.containerName || 'root'}`,
         sortText: '1' + symbol.name,
         textEdit: TextEdit.replace(replaceRange, insertText),
+        additionalTextEdits: importEdit && beforeEdit ? [importEdit] : undefined,
       });
     }
 
     return completions;
   }
 
-  /**
-   * Determine the appropriate text to insert for a type completion.
-   * Returns the short name if the type is in the same package as the current file,
-   * otherwise returns the fully qualified name.
-   * For nested types in the same package, returns the parent-qualified name (e.g., "Outer.Inner").
-   */
-  private getInsertTextForType(symbol: SymbolInfo, currentPackage: string, uri: string, position: Position): string {
+  private getTypeScope(file: ProtoFile | undefined, position: Position): { name: string; message?: MessageType } {
+    let name = file?.package?.name ?? '';
+    let message: MessageType | undefined;
+    if (file) {
+      let children = messageTypesIn(file);
+      while (true) {
+        const inner = children.find(child => isPositionInRange(position, child.range));
+        if (!inner) {
+          break;
+        }
+        message = inner;
+        name = name ? name + '.' + inner.name : inner.name;
+        children = messageTypesIn(inner);
+      }
+    }
+    return { name, message };
+  }
+
+  /** Use a relative spelling only if it binds to the selected declaration. */
+  private getInsertTextForType(
+    symbol: SymbolInfo,
+    currentPackage: string,
+    uri: string,
+    scope: string,
+    visible: boolean,
+    qualifiedName?: string
+  ): string {
     const symbolPackage = this.analyzer.getFile(symbol.location.uri)?.package?.name || '';
     const candidate =
-      symbolPackage === currentPackage && currentPackage
+      qualifiedName ??
+      (symbolPackage === currentPackage && currentPackage
         ? symbol.fullName.slice(currentPackage.length + 1)
-        : symbol.fullName;
-    let scope = currentPackage;
-    const visit = (messages: MessageDefinition[], parent: string): void => {
-      for (const message of messages) {
-        const { start, end } = message.range;
-        if (
-          (position.line > start.line || (position.line === start.line && position.character >= start.character)) &&
-          (position.line < end.line || (position.line === end.line && position.character <= end.character))
-        ) {
-          scope = parent ? `${parent}.${message.name}` : message.name;
-          visit(message.nestedMessages, scope);
-          return;
-        }
-      }
-    };
-    visit(this.analyzer.getFile(uri)?.messages ?? [], currentPackage);
-    if (this.analyzer.getVisibleFileUris(uri).includes(symbol.location.uri)) {
-      const resolved = this.analyzer.resolveType(candidate, uri, scope);
-      if (resolved?.fullName !== symbol.fullName || resolved.location.uri !== symbol.location.uri) {
-        return `.${symbol.fullName}`;
-      }
+        : symbol.fullName);
+    const resolved = this.analyzer.resolveType(candidate, uri, scope, visible ? undefined : symbol.location.uri);
+    if (resolved?.fullName !== symbol.fullName || resolved.location.uri !== symbol.location.uri) {
+      return `.${symbol.fullName}`;
     }
     return candidate;
   }
 
-  private getKeywordCompletions(position: Position, context: string): CompletionItem[] {
+  private getKeywordCompletions(
+    position: Position,
+    context: string,
+    afterCursor = '',
+    file?: ProtoFile
+  ): CompletionItem[] {
     const completions: CompletionItem[] = [];
 
     // Only provide simple keyword completions here
@@ -377,12 +491,15 @@ export class CompletionProvider {
     // Calculate the range of the partial keyword being typed
     const partialMatch = context.match(/(\w*)$/);
     const partial = partialMatch?.[1] || '';
-    const replaceRange: Range = {
-      start: { line: position.line, character: position.character - partial.length },
-      end: { line: position.line, character: position.character },
-    };
+    const replaceRange = identifierRange(position, partial.length, afterCursor);
 
     for (const kw of simpleKeywords) {
+      if (
+        (kw.label === 'required' && (file?.syntax?.version === 'proto3' || file?.edition)) ||
+        (kw.label === 'optional' && file?.edition)
+      ) {
+        continue;
+      }
       completions.push({
         label: kw.label,
         kind: CompletionItemKind.Keyword,
@@ -395,18 +512,15 @@ export class CompletionProvider {
     return completions;
   }
 
-  private getMapKeyTypeCompletions(position: Position, beforeCursor: string): CompletionItem[] {
-    const match = beforeCursor.match(/\bmap<\s*([A-Za-z_][\w.]*)?$/);
+  private getMapKeyTypeCompletions(position: Position, beforeCursor: string, afterCursor = ''): CompletionItem[] {
+    const match = beforeCursor.match(/\bmap\s*<\s*([A-Za-z_][\w.]*)?$/);
     if (!match) {
       return [];
     }
 
     const partial = match[1] ?? '';
     const partialLower = partial.toLowerCase();
-    const replaceRange: Range = {
-      start: { line: position.line, character: position.character - partial.length },
-      end: { line: position.line, character: position.character },
-    };
+    const replaceRange = identifierRange(position, partial.length, afterCursor);
 
     const keyTypes = [
       'string',
@@ -438,218 +552,100 @@ export class CompletionProvider {
     uri: string,
     position: Position,
     beforeCursor: string,
-    typePrefix?: TypePrefix
+    typePrefix?: TypePrefix,
+    documentText?: string,
+    afterCursor = ''
   ): CompletionItem[] {
-    const rpcRequestContext =
-      /\brpc\s+\w+\s*\(\s*(?:stream\s+)?[A-Za-z_][\w.]*$/.test(beforeCursor) ||
-      /\brpc\s+\w+\s*\(\s*(?:stream\s+)?$/.test(beforeCursor);
-    const rpcResponseContext =
-      /\breturns\s*\(\s*(?:stream\s+)?[A-Za-z_][\w.]*$/.test(beforeCursor) ||
-      /\breturns\s*\(\s*(?:stream\s+)?$/.test(beforeCursor);
-
-    if (!rpcRequestContext && !rpcResponseContext) {
+    if (!/\b(?:rpc\s+\w+|returns)\s*\(\s*(?:stream\s+)?[\w.]*$/.test(beforeCursor)) {
       return [];
     }
 
-    const completions = this.getTypeCompletions(uri, position, typePrefix);
+    const completions = this.getTypeCompletions(uri, position, typePrefix, documentText, afterCursor);
     return completions.filter(item => item.kind === CompletionItemKind.Class);
   }
 
-  private getFieldNumberCompletions(uri: string, position: Position, documentText?: string): CompletionItem[] {
-    const completions: CompletionItem[] = [];
-
-    // Try to find the next available field number in the current context
-    const protoFile = this.analyzer.getFile(uri);
-
-    if (protoFile && documentText) {
-      const nextNumber = this.findNextFieldNumber(position, documentText);
-      if (nextNumber > 0) {
-        completions.push({
-          label: nextNumber.toString(),
-          kind: CompletionItemKind.Value,
-          detail: `Next available field number`,
-          documentation: 'Suggested next sequential field number based on existing fields',
-          sortText: '0' + nextNumber.toString().padStart(5, '0'),
-          preselect: true,
-          insertText: `${nextNumber};`,
-          insertTextFormat: InsertTextFormat.Snippet,
-        });
-      }
+  private getNumberCompletions(
+    uri: string,
+    position: Position,
+    prefix: string,
+    prior: string,
+    text: string,
+    afterCursor: string
+  ): CompletionItem[] {
+    const afterEquals = /=\s*$/.test(prefix);
+    const declaration = prefix.replace(/=\s*$/, '').trim();
+    if (
+      /^(?:syntax|edition|package|import|option|reserved|extensions|message|enum|service|oneof|extend|rpc)\b/.test(
+        declaration
+      )
+    ) {
+      return [];
     }
-
-    // Also suggest common field numbers as fallback
-    [1, 2, 3, 4, 5, 10, 100].forEach((n, i) => {
-      if (!completions.some(c => c.label === n.toString())) {
-        completions.push({
-          label: n.toString(),
-          kind: CompletionItemKind.Value,
-          detail: `Field number ${n}`,
-          sortText: (i + 1).toString().padStart(3, '0'),
-          insertText: `${n};`,
-          insertTextFormat: InsertTextFormat.Snippet,
-        });
-      }
-    });
-
-    return completions;
-  }
-
-  private findNextFieldNumber(position: Position, documentText: string): number {
-    const lines = documentText.split('\n');
-    const containerBounds = getContainerBounds(position, lines);
-
-    if (!containerBounds) {
-      return 1;
+    const enumValue = /^[A-Z][A-Z0-9_]*$/.test(declaration);
+    if (
+      !enumValue &&
+      !/^(?:\.?[A-Za-z_][\w.]*|map\s*<[^<>;{}]+>)\s+[A-Za-z_]\w*$/.test(
+        declaration.replace(/^(?:optional|required|repeated)\s+/, '')
+      )
+    ) {
+      return [];
     }
-
-    const { start: containerStartLine, end: containerEndLine } = containerBounds;
-
-    // Extract field numbers from lines within this container
-    const usedNumbers = new Set<number>();
-    const fieldNumberRegex = /=\s*(\d+)\s*[;[]/;
-
-    // Track nested brace level to only get direct children
-    let nestedLevel = 0;
-
-    for (let i = containerStartLine + 1; i <= containerEndLine; i++) {
-      const line = lines[i]!;
-
-      // Track brace level
-      for (const char of line) {
-        if (char === '{') {
-          nestedLevel++;
+    // Look past whitespace and comments, including line breaks, before
+    // inserting a number. The assignment or terminator may already exist.
+    const rest = [afterCursor, ...text.split('\n').slice(position.line + 1)].join('\n');
+    const tokens = sourceTokens(rest).filter(token => token.kind !== 'comment');
+    const first = tokens[0];
+    if (first && (first.text === '=' || /^[+\-\d]/.test(first.text))) {
+      return [];
+    }
+    const hasTerminator = first?.text === ';' || first?.text === '[';
+    let suffix = rest;
+    if (hasTerminator) {
+      let depth = 0;
+      const end = tokens.find(token => {
+        if (token.text === '[') {
+          depth++;
         }
-        if (char === '}') {
-          nestedLevel--;
+        if (token.text === ']') {
+          depth--;
         }
+        return depth === 0 && token.text === ';';
+      });
+      if (!end) {
+        return [];
       }
-
-      // Only collect from direct level (nestedLevel should be 0 after processing the line if it's a direct child)
-      // But for oneof fields (nestedLevel = 1), we still want to count them
-      if (nestedLevel <= 1) {
-        const match = line.match(fieldNumberRegex);
-        if (match) {
-          usedNumbers.add(parseInt(match[1]!, 10));
-        }
-      }
-
-      // Also check for reserved statements
-      const reservedMatch = line.match(/reserved\s+(.*);/);
-      if (reservedMatch && nestedLevel === 0) {
-        const reservedPart = reservedMatch[1]!;
-        // Parse numbers and ranges like "1, 2, 15 to 20"
-        const parts = reservedPart.split(',');
-        for (const part of parts) {
-          const trimmed = part.trim();
-          const rangeMatch = trimmed.match(/(\d+)\s+to\s+(\d+|max)/);
-          if (rangeMatch) {
-            const start = parseInt(rangeMatch[1]!, 10);
-            const end = rangeMatch[2] === 'max' ? start + 1000 : parseInt(rangeMatch[2]!, 10);
-            for (let n = start; n <= Math.min(end, start + 1000); n++) {
-              usedNumbers.add(n);
-            }
-          } else {
-            const num = parseInt(trimmed, 10);
-            if (!isNaN(num)) {
-              usedNumbers.add(num);
-            }
-          }
-        }
-      }
+      suffix = rest.slice(end.end);
     }
-
-    // Find the next available number
-    if (usedNumbers.size === 0) {
-      return 1;
-    }
-
-    const maxUsed = Math.max(...usedNumbers);
-    let nextNumber = maxUsed + 1;
-
-    // Skip reserved range
-    if (nextNumber >= FIELD_NUMBER.RESERVED_RANGE_START && nextNumber <= FIELD_NUMBER.RESERVED_RANGE_END) {
-      nextNumber = 20000;
-    }
-
-    // Make sure it's not in reserved set
-    while (usedNumbers.has(nextNumber)) {
-      nextNumber++;
-    }
-
-    return nextNumber;
-  }
-
-  private getFieldAssignmentCompletions(_uri: string, position: Position, documentText?: string): CompletionItem[] {
-    if (!documentText) {
+    // The number provider skips the unfinished line. Isolate that declaration so
+    // sibling fields and closing braces on either side remain in the parse.
+    const next = this.renumber.suggestNumber(
+      prior + '\n' + declaration.replace(/\s+/g, ' ') + '\n' + suffix,
+      uri,
+      { line: prior.split('\n').length, character: 0 },
+      enumValue ? 'enum' : 'message'
+    );
+    if (next === undefined) {
       return [];
     }
 
-    const nextNumber = this.findNextFieldNumber(position, documentText);
-
+    const insertText = (afterEquals ? '' : '= ') + next + (hasTerminator ? '' : ';');
+    const label = afterEquals ? String(next) : insertText;
+    const spacing = !afterEquals && !/\s$/.test(prefix) ? ' ' : '';
     return [
       {
-        label: `= ${nextNumber};`,
-        kind: CompletionItemKind.Snippet,
-        detail: 'Insert next field tag and semicolon',
-        documentation: 'Automatically assigns the next available field number and appends a semicolon',
-        insertText: `= ${nextNumber};$0`,
-        insertTextFormat: InsertTextFormat.Snippet,
+        label,
+        kind: afterEquals ? CompletionItemKind.Value : CompletionItemKind.Snippet,
+        detail: enumValue
+          ? 'Insert next enum value number'
+          : afterEquals
+            ? 'Next available field number'
+            : 'Insert next field tag and semicolon',
+        insertText,
+        textEdit: TextEdit.insert(position, spacing + insertText),
         sortText: '00',
+        preselect: true,
       },
     ];
-  }
-
-  private getEnumValueAssignmentCompletions(position: Position, documentText?: string): CompletionItem[] {
-    if (!documentText) {
-      return [];
-    }
-
-    const nextNumber = this.findNextEnumValueNumber(position, documentText);
-
-    return [
-      {
-        label: `= ${nextNumber};`,
-        kind: CompletionItemKind.Snippet,
-        detail: 'Insert next enum value number',
-        documentation: 'Automatically assigns the next available enum value number and appends a semicolon',
-        insertText: `= ${nextNumber};$0`,
-        insertTextFormat: InsertTextFormat.Snippet,
-        sortText: '00',
-      },
-    ];
-  }
-
-  private findNextEnumValueNumber(position: Position, documentText: string): number {
-    const containerInfo = getContainerInfo(position, documentText);
-
-    if (!containerInfo || containerInfo.kind !== 'enum') {
-      return 0;
-    }
-
-    const lines = documentText.split('\n');
-    const usedNumbers = new Set<number>();
-    const numberRegex = /=\s*(-?\d+)\s*;/;
-
-    for (let i = containerInfo.start + 1; i <= containerInfo.end; i++) {
-      const line = lines[i]!;
-      const match = line.match(numberRegex);
-      if (match) {
-        usedNumbers.add(parseInt(match[1]!, 10));
-      }
-    }
-
-    if (usedNumbers.size === 0) {
-      return 0;
-    }
-
-    const maxUsed = Math.max(...usedNumbers);
-    let nextNumber = maxUsed + 1;
-
-    while (usedNumbers.has(nextNumber)) {
-      nextNumber++;
-    }
-
-    return nextNumber;
   }
 
   private getOptionCompletions(beforeCursor?: string): CompletionItem[] {
@@ -1168,62 +1164,27 @@ export class CompletionProvider {
   private getImportCompletions(currentUri: string): CompletionItem[] {
     const completions: CompletionItem[] = [];
 
-    // Google well-known types
-    const googleTypes = [
-      'google/protobuf/any.proto',
-      'google/protobuf/api.proto',
-      'google/protobuf/descriptor.proto',
-      'google/protobuf/duration.proto',
-      'google/protobuf/empty.proto',
-      'google/protobuf/field_mask.proto',
-      'google/protobuf/source_context.proto',
-      'google/protobuf/struct.proto',
-      'google/protobuf/timestamp.proto',
-      'google/protobuf/type.proto',
-      'google/protobuf/wrappers.proto',
-      // Additional common Google APIs
-      'google/rpc/code.proto',
-      'google/rpc/status.proto',
-      'google/rpc/error_details.proto',
-      'google/type/date.proto',
-      'google/type/timeofday.proto',
-      'google/type/datetime.proto',
-      'google/type/latlng.proto',
-      'google/type/money.proto',
-      'google/type/color.proto',
-      'google/type/postal_address.proto',
-      'google/type/phone_number.proto',
-      'google/type/localized_text.proto',
-      'google/type/expr.proto',
-      'google/api/http.proto',
-      'google/api/annotations.proto',
-      'google/api/field_behavior.proto',
-      'google/api/resource.proto',
-      'google/api/client.proto',
-      'google/api/launch_stage.proto',
-      'google/api/visibility.proto',
-      'google/longrunning/operations.proto',
-      'google/logging/type/http_request.proto',
-      'google/logging/type/log_severity.proto',
-      'google/cloud/audit/audit_log.proto',
-    ];
-
-    for (const path of googleTypes) {
-      completions.push({
-        label: path,
-        kind: CompletionItemKind.File,
-        detail: 'Google well-known type',
-        insertText: path,
-      });
+    if (this.settings.includeGoogleTypes) {
+      for (const path of Object.keys(GOOGLE_WELL_KNOWN_PROTOS)) {
+        completions.push({
+          label: path,
+          kind: CompletionItemKind.File,
+          detail: 'Google well-known type',
+          insertText: path,
+        });
+      }
     }
 
     // Add files from workspace with smart path suggestions
     for (const [uri] of this.analyzer.getAllFiles()) {
-      if (uri !== currentUri) {
+      if (uri !== currentUri && !isGoogleTypeFile(uri)) {
         const importPath = this.analyzer.getImportPathForFile(currentUri, uri);
-        const fileName = uri.split('/').pop() || uri;
+        const fileName = importPath.split('/').pop() || importPath;
 
-        // Suggest both the smart path and the simple filename
+        // A basename is only useful if it resolves to the same file.
+        if (!importPath.endsWith('.proto') || importPath.startsWith('../')) {
+          continue;
+        }
         if (importPath !== fileName) {
           completions.push({
             label: importPath,
@@ -1234,6 +1195,9 @@ export class CompletionProvider {
           });
         }
 
+        if (importPath !== fileName && this.analyzer.resolveImportToUri(currentUri, fileName) !== uri) {
+          continue;
+        }
         completions.push({
           label: fileName,
           kind: CompletionItemKind.File,
@@ -1244,13 +1208,13 @@ export class CompletionProvider {
       }
     }
 
-    return completions;
+    return [...new Map(completions.map(item => [item.label, item])).values()];
   }
 
   /**
    * Get field name suggestions based on type
    */
-  getFieldNameSuggestions(typeName: string): string[] {
+  getFieldNameSuggestions(typeName: string, unavailable = new Set<string>()): string[] {
     const suggestions: string[] = [];
 
     // Common patterns based on type
@@ -1279,156 +1243,86 @@ export class CompletionProvider {
     };
 
     // Direct match
-    if (typePatterns[typeName]) {
+    if (Object.hasOwn(typePatterns, typeName) && typePatterns[typeName]) {
       suggestions.push(...typePatterns[typeName]);
     }
 
     // Check if it's a message type (PascalCase)
-    if (/^[A-Z]/.test(typeName)) {
+    const shortName = typeName.split('.').at(-1) ?? typeName;
+    if (/^[A-Z]/.test(shortName)) {
       // Convert PascalCase to snake_case suggestions
-      const snakeCase = typeName
+      const snakeCase = shortName
         .replace(/([A-Z])/g, '_$1')
         .toLowerCase()
         .replace(/^_/, '');
       suggestions.push(snakeCase, `${snakeCase}_id`, `${snakeCase}_value`);
     }
 
-    return suggestions.slice(0, 5); // Return top 5 suggestions
+    return [...new Set(suggestions)].filter(name => !unavailable.has(name)).slice(0, 5);
   }
 
-  /**
-   * Check if the cursor is inside a CEL expression (buf.validate option)
-   * Returns context info including the parent message name for field lookups
-   */
+  /** Use the parsed scope for field identity, even with repeated nested names.
+   * Incomplete option blocks may not have an AST node yet. Scan only up to the
+   * cursor so a closing brace or quote later on the same line cannot hide it. */
   private getCelContext(
+    uri: string,
     position: Position,
-    documentText: string
-  ): { messageName: string; inExpression: boolean } | undefined {
-    const lines = documentText.split('\n');
-    const currentLine = position.line;
-
-    // Track brace depth to find if we're inside an option block
-    let optionBraceDepth = 0;
-    let inCelOption = false;
-    let messageName: string | undefined;
-    let messageStartLine = -1;
-
-    // First, find which message we're in
-    let braceDepth = 0;
-    for (let i = 0; i <= currentLine; i++) {
-      const line = lines[i]!;
-      const trimmedLine = line.trim();
-
-      // Track message declarations
-      const messageMatch = trimmedLine.match(/^message\s+(\w+)\s*\{/);
-      if (messageMatch) {
-        if (braceDepth === 0) {
-          messageName = messageMatch[1];
-          messageStartLine = i;
-        }
-        braceDepth++;
+    documentText: string,
+    beforeCursor: string
+  ): { message?: MessageType; inExpression: boolean } | undefined {
+    if (!documentText.includes('buf.validate') && !documentText.includes('.cel')) {
+      return undefined;
+    }
+    const file = this.analyzer.getFile(uri);
+    const { message } = this.getTypeScope(file, position);
+    const option = message?.options.find(item => isPositionInRange(position, item.range));
+    if (message && !option && !file?.syntaxErrors?.length) {
+      return undefined;
+    }
+    const lines = documentText.split(/\r\n?|\n/, position.line);
+    lines.push(beforeCursor);
+    const start = option?.range.start.line ?? message?.range.start.line ?? 0;
+    let header: string | undefined;
+    let depth = 0;
+    for (const token of sourceTokens(lines.slice(start).join('\n'))) {
+      if (token.kind === 'comment') {
         continue;
       }
-
-      // Track enum/service declarations (these reset our message context at same level)
-      if (/^(enum|service)\s+\w+\s*\{/.test(trimmedLine) && braceDepth === 0) {
-        messageName = undefined;
-        messageStartLine = -1;
+      if (token.kind === 'string') {
+        // A single unmatched delimiter is the start of the string being edited.
+        if (token.text.length === 1) {
+          return depth ? { message, inExpression: true } : undefined;
+        }
+        continue;
       }
-
-      // Count braces on the line
-      for (const char of line) {
-        if (char === '{') {
-          braceDepth++;
-        } else if (char === '}') {
-          braceDepth--;
-          if (braceDepth === 0) {
-            // Exited the message
-            messageName = undefined;
-            messageStartLine = -1;
+      if (depth) {
+        if (token.text === '{') {
+          depth++;
+        }
+        if (token.text === '}') {
+          depth--;
+        }
+      } else if (token.text === 'option') {
+        header = '';
+      } else if (header !== undefined) {
+        if (token.text === '{') {
+          if (header.includes('buf.validate') || header.includes('.cel')) {
+            depth = 1;
           }
+          header = undefined;
+        } else if (token.text === ';') {
+          header = undefined;
+        } else {
+          header += token.text;
         }
       }
     }
-
-    if (!messageName) {
-      return undefined;
-    }
-
-    // Now check if we're inside a CEL option block
-    optionBraceDepth = 0;
-    inCelOption = false;
-
-    for (let i = messageStartLine; i <= currentLine; i++) {
-      const line = lines[i]!;
-      const trimmedLine = line.trim();
-
-      // Check for buf.validate CEL option start
-      if (trimmedLine.includes('option') && (trimmedLine.includes('buf.validate') || trimmedLine.includes('.cel'))) {
-        if (trimmedLine.includes('{')) {
-          inCelOption = true;
-          optionBraceDepth = 1;
-          // Count any additional braces on the same line
-          for (let j = line.indexOf('{') + 1; j < line.length; j++) {
-            if (line[j] === '{') {
-              optionBraceDepth++;
-            }
-            if (line[j] === '}') {
-              optionBraceDepth--;
-            }
-          }
-          continue;
-        }
-      }
-
-      if (inCelOption) {
-        for (const char of line) {
-          if (char === '{') {
-            optionBraceDepth++;
-          }
-          if (char === '}') {
-            optionBraceDepth--;
-          }
-        }
-        if (optionBraceDepth === 0) {
-          inCelOption = false;
-        }
-      }
-    }
-
-    if (!inCelOption) {
-      return undefined;
-    }
-
-    // Check if we're inside an expression string (between quotes)
-    const lineUpToCursor = lines[currentLine]!.substring(0, position.character);
-    const inExpression = this.isInsideCelExpressionString(lineUpToCursor);
-
-    return { messageName, inExpression };
+    return depth ? { message, inExpression: false } : undefined;
   }
 
-  /**
-   * Check if we're inside a CEL expression string
-   */
-  private isInsideCelExpressionString(text: string): boolean {
-    // Count unescaped quotes to determine if we're inside a string
-    let inString = false;
-    for (let i = 0; i < text.length; i++) {
-      if (text[i] === '"' && (i === 0 || text[i - 1] !== '\\')) {
-        inString = !inString;
-      }
-    }
-    return inString;
-  }
-
-  /**
-   * Get CEL-specific completions
-   */
   private getCelCompletions(
-    uri: string,
-    _position: Position,
     beforeCursor: string,
-    context: { messageName: string; inExpression: boolean }
+    context: { message?: MessageType; inExpression: boolean }
   ): CompletionItem[] {
     const completions: CompletionItem[] = [];
 
@@ -1437,7 +1331,9 @@ export class CompletionProvider {
 
       // Check if user is typing after "this."
       if (beforeCursor.match(/this\.\s*$/)) {
-        completions.push(...this.getCelFieldCompletions(uri, context.messageName));
+        if (context.message) {
+          completions.push(...this.getCelFieldCompletions(context.message));
+        }
       }
       // Also suggest "this" if they haven't started yet
       else if (beforeCursor.match(/[\s(!"']\s*$/) || beforeCursor.match(/^\s*"$/)) {
@@ -1477,32 +1373,8 @@ export class CompletionProvider {
   /**
    * Get field completions for CEL expressions based on the message
    */
-  private getCelFieldCompletions(uri: string, messageName: string): CompletionItem[] {
+  private getCelFieldCompletions(message: MessageType): CompletionItem[] {
     const completions: CompletionItem[] = [];
-    const protoFile = this.analyzer.getFile(uri);
-
-    if (!protoFile) {
-      return completions;
-    }
-
-    // Find the message definition
-    const findMessage = (messages: MessageDefinition[], name: string): MessageDefinition | undefined => {
-      for (const msg of messages) {
-        if (msg.name === name) {
-          return msg;
-        }
-        const nested = findMessage(msg.nestedMessages, name);
-        if (nested) {
-          return nested;
-        }
-      }
-      return undefined;
-    };
-
-    const message = findMessage(protoFile.messages, messageName);
-    if (!message) {
-      return completions;
-    }
 
     // Add field completions
     for (const field of message.fields) {

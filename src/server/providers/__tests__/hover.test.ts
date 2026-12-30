@@ -19,6 +19,39 @@ describe('HoverProvider', () => {
   });
 
   describe('getHover', () => {
+    it('renders group fields and nested declarations in the correct proto2 scope', () => {
+      const uri = 'file:///group.proto';
+      const lines = [
+        'syntax = "proto2";',
+        'package example;',
+        'message Record {',
+        '  // Stored metadata',
+        '  optional group Meta = 1 {',
+        '    enum State { READY = 0; }',
+        '    optional State state = 2;',
+        '  }',
+        '  optional Meta copy = 3;',
+        '  extensions 100 to 199;',
+        '}',
+        'extend Record { optional group Extra = 101 { optional int32 id = 1; } }',
+        'message Use { optional Extra extra = 1; optional Record record = 2; }',
+      ];
+      analyzer.updateFile(uri, parser.parse(lines.join('\n'), uri));
+      const hint = (line: number, name: string) => {
+        const text = lines[line]!;
+        const hover = provider.getHover(uri, { line, character: text.indexOf(name) + 1 }, text);
+        return (hover?.contents as MarkupContent)?.value;
+      };
+      expect(hint(8, 'Meta')).toContain('optional group Meta = 1');
+      expect(hint(8, 'Meta')).toContain('optional State state = 2;');
+      expect(hint(6, 'State')).toContain('READY = 0;');
+      expect(hint(12, 'Extra')).toContain('optional int32 id = 1;');
+      expect(hint(12, 'Record')).toContain('optional group Meta = 1');
+      provider.updateSettings({ showDocumentation: true, showFieldNumbers: false });
+      expect(hint(8, 'Meta')).toContain('group Meta {');
+      expect(hint(8, 'Meta')).not.toContain('= 1');
+    });
+
     it('should return hover for builtin types', () => {
       const content = `syntax = "proto3";
 message User {

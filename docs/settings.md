@@ -207,6 +207,8 @@ Settings can be configured in:
   - `"buf"` - Use buf format (requires buf to be installed)
   - `"custom"` - Use custom formatting settings
 
+Text-format data files such as `.textproto` and `.pbtxt` use clang-format in TextProto mode when the Google preset or clang-format is enabled. Otherwise the extension adjusts indentation only. Buf and schema-specific edits do not run on message data.
+
 #### `protobuf.formatter.alignFields`
 
 - **Type**: `boolean`
@@ -330,6 +332,8 @@ You can map a virtual import prefix to a local directory by using `virtual=path`
 }
 ```
 
+In a multi-root workspace, you can set different include paths, source directories and ignore patterns in each folder’s `.vscode/settings.json`. If two projects have a file with the same import path, the language server prefers the importing project’s configured paths.
+
 #### Automatic import roots
 
 Even without `protobuf.includes`, the language server discovers import roots from:
@@ -344,7 +348,7 @@ These sources now populate the analyzer automatically, so most projects no longe
 
 - **Type**: `string`
 - **Default**: `""`
-- **Description**: Optional subdirectory (relative to the workspace root) to limit proto discovery and file watching. When set, the extension only scans `${workspaceFolder}/${protoSrcsDir}/**/*.proto`. This is helpful when the repository contains large non-proto trees or when you only want to index a regression sample directory.
+- **Description**: Optional subdirectory (relative to the workspace root) to limit proto discovery and file watching. When set, the extension limits ordinary workspace discovery to `${workspaceFolder}/${protoSrcsDir}/**/*.proto`. This is helpful when the repository contains large non-proto trees or when you only want to index a regression sample directory.
 
 **Example:**
 
@@ -368,7 +372,9 @@ These sources now populate the analyzer automatically, so most projects no longe
 }
 ```
 
-Ignored file events are discarded before they reach the language server or trigger a sidebar refresh. In an unscoped workspace, VS Code still owns the underlying recursive watcher; use `files.watcherExclude` when a build directory must also be excluded at the editor watcher level. Setting `protobuf.protoSrcsDir` scopes the underlying proto watcher itself.
+Ignored files are excluded from ordinary workspace discovery and sidebar counts. Directories explicitly listed in `protobuf.includes` or in `-I` or `--proto_path` flags are still indexed and watched for `.proto` changes, even outside the source directory. This lets you keep a vendored dependency in `.gitignore` while editing schemas that import it.
+
+VS Code manages the recursive watcher for unscoped workspaces. Use `files.watcherExclude` to exclude build directories at the editor level.
 
 ### Organizing imports and suggesting dependencies
 
@@ -492,7 +498,7 @@ Ignored file events are discarded before they reach the language server or trigg
 
 - **Type**: `string`
 - **Default**: `""`
-- **Description**: Search path for 'Compile All Protos' action
+- **Description**: Directory to search for 'Compile All Protos'. Relative paths start at the workspace folder. In a multi-root workspace, the command asks which folder to compile and uses its compiler settings.
 
 #### `protobuf.protoc.useAbsolutePath`
 
@@ -570,7 +576,13 @@ Ignored file events are discarded before they reach the language server or trigg
 
 - **Type**: `boolean`
 - **Default**: `false`
-- **Description**: Enable the Protobuf Binary Inspector custom editor for `.pb` and `.bin` files. Use "Reopen With" → "Protobuf Binary Inspector" to open a file in the inspector.
+- **Description**: Enable the read-only inspector for `.pb` and `.bin` files. Choose **Reopen With** → **Protobuf Binary Inspector**.
+
+The inspector uses `protoc` to decode a single binary message. It suggests a type from the filename and uses raw field numbers when the match is ambiguous or a named decode fails. Enter a fully qualified name such as `shop.v1.Order` and choose **Decode**, or clear the name to decode without a schema. Use **Refresh types** after saving schema changes.
+
+The selected schema's workspace supplies `protobuf.protoc.path`, `protobuf.protoSrcsDir`, `protobuf.includes` and the import flags in `protobuf.protoc.options`. Check **Open schema** to confirm the type. Different message types can decode the same bytes.
+
+**JSON** is a preview derived from the named text output. Field names, maps, bytes and single-item lists can differ from canonical ProtoJSON. The inspector accepts files up to 16 MiB, limits compiler output to 4 MiB and shows the first 64 KiB in **Hex**.
 
 ### Toolchain Auto-Detection
 

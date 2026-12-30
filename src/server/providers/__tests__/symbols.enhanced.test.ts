@@ -17,6 +17,47 @@ describe('SymbolProvider Enhanced Features', () => {
     symbolProvider = new SymbolProvider(analyzer);
   });
 
+  it('finds fields, map entries, oneof members and enum values by qualified name and source position', () => {
+    const uri = 'file:///find.proto';
+    const text = [
+      'syntax = "proto3"; package p;',
+      'message Book {',
+      '  string author_name = 1;',
+      '  map<string,int32> page_count = 2;',
+      '  oneof id { string isbn = 3; }',
+      '}',
+      'enum Kind { NOVEL = 0; }',
+    ].join('\n');
+    analyzer.updateFile(uri, parser.parse(text, uri));
+    for (const [name, owner, line] of [
+      ['author_name', 'Book', 2],
+      ['page_count', 'Book', 3],
+      ['isbn', 'Book', 4],
+      ['NOVEL', 'Kind', 6],
+    ] as const) {
+      expect(symbolProvider.getWorkspaceSymbols('p.' + owner + '.' + name)[0]).toMatchObject({
+        name,
+        containerName: 'p.' + owner,
+        location: { uri, range: { start: { line, character: text.split('\n')[line]!.indexOf(name) } } },
+      });
+    }
+    expect(symbolProvider.getWorkspaceSymbols('author_name')[0]?.name).toBe('author_name');
+    expect(symbolProvider.getWorkspaceSymbols('author name')[0]?.name).toBe('author_name');
+    expect(symbolProvider.getWorkspaceSymbols('')).not.toContainEqual(expect.objectContaining({ name: 'author_name' }));
+  });
+
+  it('includes extension fields in their declaring scope', () => {
+    const uri = 'file:///ext.proto';
+    const text =
+      'syntax="proto2"; package demo; message Log { extensions 10 to max; } message Owner { extend Log { optional string tag = 10; } } extend Log { optional int32 rank = 11; }';
+    analyzer.updateFile(uri, parser.parse(text, uri));
+    expect(symbolProvider.getWorkspaceSymbols('demo.Owner.tag')[0]).toMatchObject({
+      name: 'tag',
+      containerName: 'demo.Owner',
+    });
+    expect(symbolProvider.getWorkspaceSymbols('demo.rank')[0]).toMatchObject({ name: 'rank', containerName: 'demo' });
+  });
+
   describe('Fuzzy Symbol Search', () => {
     beforeEach(() => {
       const content1 = `syntax = "proto3";

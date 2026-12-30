@@ -38,6 +38,30 @@ describe('BufFormatProvider', () => {
     expect(fs.existsSync(inputPath)).toBe(false);
   });
 
+  it('captures the closest folder executable for each buffer before asynchronous formatting begins', async () => {
+    mockSpawn.mockImplementation(command => {
+      const proc = processMock();
+      setImmediate(() => {
+        proc.stdout.emit('data', Buffer.from(command));
+        proc.emit('close', 0);
+      });
+      return proc as ReturnType<typeof spawn>;
+    });
+    const provider = new BufFormatProvider();
+    provider.setBufPath(
+      'global',
+      new Map([
+        ['/workspace', 'first'],
+        ['/workspace/nested', 'second'],
+      ])
+    );
+    const paths = ['/workspace/test.proto', '/workspace/nested/test.proto', '/workspace2/test.proto'];
+    const requests = paths.map(file => provider.format('message Test {}', file));
+    provider.setBufPath('changed');
+    expect(await Promise.all(requests)).toEqual(['first', 'second', 'global']);
+    expect(await provider.format('message Test {}', paths[1])).toBe('changed');
+  });
+
   it('decodes UTF-8 after combining output chunks', async () => {
     mockSpawn.mockImplementation(() => {
       const proc = processMock();
@@ -50,6 +74,18 @@ describe('BufFormatProvider', () => {
       return proc as ReturnType<typeof spawn>;
     });
     expect(await new BufFormatProvider().format('// €')).toBe('// €');
+  });
+
+  it.each(['', '  \n'])('rejects empty output %j for a nonempty editor buffer', async output => {
+    mockSpawn.mockImplementation(() => {
+      const proc = processMock();
+      setImmediate(() => {
+        proc.stdout.emit('data', Buffer.from(output));
+        proc.emit('close', 0);
+      });
+      return proc as ReturnType<typeof spawn>;
+    });
+    expect(await new BufFormatProvider().format('message Test {}')).toBeNull();
   });
 
   it.each(['error', 'close'])('cleans up and returns null after %s', async event => {

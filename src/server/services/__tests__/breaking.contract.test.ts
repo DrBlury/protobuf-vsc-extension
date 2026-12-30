@@ -61,6 +61,105 @@ describe.each(modes)('schema contract comparison (%s)', mode => {
     return compare('message Order { ' + before + ' }', 'message Order { ' + after + ' }', syntax);
   }
 
+  it('recognizes the lexical scope of a group declared in an extension', () => {
+    const declarations = [
+      'package api;',
+      'message Log { extensions 100 to 199; }',
+      'extend Log { optional group Meta = 100 { optional string label = 1; } }',
+      'message Holder {',
+      '  extend Log { optional group Data = 101 { optional int32 id = 1; } }',
+    ].join('\n');
+    const before = declarations + ' optional Meta meta = 1; optional Data payload = 2; }';
+    const after = declarations + ' optional .api.Meta meta = 1; optional .api.Holder.Data payload = 2; }';
+    expect(compare(before, after, 'proto2')).toEqual([]);
+    expect(compare(after, before, 'proto2')).toEqual([]);
+  });
+
+  it('compares extension tags within their target and declaration scope across split blocks', () => {
+    const header = 'package api; message Event { extensions 100 to max; } message Other { extensions 100 to max; } ';
+    const before =
+      header +
+      'extend Event { optional string detail=100; optional int32 count=101; } ' +
+      'extend Other { optional string note=100; } ' +
+      'message Nested { extend Event { optional string detail=102; } }';
+    const split =
+      header +
+      'extend Other { optional string note=100; } ' +
+      'extend .api.Event { optional int32 count=101; } ' +
+      'extend Event { optional string detail=100; } ' +
+      'message Nested { extend .api.Event { optional string detail=102; } }';
+    expect(compare(before, split, 'proto2')).toEqual([]);
+    expect(
+      compare(
+        before,
+        split
+          .replace('string detail=100', 'bytes detail=100')
+          .replace('detail=102', 'detail=105')
+          .replace('optional string note=100;', ''),
+        'proto2'
+      )
+    ).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: 'FIELD_SAME_TYPE',
+          selection: 'bytes',
+          message: expect.stringContaining('detail'),
+        }),
+        expect.objectContaining({
+          code: 'FIELD_SAME_NUMBER',
+          selection: 'detail',
+          message: expect.stringContaining('Nested.detail'),
+        }),
+        expect.objectContaining({
+          code: 'EXTENSION_NO_DELETE',
+          severity: error,
+          message: expect.stringMatching(/note.*Other/),
+        }),
+      ])
+    );
+    expect(
+      compare(before, before.replace('extend Other', 'extend Event').replace('note=100', 'note=103'), 'proto2')
+    ).toEqual(
+      expect.arrayContaining([expect.objectContaining({ code: 'EXTENSION_SAME_EXTENDEE', selection: 'Event' })])
+    );
+  });
+
+  it('compares extension message types, groups, and custom option declarations', () => {
+    const group =
+      'message Log { extensions 100 to 199; } ' +
+      'extend Log { optional group Meta = 100 { optional string label = 1; } }';
+    expect(compare(group, group.replace('string label', 'bytes label'), 'proto2')).toMatchObject([
+      { code: 'FIELD_SAME_TYPE', selection: 'bytes', message: expect.stringContaining('Meta.label') },
+    ]);
+    const options =
+      'import "google/protobuf/descriptor.proto"; extend google.protobuf.FieldOptions { optional string hint=50000; }';
+    expect(compare(options, 'import "google/protobuf/descriptor.proto";', 'proto2')).toMatchObject([
+      { code: 'EXTENSION_NO_DELETE', message: expect.stringMatching(/hint.*FieldOptions/) },
+    ]);
+    expect(compare(options, 'package app; ' + options, 'proto2')).toMatchObject([{ code: 'PACKAGE_SAME_NAME' }]);
+    const nested =
+      'package api; message Detail {} message Log { extensions 100 to max; } ' +
+      'message Holder { extend Log { optional Detail info=101; } }';
+    expect(compare(nested, nested.replace('optional Detail', 'optional .api.Detail'), 'proto2')).toEqual([]);
+    expect(compare(nested, nested.replace('Holder {', 'Holder { message Detail {}'), 'proto2')).toMatchObject([
+      { code: 'FIELD_SAME_TYPE', message: expect.stringMatching(/api\.Detail.*api\.Holder\.Detail/) },
+    ]);
+  });
+
+  it('detects holes in extension ranges without expanding large intervals or flagging equivalent splits', () => {
+    const before = 'extensions 100 to max;';
+    expect(fields(before, 'extensions 201 to max; extensions 100 to 200;', 'proto2')).toEqual([]);
+    expect(fields(before, 'extensions 100 to 103, 105 to 200;', 'proto2')).toMatchObject([
+      {
+        code: 'EXTENSION_MESSAGE_NO_DELETE',
+        severity: error,
+        selection: 'Order',
+        message: expect.stringContaining('number 104'),
+      },
+      { code: 'EXTENSION_MESSAGE_NO_DELETE', message: expect.stringContaining('numbers 201 to 536870911') },
+    ]);
+  });
+
   it('checks both directions of streaming even without a custom rule list', () => {
     const request = 'message Query {} message Event {} service Feed { ';
     const unary = request + 'rpc Poll(Query) returns (Event); }';
@@ -127,6 +226,56 @@ describe.each(modes)('schema contract comparison (%s)', mode => {
       { code: 'FIELD_SAME_NUMBER', selection: 'count' },
     ]);
   });
+
+  it('detects local type shadowing in nested fields, maps and oneofs', () => {
+    const schema = (inner: string) =>
+      'package app; message Item {} message Order { ' +
+      inner +
+      ' message Detail { Item item=1; map<string, Item> items=2; oneof choice { Item alternate=3; } .app.Item absolute=4; } }';
+    const changes = compare(schema(''), schema('message Item {}'));
+    expect(changes).toMatchObject([
+      { code: 'FIELD_SAME_TYPE', message: expect.stringMatching(/Detail\.item'.*app\.Item.*app\.Order\.Item/) },
+      { code: 'FIELD_SAME_TYPE', message: expect.stringMatching(/Detail\.items'.*app\.Item.*app\.Order\.Item/) },
+      { code: 'FIELD_SAME_TYPE', message: expect.stringMatching(/Detail\.alternate'.*app\.Item.*app\.Order\.Item/) },
+    ]);
+  });
+
+  it('ignores equivalent local type qualification for fields, enums, maps and RPCs', () => {
+    const schema = (prefix: string) =>
+      `package app; message Item { enum State { READY=0; } }
+       message Order { ${prefix}Item.State state=1; map<string, ${prefix}Item> items=2; }
+       service Orders { rpc Add(${prefix}Order) returns (${prefix}Item); }`;
+    expect(compare(schema(''), schema('.app.'))).toEqual([]);
+    expect(compare(schema('app.'), schema(''))).toEqual([]);
+  });
+
+  it('checks message wire format and removal of the standard descriptor accessor', () => {
+    const old = 'option message_set_wire_format = true; extensions 4 to max;';
+    const current = 'option no_standard_descriptor_accessor = true; extensions 4 to max;';
+    expect(fields(old, current, 'proto2')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: 'MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT', severity: error }),
+        expect.objectContaining({ code: 'MESSAGE_NO_REMOVE_STANDARD_DESCRIPTOR_ACCESSOR' }),
+      ])
+    );
+    expect(fields(current, old, 'proto2')).toMatchObject([{ code: 'MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT' }]);
+    expect(fields('', 'option message_set_wire_format = false;', 'proto2')).toEqual([]);
+  });
+
+  it.each(['FIELD', 'ENUM_VALUE'] as const)(
+    'checks opt-in name and number reservation rules independently for %s',
+    kind => {
+      const schema = (body: string) =>
+        kind === 'FIELD' ? 'message Order { ' + body + ' }' : 'enum Status { UNKNOWN=0; ' + body + ' }';
+      const old = schema(kind === 'FIELD' ? 'string retired=5;' : 'retired=5;');
+      const numberRule = `${kind}_NO_DELETE_UNLESS_NUMBER_RESERVED` as const;
+      const nameRule = `${kind}_NO_DELETE_UNLESS_NAME_RESERVED` as const;
+      detector.updateSettings({ rules: [numberRule, nameRule] });
+      expect(compare(old, schema('reserved 2 to max;'))).toMatchObject([{ code: nameRule }]);
+      expect(compare(old, schema('reserved "retired";'))).toMatchObject([{ code: numberRule }]);
+      expect(compare(old, schema('reserved "retired"; reserved 5;'))).toEqual([]);
+    }
+  );
 
   it('distinguishes a new required field on a vacated tag from a displaced declaration', () => {
     expect(fields('optional string id=1;', 'optional string id=2; required int32 count=1;', 'proto2')).toMatchObject([
@@ -196,6 +345,34 @@ describe.each(modes)('schema contract comparison (%s)', mode => {
     ]);
     expect(compare(status('READY = 1;'), status('reserved 1; READY = 2;'))).toMatchObject([
       { code: 'ENUM_VALUE_SAME_NUMBER', severity: error },
+    ]);
+  });
+
+  it('warns when the first declared alias for a number changes even though every name survives', () => {
+    const schema = (values: string) =>
+      'message Order { enum Status { option allow_alias=true; INIT=0; ' + values + ' } }';
+    const before = schema('READY=1; OK=1; OPEN=1;');
+    expect(compare(before, schema('READY=1; OPEN=1; OK=1;'))).toEqual([]);
+    for (const [first, remaining] of [
+      ['OK', 'READY=1; OPEN=1;'],
+      ['ACTIVE', 'READY=1; OK=1; OPEN=1;'],
+    ]) {
+      expect(compare(before, schema(first + '=1; ' + remaining))).toMatchObject([
+        {
+          code: 'ENUM_SAME_FIRST_ALIAS',
+          severity: warning,
+          selection: first,
+          message: expect.stringContaining('Order.Status'),
+        },
+      ]);
+    }
+  });
+
+  it('warns when the first proto2 enum value changes the implicit numeric default', () => {
+    const before = 'enum Status { DRAFT=5; READY=1; DONE=2; }';
+    expect(compare(before, 'enum Status { DRAFT=5; DONE=2; READY=1; }', 'proto2')).toEqual([]);
+    expect(compare(before, 'enum Status { READY=1; DRAFT=5; DONE=2; }', 'proto2')).toMatchObject([
+      { code: 'ENUM_SAME_DEFAULT', severity: warning, selection: 'READY', message: expect.stringMatching(/5.*1/) },
     ]);
   });
 

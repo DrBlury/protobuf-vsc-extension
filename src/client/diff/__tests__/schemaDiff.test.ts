@@ -1,28 +1,17 @@
-import * as path from 'path';
-import * as fsUtils from '../../utils/fsUtils';
-import { mkdtemp } from 'fs/promises';
+import { URI } from 'vscode-uri';
 import { EventEmitter } from 'events';
 import { createMockVscode, createMockTextEditor, createMockChildProcess } from '../../__tests__/testUtils';
 
 const mockVscode = createMockVscode();
+const mockRegister = jest.fn(
+  (_scheme: string, _provider: { provideTextDocumentContent: (uri: URI) => string | undefined }) => ({
+    dispose: jest.fn(),
+  })
+);
+Object.assign(mockVscode.workspace, { registerTextDocumentContentProvider: mockRegister });
+Object.assign(mockVscode.Uri, { from: URI.from });
 
 jest.mock('vscode', () => mockVscode, { virtual: true });
-
-// Define mocks using shared fsUtils mock
-const mockFsUtils = fsUtils as jest.Mocked<typeof fsUtils>;
-const mockWriteFile = mockFsUtils.writeFile;
-const mockFileExists = mockFsUtils.fileExists;
-const mockReadFile = mockFsUtils.readFile;
-
-// Mock os.tmpdir to return a consistent path
-const mockTmpdir = jest.fn(() => '/tmp');
-jest.mock('os', () => ({
-  tmpdir: mockTmpdir,
-}));
-
-jest.mock('fs/promises', () => ({
-  mkdtemp: jest.fn(),
-}));
 
 const mockSpawn = jest.fn();
 jest.mock('child_process', () => ({
@@ -31,28 +20,24 @@ jest.mock('child_process', () => ({
 
 import { SchemaDiffManager } from '../schemaDiff';
 
-type GitMockOptions = {
-  root?: string;
-  rootExitCode?: number;
-  rootStderr?: string;
-  showStdout?: string;
-  showStderr?: string;
-  showExitCode?: number;
-};
+function setupGitMock({ showStdout = 'content', showStderr = '', showExitCode = 0 } = {}): void {
+  mockSpawn.mockImplementation(() => createMockChildProcess(showStdout, showStderr, showExitCode));
+}
 
-function setupGitMock({
-  root = '/test/project',
-  rootExitCode = 0,
-  rootStderr = '',
-  showStdout = 'content',
-  showStderr = '',
-  showExitCode = 0,
-}: GitMockOptions = {}): void {
-  mockSpawn.mockImplementation((_cmd: string, args: string[]) => {
-    if (args[0] === 'rev-parse') {
-      return createMockChildProcess(root, rootStderr, rootExitCode) as never;
-    }
-    return createMockChildProcess(showStdout, showStderr, showExitCode) as never;
+function snapshot(index = 0) {
+  const uri = mockVscode.commands.executeCommand.mock.calls[index]![1] as URI;
+  const [scheme, provider] = mockRegister.mock.calls[0]!;
+  expect(uri.scheme).toBe(scheme);
+  expect(uri.scheme).not.toBe('file');
+  return { uri, read: () => provider.provideTextDocumentContent(uri) };
+}
+
+function expectGitRead(cwd: string, revisionPath: string): void {
+  expect(mockSpawn).toHaveBeenCalledTimes(1);
+  expect(mockSpawn).toHaveBeenCalledWith('git', ['cat-file', 'blob', revisionPath], {
+    cwd,
+    timeout: 15_000,
+    shell: false,
   });
 }
 
@@ -62,13 +47,7 @@ describe('SchemaDiffManager', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
-    // Note: Don't use jest.resetModules() here as it can cause issues with mock references
-    mockWriteFile.mockClear();
-    mockWriteFile.mockResolvedValue(undefined);
-    mockFileExists.mockResolvedValue(true);
-    mockReadFile.mockResolvedValue('');
-    mockSpawn.mockClear();
-    (mkdtemp as jest.Mock).mockResolvedValue('/tmp/protobuf-diff-unique');
+    mockSpawn.mockReset();
     mockOutputChannel = mockVscode.window.createOutputChannel();
     mockVscode.window.activeTextEditor = undefined;
     mockVscode.workspace.getWorkspaceFolder = jest.fn();
@@ -85,13 +64,43 @@ describe('SchemaDiffManager', () => {
   });
 
   describe('diffSchema', () => {
+    it('preserves UTF-8 characters split across Git output chunks', async () => {
+      mockVscode.window.showInputBox.mockResolvedValue('HEAD');
+      const text = '// 🍁\nmessage Parcel {}';
+      const bytes = Buffer.from(text);
+      mockSpawn.mockImplementation(() => {
+        const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() });
+        setImmediate(() => {
+          proc.stdout.emit('data', bytes.subarray(0, 4));
+          proc.stdout.emit('data', bytes.subarray(4));
+          proc.emit('close', 0);
+        });
+        return proc;
+      });
+
+      await manager.diffSchema(mockVscode.Uri.file('/linked/repo/schema with spaces.proto') as never);
+
+      expectGitRead('/linked/repo', 'HEAD:./schema with spaces.proto');
+      expect(snapshot().read()).toBe(text);
+    });
+
+    it.each(['HEAD:other.proto', '--help', 'not a revision'])('rejects invalid Git revision %s', async ref => {
+      mockVscode.window.showInputBox.mockResolvedValue(ref);
+      await manager.diffSchema(mockVscode.Uri.file('/test/project/schema.proto') as never);
+      expect(mockSpawn).not.toHaveBeenCalled();
+      expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('Git revision'));
+    });
+
+    it('does not use a virtual document path as a local Git file', async () => {
+      await manager.diffSchema(mockVscode.Uri.parse('untitled:temporary.proto') as never);
+      expect(mockVscode.window.showInputBox).not.toHaveBeenCalled();
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
     it('reports a git launch error instead of leaving the diff request pending', async () => {
       const uri = mockVscode.Uri.file('/test/project/schema.proto') as never;
       mockVscode.window.showInputBox.mockResolvedValue('HEAD');
-      mockSpawn.mockImplementation((_command: string, args: string[]) => {
-        if (args[0] === 'rev-parse') {
-          return createMockChildProcess('/test/project');
-        }
+      mockSpawn.mockImplementation(() => {
         const proc = Object.assign(new EventEmitter(), {
           stdout: new EventEmitter(),
           stderr: new EventEmitter(),
@@ -103,42 +112,52 @@ describe('SchemaDiffManager', () => {
       await manager.diffSchema(uri);
 
       expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith('Failed to diff schema: spawn git ENOENT');
-      expect(mockWriteFile).not.toHaveBeenCalled();
+      expect(mockRegister).not.toHaveBeenCalled();
     });
 
-    it('keeps separate diffs for identically named schemas in separate temporary directories', async () => {
+    it('keeps same-name snapshots independent and releases only the closed document', async () => {
       mockVscode.window.showInputBox.mockResolvedValue('HEAD');
-      setupGitMock();
-      (mkdtemp as jest.Mock)
-        .mockResolvedValueOnce('/tmp/protobuf-diff-first')
-        .mockResolvedValueOnce('/tmp/protobuf-diff-second');
-
+      setupGitMock({ showStdout: 'message A {}' });
       await manager.diffSchema(mockVscode.Uri.file('/test/project/a/schema.proto') as never);
+      setupGitMock({ showStdout: 'message B {}' });
       await manager.diffSchema(mockVscode.Uri.file('/test/project/b/schema.proto') as never);
 
-      expect(mockWriteFile).toHaveBeenNthCalledWith(
-        1,
-        path.join('/tmp/protobuf-diff-first', 'schema.proto'),
-        'content'
-      );
-      expect(mockWriteFile).toHaveBeenNthCalledWith(
-        2,
-        path.join('/tmp/protobuf-diff-second', 'schema.proto'),
-        'content'
-      );
+      const first = snapshot();
+      const second = snapshot(1);
+      expect(first.uri.toString()).not.toBe(second.uri.toString());
+      expect(first.read()).toBe('message A {}');
+      expect(mockRegister).toHaveBeenCalledTimes(1);
+      const closed = (mockVscode.workspace.onDidCloseTextDocument as jest.Mock).mock.calls[0][0];
+      closed({ uri: URI.file('/test/project/a/schema.proto') });
+      expect(first.read()).toBe('message A {}');
+      closed({ uri: first.uri });
+      expect(first.read()).toBeUndefined();
+      expect(second.read()).toBe('message B {}');
+      expect(mockRegister.mock.results[0]!.value.dispose).not.toHaveBeenCalled();
+      closed({ uri: second.uri });
+      expect(second.read()).toBeUndefined();
+      expect(mockRegister.mock.results[0]!.value.dispose).toHaveBeenCalledTimes(1);
+      expect(mockVscode.workspace.onDidCloseTextDocument.mock.results[0]!.value.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it('releases the snapshot even if VS Code cannot open the diff', async () => {
+      mockVscode.window.showInputBox.mockResolvedValue('HEAD');
+      mockVscode.commands.executeCommand.mockRejectedValueOnce(new Error('Cannot open editor'));
+      setupGitMock();
+      await manager.diffSchema(mockVscode.Uri.file('/test/project/schema.proto') as never);
+      expect(snapshot().read()).toBeUndefined();
+      expect(mockRegister.mock.results[0]!.value.dispose).toHaveBeenCalledTimes(1);
+      expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith('Failed to diff schema: Cannot open editor');
     });
 
     it('uses the repository containing the file when it is nested inside the workspace repository', async () => {
       mockVscode.window.showInputBox.mockResolvedValue('HEAD');
       mockVscode.workspace.getWorkspaceFolder.mockReturnValue({ uri: { fsPath: '/test/project' } });
-      setupGitMock({ root: '/test/project/nested' });
+      setupGitMock();
 
       await manager.diffSchema(mockVscode.Uri.file('/test/project/nested/schema.proto') as never);
 
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['rev-parse', '--show-toplevel'], { cwd: '/test/project/nested' });
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['show', '--end-of-options', 'HEAD:schema.proto'], {
-        cwd: '/test/project/nested',
-      });
+      expectGitRead('/test/project/nested', 'HEAD:./schema.proto');
     });
 
     it('should show error when no proto file is open and no URI provided', async () => {
@@ -201,13 +220,10 @@ describe('SchemaDiffManager', () => {
 
       await manager.diffSchema(uri);
 
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['rev-parse', '--show-toplevel'], { cwd: '/test/project' });
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['show', '--end-of-options', 'HEAD~1:schema.proto'], {
-        cwd: '/test/project',
-      });
+      expectGitRead('/test/project', 'HEAD~1:./schema.proto');
     });
 
-    it('should write temp file and open diff view on success', async () => {
+    it('opens the read-only historical document alongside the live file on success', async () => {
       const uri = mockVscode.Uri.file('/test/project/schema.proto') as never;
       mockVscode.window.showInputBox.mockResolvedValue('main');
       mockVscode.workspace.getWorkspaceFolder.mockReturnValue({
@@ -216,26 +232,23 @@ describe('SchemaDiffManager', () => {
 
       const oldContent = 'syntax = "proto2";';
       setupGitMock({ showStdout: oldContent });
-      const getFileContentAtRefSpy = jest.spyOn(
-        manager as unknown as { getFileContentAtRef: (filePath: string, ref: string) => Promise<string> },
-        'getFileContentAtRef'
-      );
-      getFileContentAtRefSpy.mockResolvedValue(oldContent);
 
       await manager.diffSchema(uri);
 
-      const expectedTmpPath = path.join('/tmp/protobuf-diff-unique', 'schema.proto');
-      expect(mockWriteFile).toHaveBeenCalledWith(expectedTmpPath, oldContent);
+      const original = snapshot();
+      expect(original.read()).toBe(oldContent);
+      expect(original.uri.path).toMatch(/\/schema\.proto$/);
+      expect(mockVscode.workspace.fs.writeFile).not.toHaveBeenCalled();
 
       expect(mockVscode.commands.executeCommand).toHaveBeenCalledWith(
         'vscode.diff',
-        expect.objectContaining({ fsPath: expectedTmpPath }),
+        original.uri,
         uri,
         'schema.proto (main) ↔ Current'
       );
     });
 
-    it('should keep git refs out of the temporary filename', async () => {
+    it('should keep git refs out of the snapshot path', async () => {
       const uri = mockVscode.Uri.file('/test/project/schema.proto') as never;
       mockVscode.window.showInputBox.mockResolvedValue('origin/main');
       mockVscode.workspace.getWorkspaceFolder.mockReturnValue({
@@ -243,16 +256,10 @@ describe('SchemaDiffManager', () => {
       });
 
       setupGitMock({ showStdout: 'content' });
-      const getFileContentAtRefSpy = jest.spyOn(
-        manager as unknown as { getFileContentAtRef: (filePath: string, ref: string) => Promise<string> },
-        'getFileContentAtRef'
-      );
-      getFileContentAtRefSpy.mockResolvedValue('content');
 
       await manager.diffSchema(uri);
 
-      const expectedTmpPath = path.join('/tmp/protobuf-diff-unique', 'schema.proto');
-      expect(mockWriteFile).toHaveBeenCalledWith(expectedTmpPath, 'content');
+      expect(snapshot().uri.path).not.toContain('origin/main');
     });
 
     it('should open a diff for an empty historical file', async () => {
@@ -266,7 +273,7 @@ describe('SchemaDiffManager', () => {
 
       await manager.diffSchema(uri);
 
-      expect(mockWriteFile).toHaveBeenCalledWith(path.join('/tmp/protobuf-diff-unique', 'schema.proto'), '');
+      expect(snapshot().read()).toBe('');
       expect(mockVscode.commands.executeCommand).toHaveBeenCalledWith(
         'vscode.diff',
         expect.anything(),
@@ -307,10 +314,7 @@ describe('SchemaDiffManager', () => {
 
       await manager.diffSchema();
 
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['rev-parse', '--show-toplevel'], { cwd: '/test/project' });
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['show', '--end-of-options', 'HEAD:active.proto'], {
-        cwd: '/test/project',
-      });
+      expectGitRead('/test/project', 'HEAD:./active.proto');
     });
 
     it('should use file directory when no workspace folder', async () => {
@@ -318,14 +322,11 @@ describe('SchemaDiffManager', () => {
       mockVscode.window.showInputBox.mockResolvedValue('HEAD~1');
       mockVscode.workspace.getWorkspaceFolder.mockReturnValue(undefined);
 
-      setupGitMock({ rootExitCode: 128, showStdout: 'content' });
+      setupGitMock();
 
       await manager.diffSchema(uri);
 
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['rev-parse', '--show-toplevel'], { cwd: '/standalone/dir' });
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['show', '--end-of-options', 'HEAD~1:schema.proto'], {
-        cwd: '/standalone/dir',
-      });
+      expectGitRead('/standalone/dir', 'HEAD~1:./schema.proto');
     });
 
     it('should handle nested file paths relative to workspace', async () => {
@@ -339,35 +340,21 @@ describe('SchemaDiffManager', () => {
 
       await manager.diffSchema(uri);
 
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['rev-parse', '--show-toplevel'], {
-        cwd: '/test/project/protos/api/v1',
-      });
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['show', '--end-of-options', 'HEAD~1:protos/api/v1/schema.proto'], {
-        cwd: '/test/project',
-      });
+      expectGitRead('/test/project/protos/api/v1', 'HEAD~1:./schema.proto');
     });
 
-    it('should resolve git root when workspace folder is a subdirectory', async () => {
+    it('uses the schema directory when the workspace is a subdirectory of a monorepo', async () => {
       const uri = mockVscode.Uri.file('/test/monorepo/packages/service/schema.proto') as never;
       mockVscode.window.showInputBox.mockResolvedValue('HEAD');
       mockVscode.workspace.getWorkspaceFolder.mockReturnValue({
         uri: { fsPath: '/test/monorepo/packages/service' },
       });
 
-      setupGitMock({ root: '/test/monorepo', showStdout: 'content' });
+      setupGitMock();
 
       await manager.diffSchema(uri);
 
-      expect(mockSpawn).toHaveBeenCalledWith('git', ['rev-parse', '--show-toplevel'], {
-        cwd: '/test/monorepo/packages/service',
-      });
-      expect(mockSpawn).toHaveBeenCalledWith(
-        'git',
-        ['show', '--end-of-options', 'HEAD:packages/service/schema.proto'],
-        {
-          cwd: '/test/monorepo',
-        }
-      );
+      expectGitRead('/test/monorepo/packages/service', 'HEAD:./schema.proto');
     });
 
     it('should handle git command failure with non-zero exit code', async () => {

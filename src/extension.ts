@@ -7,7 +7,14 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import type { LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
 import { LanguageClient, TransportKind, Trace, RevealOutputChannelOn } from 'vscode-languageclient/node';
-import { DEBUG_PORT, OUTPUT_CHANNEL_NAME, SERVER_IDS } from './server/utils/constants';
+import {
+  DEBUG_PORT,
+  OUTPUT_CHANNEL_NAME,
+  REQUEST_METHODS,
+  SERVER_IDS,
+  SERVICE_COUNTS_NOTIFICATION,
+} from './server/utils/constants';
+import { explicitImports, parsePathMapping } from './server/utils/protoPaths';
 import { registerAllCommands } from './client/commands';
 import { ToolchainManager } from './client/toolchain/toolchainManager';
 import { AutoDetector } from './client/toolchain/autoDetector';
@@ -20,14 +27,29 @@ import {
   type ProtovalidateRule,
 } from './client/playground/protovalidatePlaygroundManager';
 import { OptionInspectorProvider } from './client/inspector/optionInspector';
-import { addBufDependencies, readBufDependencies } from './client/registry/bufDependencies';
+import { readBufDependencies } from './client/registry/bufDependencies';
 import { exportBufDependencies } from './client/registry/bufExport';
 import { RegistryManager } from './client/registry/registryManager';
 import { SaveStateTracker } from './client/formatting/saveState';
 import { BinaryDecoderProvider } from './client/binary-decoder/binaryDecoder';
-import { fileExists, readFile, writeFile } from './client/utils/fsUtils';
+import { fileExists, readFile } from './client/utils/fsUtils';
+import {
+  bufPathSetting,
+  chooseBufProject,
+  findBufConfig,
+  runBufCommand,
+  configuredBufPath,
+  writeBufDependencies,
+} from './client/registry/bufProject';
+import { formatErrorsForDisplay } from './client/commands/compile';
 import { registerProtobufSidebar } from './client/sidebar/protobufSidebarProvider';
-import { hasSymlinkedPathComponentSync, WorkspacePathFilter } from './shared/workspaceFileDiscovery';
+import {
+  expandWorkspaceVariables,
+  hasSymlinkedPathComponentSync,
+  isInsideRoot,
+  WorkspacePathFilter,
+  workspaceSourceRoot,
+} from './shared/workspaceFileDiscovery';
 
 let client: LanguageClient;
 let outputChannel: vscode.LogOutputChannel;
@@ -52,13 +74,18 @@ function clearWorkspacePathFilters(): void {
   workspacePathFilters.clear();
 }
 
-function isPathWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
+function cancelDependencySuggestion(key: string): void {
+  const timer = dependencySuggestionDebounce.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    dependencySuggestionDebounce.delete(key);
+  }
 }
 
-function shouldForwardWorkspaceFileEvent(uriValue: string): boolean {
-  const uri = vscode.Uri.parse(uriValue);
+function shouldForwardWorkspaceFileEvent(uri: vscode.Uri, importRoots: readonly string[]): boolean {
+  if (uri.fsPath.endsWith('.proto') && importRoots.some(root => isInsideRoot(root, uri.fsPath))) {
+    return true;
+  }
   if (path.basename(uri.fsPath) === '.gitignore') {
     clearWorkspacePathFilters();
     return true;
@@ -74,19 +101,13 @@ function shouldForwardWorkspaceFileEvent(uriValue: string): boolean {
   const configuredIgnorePatterns = config.get<unknown>('workspace.ignorePatterns', []);
   const ignorePatterns = (Array.isArray(configuredIgnorePatterns) ? configuredIgnorePatterns : [])
     .filter((pattern): pattern is string => typeof pattern === 'string')
-    .map(pattern => pattern.replace(/\$\{workspaceFolder\}/g, rootDir).trim())
+    .map(pattern => expandWorkspaceVariables(pattern, rootDir).trim())
     .filter(Boolean);
-  const configuredProtoRootValue = config.get<unknown>('protoSrcsDir', '');
-  const configuredProtoRoot =
-    typeof configuredProtoRootValue === 'string'
-      ? configuredProtoRootValue.trim().replace(/\$\{workspaceFolder\}/g, rootDir)
-      : '';
 
-  if (/\.(?:proto|textproto|pbtxt|prototxt)$/.test(uri.fsPath) && configuredProtoRoot) {
-    const protoRoot = path.resolve(
-      path.isAbsolute(configuredProtoRoot) ? configuredProtoRoot : path.join(rootDir, configuredProtoRoot)
-    );
-    if (isPathWithin(rootDir, protoRoot) && !isPathWithin(protoRoot, uri.fsPath)) {
+  if (/\.(?:proto|textproto|pbtxt|prototxt)$/.test(uri.fsPath)) {
+    const configured = config.get<unknown>('protoSrcsDir', '');
+    const protoRoot = workspaceSourceRoot(rootDir, typeof configured === 'string' ? configured : '');
+    if (!isInsideRoot(protoRoot, uri.fsPath)) {
       return false;
     }
   }
@@ -116,6 +137,7 @@ class ReconfigurableProtoWatcher implements vscode.FileSystemWatcher {
   readonly onDidChange = this.changeEmitter.event;
   readonly onDidDelete = this.deleteEmitter.event;
 
+  private importRoots: string[] = [];
   private readonly rawWatchers: vscode.FileSystemWatcher[] = [];
   private readonly configurationListener: vscode.Disposable;
   private readonly workspaceFoldersListener: vscode.Disposable;
@@ -123,7 +145,11 @@ class ReconfigurableProtoWatcher implements vscode.FileSystemWatcher {
   constructor() {
     this.rebuild();
     this.configurationListener = vscode.workspace.onDidChangeConfiguration(event => {
-      if (event.affectsConfiguration('protobuf.protoSrcsDir')) {
+      if (
+        event.affectsConfiguration('protobuf.protoSrcsDir') ||
+        event.affectsConfiguration('protobuf.includes') ||
+        event.affectsConfiguration('protobuf.protoc.options')
+      ) {
         this.rebuild();
       }
     });
@@ -139,22 +165,26 @@ class ReconfigurableProtoWatcher implements vscode.FileSystemWatcher {
     this.deleteEmitter.dispose();
   }
 
+  accepts(uri: vscode.Uri): boolean {
+    return shouldForwardWorkspaceFileEvent(uri, this.importRoots);
+  }
+
   private rebuild(): void {
     this.disposeRawWatchers();
     for (const pattern of this.getPatterns()) {
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidCreate(uri => {
-        if (shouldForwardWorkspaceFileEvent(uri.toString())) {
+        if (this.accepts(uri)) {
           this.createEmitter.fire(uri);
         }
       });
       watcher.onDidChange(uri => {
-        if (shouldForwardWorkspaceFileEvent(uri.toString())) {
+        if (this.accepts(uri)) {
           this.changeEmitter.fire(uri);
         }
       });
       watcher.onDidDelete(uri => {
-        if (shouldForwardWorkspaceFileEvent(uri.toString())) {
+        if (this.accepts(uri)) {
           this.deleteEmitter.fire(uri);
         }
       });
@@ -170,47 +200,39 @@ class ReconfigurableProtoWatcher implements vscode.FileSystemWatcher {
 
   private getPatterns(): vscode.GlobPattern[] {
     const folders = vscode.workspace.workspaceFolders ?? [];
-    if (folders.length === 0) {
-      return ['**/*.{proto,textproto,pbtxt,prototxt}'];
-    }
-
-    const roots = folders.map(folder => {
+    const pattern = '**/*.{proto,textproto,pbtxt,prototxt}';
+    const includes = new Set<string>();
+    const sources = new Set<string>();
+    for (const folder of folders) {
+      const root = folder.uri.fsPath;
       const config = vscode.workspace.getConfiguration('protobuf', folder.uri);
-      const configuredValue = config.get<unknown>('protoSrcsDir', '');
-      const configured =
-        typeof configuredValue === 'string'
-          ? configuredValue.trim().replace(/\$\{workspaceFolder\}/g, folder.uri.fsPath)
-          : '';
-      if (!configured) {
-        return { folder, root: undefined, skip: false };
+      const configured = config.get<unknown>('protoSrcsDir', '');
+      const source = workspaceSourceRoot(root, typeof configured === 'string' ? configured : '');
+      if (source === path.resolve(root) || !hasSymlinkedPathComponentSync(root, source)) {
+        sources.add(source);
       }
-
-      const candidate = path.resolve(
-        path.isAbsolute(configured) ? configured : path.join(folder.uri.fsPath, configured)
-      );
-      if (!isPathWithin(folder.uri.fsPath, candidate)) {
-        return { folder, root: undefined, skip: false };
+      for (const spec of explicitImports(root, config.get('includes'), config.get('protoc.options'))) {
+        includes.add(path.resolve(parsePathMapping(spec)?.actual ?? spec));
       }
-
-      if (hasSymlinkedPathComponentSync(folder.uri.fsPath, candidate)) {
-        return { folder, root: candidate, skip: true };
-      }
-      return { folder, root: candidate, skip: false };
-    });
-
-    if (roots.every(({ root, skip }) => !root && !skip)) {
-      // Reuse VS Code's workspace watcher so files.watcherExclude is applied.
-      return ['**/*.{proto,textproto,pbtxt,prototxt}'];
     }
 
-    return roots.flatMap(({ folder, root, skip }) => {
-      if (skip) {
-        return [];
+    // Keep VS Code's default workspace watcher and its files.watcherExclude
+    // behavior when no source scope has been set.
+    const allSources = [...sources];
+    const patterns: vscode.GlobPattern[] = folders.every(folder => sources.has(path.resolve(folder.uri.fsPath)))
+      ? [pattern]
+      : allSources.map(root => new vscode.RelativePattern(vscode.Uri.file(root), pattern));
+
+    this.importRoots = [...includes];
+    for (const root of includes) {
+      const covered =
+        allSources.some(parent => isInsideRoot(parent, root)) ||
+        this.importRoots.some(parent => parent !== root && isInsideRoot(parent, root));
+      if (!covered) {
+        patterns.push(new vscode.RelativePattern(vscode.Uri.file(root), '**/*.proto'));
       }
-      return [
-        new vscode.RelativePattern(vscode.Uri.file(root ?? folder.uri.fsPath), '**/*.{proto,textproto,pbtxt,prototxt}'),
-      ];
-    });
+    }
+    return patterns;
   }
 }
 
@@ -392,12 +414,7 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.workspace.onDidCloseTextDocument(document => {
       if (isProtoDocument(document)) {
         clearSaveInProgress(document.uri);
-        const key = document.uri.toString();
-        const timer = dependencySuggestionDebounce.get(key);
-        if (timer !== undefined) {
-          clearTimeout(timer);
-          dependencySuggestionDebounce.delete(key);
-        }
+        cancelDependencySuggestion(document.uri.toString());
       }
     })
   );
@@ -406,8 +423,12 @@ export async function activate(context: vscode.ExtensionContext) {
   // Initialize auto-detector for tools
   autoDetector = new AutoDetector(context, outputChannel);
   context.subscriptions.push(
-    vscode.commands.registerCommand('protobuf.detectTools', () => {
-      autoDetector.detectAndPrompt();
+    vscode.commands.registerCommand('protobuf.detectTools', async () => {
+      try {
+        await autoDetector.detectAndPrompt('manual');
+      } catch (error) {
+        vscode.window.showErrorMessage(`Tool detection failed: ${String(error)}`);
+      }
     })
   );
 
@@ -416,11 +437,21 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('protobuf.suggestDependencies', async () => {
       const editor = vscode.window.activeTextEditor;
-      if (editor && editor.document.languageId === 'proto') {
-        // This will be called with actual unresolved imports from diagnostics
-        vscode.window.showInformationMessage(
-          'Dependency suggestions are shown automatically when unresolved imports are detected.'
+      if (!editor || editor.document.languageId !== 'proto') {
+        vscode.window.showWarningMessage('Open a .proto file to suggest dependencies.');
+        return;
+      }
+      const { uri } = editor.document;
+      cancelDependencySuggestion(uri.toString());
+      try {
+        const imports = await client.sendRequest<{ importPath: string; isResolved: boolean }[]>(
+          REQUEST_METHODS.LIST_IMPORTS,
+          { uri: uri.toString() }
         );
+        const unresolved = imports.filter(item => !item.isResolved).map(item => item.importPath);
+        await dependencySuggestionProvider.suggestDependencies(unresolved, uri, 'manual');
+      } catch (error) {
+        vscode.window.showErrorMessage(`Failed to suggest dependencies: ${String(error)}`);
       }
     })
   );
@@ -428,7 +459,7 @@ export async function activate(context: vscode.ExtensionContext) {
   // Run auto-detection on first proto file opened (delayed to avoid startup noise)
   const config = vscode.workspace.getConfiguration('protobuf');
   const autoDetectionPrompted = config.get<boolean>('autoDetection.prompted', false);
-  if (!autoDetectionPrompted) {
+  if (!autoDetectionPrompted && config.get<boolean>('autoDetection.enabled', true)) {
     // Delay auto-detection to avoid impacting startup performance
     const autoDetectionTimer = setTimeout(() => {
       void autoDetector
@@ -441,17 +472,13 @@ export async function activate(context: vscode.ExtensionContext) {
   // Initialize codegen manager
   codegenManager = new CodegenManager(outputChannel);
   context.subscriptions.push(
-    vscode.commands.registerCommand('protobuf.generateCode', (uri?: vscode.Uri) => {
-      codegenManager.generateCode(uri);
-    })
+    vscode.commands.registerCommand('protobuf.generateCode', (uri?: vscode.Uri) => codegenManager.generateCode(uri))
   );
 
   // Initialize schema diff manager
   schemaDiffManager = new SchemaDiffManager(outputChannel);
   context.subscriptions.push(
-    vscode.commands.registerCommand('protobuf.diffSchema', (uri?: vscode.Uri) => {
-      schemaDiffManager.diffSchema(uri);
-    })
+    vscode.commands.registerCommand('protobuf.diffSchema', (uri?: vscode.Uri) => schemaDiffManager.diffSchema(uri))
   );
 
   context.subscriptions.push(
@@ -487,16 +514,14 @@ export async function activate(context: vscode.ExtensionContext) {
   // Initialize registry manager
   registryManager = new RegistryManager(outputChannel);
   context.subscriptions.push(
-    vscode.commands.registerCommand('protobuf.addBufDependency', () => {
-      registryManager.addDependency();
-    })
+    vscode.commands.registerCommand('protobuf.addBufDependency', () => registryManager.addDependency())
   );
 
   // Register Binary Decoder Provider (gated by protobuf.binaryInspector.enabled inside the provider)
   context.subscriptions.push(BinaryDecoderProvider.register(context, outputChannel));
 
   // Register Protobuf Sidebar
-  registerProtobufSidebar(context, betaFeaturesEnabled);
+  const sidebar = registerProtobufSidebar(context, betaFeaturesEnabled);
   outputChannel.appendLine('Protobuf sidebar registered');
 
   // Register quick add dependency command (used by code actions)
@@ -509,51 +534,15 @@ export async function activate(context: vscode.ExtensionContext) {
           return;
         }
 
-        const editor = vscode.window.activeTextEditor;
-        const workspaceFolders = vscode.workspace.workspaceFolders;
-        if (!workspaceFolders) {
-          vscode.window.showErrorMessage('No workspace open');
+        const project = await chooseBufProject(vscode.window.activeTextEditor?.document.uri);
+        if (!project) {
           return;
         }
 
-        // Find buf.yaml (or buf.yml) starting from document directory
-        const documentDir = editor ? path.dirname(editor.document.uri.fsPath) : workspaceFolders[0]!.uri.fsPath;
-        let searchDir = documentDir;
-        let bufYamlPath: string | null = null;
-
-        // Search up the directory tree for buf.yaml or buf.yml
-        while (searchDir !== path.dirname(searchDir)) {
-          const yamlCandidate = path.join(searchDir, 'buf.yaml');
-          const ymlCandidate = path.join(searchDir, 'buf.yml');
-
-          if (await fileExists(yamlCandidate)) {
-            bufYamlPath = yamlCandidate;
-            break;
-          }
-          if (await fileExists(ymlCandidate)) {
-            bufYamlPath = ymlCandidate;
-            break;
-          }
-          searchDir = path.dirname(searchDir);
-        }
-
-        if (!bufYamlPath) {
-          // Determine best location for new buf.yaml - prefer directory closest to document
-          // that contains proto files or is a reasonable project root
-          let createDir = documentDir;
-
-          // If there's a buf.work.yaml nearby, find the appropriate module directory
-          let workSearchDir = documentDir;
-          while (workSearchDir !== path.dirname(workSearchDir)) {
-            if (await fileExists(path.join(workSearchDir, 'buf.work.yaml'))) {
-              // Found a buf workspace - suggest creating buf.yaml in the document's module directory
-              // which is typically one level below the workspace
-              createDir = documentDir;
-              break;
-            }
-            workSearchDir = path.dirname(workSearchDir);
-          }
-
+        const { directory: createDir, root } = project;
+        const existing = await findBufConfig(createDir, root);
+        let directory = existing ? path.dirname(existing) : createDir;
+        if (!existing) {
           const create = await vscode.window.showInformationMessage(
             `buf.yaml not found. Create one at '${createDir}' with dependency '${moduleName}'?`,
             'Create',
@@ -561,9 +550,7 @@ export async function activate(context: vscode.ExtensionContext) {
             'Cancel'
           );
 
-          if (create === 'Create') {
-            bufYamlPath = path.join(createDir, 'buf.yaml');
-          } else if (create === 'Choose Location') {
+          if (create === 'Choose Location') {
             const selected = await vscode.window.showOpenDialog({
               canSelectFiles: false,
               canSelectFolders: true,
@@ -571,122 +558,35 @@ export async function activate(context: vscode.ExtensionContext) {
               defaultUri: vscode.Uri.file(createDir),
               title: 'Select folder for buf.yaml',
             });
-            if (selected && selected[0]) {
-              bufYamlPath = path.join(selected[0].fsPath, 'buf.yaml');
-            } else {
+            if (!selected?.[0]) {
               return;
             }
-          } else {
+            directory = selected[0].fsPath;
+          } else if (create !== 'Create') {
             return;
           }
-
-          const content = `version: v2
-deps:
-  - ${JSON.stringify(moduleName)}
-lint:
-  use:
-    - STANDARD
-breaking:
-  use:
-    - FILE
-`;
-          await writeFile(bufYamlPath, content);
-          outputChannel.appendLine(`Created ${bufYamlPath} with dependency ${moduleName}`);
-        } else {
-          // Add dependency to existing buf.yaml
-          let content = await readFile(bufYamlPath);
-
-          const updatedContent = addBufDependencies(content, [moduleName]);
-          if (updatedContent === content) {
-            vscode.window.showInformationMessage(`Dependency '${moduleName}' already exists in buf.yaml`);
-            return;
-          }
-
-          content = updatedContent;
-
-          await writeFile(bufYamlPath, content);
-          outputChannel.appendLine(`Added ${moduleName} to ${bufYamlPath}`);
         }
-
-        // Run buf dep update with auto-fix for editions issues
-        const config = vscode.workspace.getConfiguration('protobuf');
-        const bufPath = config.get<string>('buf.path') || config.get<string>('externalLinter.bufPath') || 'buf';
-        const bufYamlDir = path.dirname(bufYamlPath);
-
-        const { spawn } = await import('child_process');
-
-        await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: `Adding dependency ${moduleName}...`,
-            cancellable: false,
-          },
-          async () => {
-            const runBufDepUpdateWithAutoFix = async (retryCount: number = 0): Promise<void> => {
-              const maxRetries = 3;
-
-              return new Promise<void>((resolve, reject) => {
-                outputChannel.appendLine(`Running: ${bufPath} dep update`);
-                // Don't use shell: true as it breaks paths with spaces
-                const proc = spawn(bufPath, ['dep', 'update'], { cwd: bufYamlDir });
-
-                let stderrOutput = '';
-
-                proc.stdout?.on('data', d => outputChannel.append(d.toString()));
-                proc.stderr?.on('data', d => {
-                  const str = d.toString();
-                  stderrOutput += str;
-                  outputChannel.append(str);
-                });
-
-                proc.on('close', async code => {
-                  if (code === 0) {
-                    outputChannel.appendLine('buf dep update completed');
-                    resolve();
-                  } else {
-                    // Check if the error is about 'optional' or 'required' labels in editions
-                    const editionsErrors = parseEditionsErrors(stderrOutput, bufYamlDir);
-
-                    if (editionsErrors.length > 0 && retryCount < maxRetries) {
-                      outputChannel.appendLine(
-                        `\nDetected ${editionsErrors.length} editions compatibility issue(s). Auto-fixing...`
-                      );
-
-                      try {
-                        await fixEditionsErrors(editionsErrors, outputChannel);
-                        outputChannel.appendLine('Auto-fix applied. Retrying buf dep update...\n');
-
-                        // Retry after fixing
-                        await runBufDepUpdateWithAutoFix(retryCount + 1);
-                        resolve();
-                      } catch (fixErr) {
-                        const msg = fixErr instanceof Error ? fixErr.message : String(fixErr);
-                        outputChannel.appendLine(`Auto-fix failed: ${msg}`);
-                        reject(new Error(`buf dep update failed with code ${code}`));
-                      }
-                    } else {
-                      reject(new Error(`buf dep update failed with code ${code}`));
-                    }
-                  }
-                });
-
-                proc.on('error', err => {
-                  outputChannel.appendLine(`buf dep update error: ${err.message}`);
-                  reject(err);
-                });
-              });
-            };
-
-            try {
-              await runBufDepUpdateWithAutoFix();
-              vscode.window.showInformationMessage(`Added dependency '${moduleName}' and updated buf.lock`);
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err);
-              outputChannel.appendLine(`Error: ${msg}`);
-              vscode.window.showErrorMessage(`Failed to run 'buf dep update'. Check output for details.`);
-            }
+        try {
+          const { file, changed } = await writeBufDependencies(directory, [moduleName], !existing);
+          if (!changed) {
+            vscode.window.showInformationMessage('Dependency already present in ' + path.basename(file));
+            return;
           }
-        );
+          outputChannel.appendLine('Added ' + moduleName + ' to ' + file);
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: 'Adding dependency ' + moduleName,
+              cancellable: false,
+            },
+            () => runBufCommand(directory, ['dep', 'update'], outputChannel, { fixEditions: true })
+          );
+          vscode.window.showInformationMessage('Added dependency ' + moduleName + ' and updated buf.lock');
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          outputChannel.appendLine(message);
+          vscode.window.showErrorMessage('Failed to update Buf dependencies. ' + message);
+        }
       }
     )
   );
@@ -708,31 +608,13 @@ breaking:
         return;
       }
 
-      // Try to find buf.yaml in the file's directory hierarchy
-      let currentDir = path.dirname(editor.document.uri.fsPath);
-      let bufYamlDir: string | null = null;
-
-      let bufYamlPath: string | undefined;
-      while (isPathWithin(workspaceFolder.uri.fsPath, currentDir)) {
-        for (const name of ['buf.yaml', 'buf.yml']) {
-          const candidate = path.join(currentDir, name);
-          if (await fileExists(candidate)) {
-            bufYamlPath = candidate;
-            bufYamlDir = currentDir;
-            break;
-          }
-        }
-        if (bufYamlPath || currentDir === path.dirname(currentDir)) {
-          break;
-        }
-        currentDir = path.dirname(currentDir);
-      }
-
-      if (!bufYamlDir || !bufYamlPath) {
+      const bufYamlPath = await findBufConfig(path.dirname(editor.document.uri.fsPath), workspaceFolder.uri.fsPath);
+      if (!bufYamlPath) {
         vscode.window.showWarningMessage('No buf.yaml found in the file hierarchy. Create a buf.yaml first.');
         return;
       }
 
+      const bufYamlDir = path.dirname(bufYamlPath);
       // Parse buf.yaml to get dependencies
       let deps: string[];
       try {
@@ -751,11 +633,8 @@ breaking:
 
       const outputDir = '.buf-deps';
       const config = vscode.workspace.getConfiguration('protobuf', editor.document.uri);
-      const configuredBuf = config.get<string>('buf.path') || config.get<string>('externalLinter.bufPath') || 'buf';
-      const executable = configuredBuf
-        .replace(/\$\{workspaceFolder\}/g, workspaceFolder.uri.fsPath)
-        .replace(/\$\{env(?::|\.)([^}]+)\}/g, (_match, name: string) => process.env[name] || '');
       try {
+        const executable = configuredBufPath(editor.document.uri);
         const directory = bufYamlDir;
         await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: 'Exporting Buf dependencies' },
@@ -775,7 +654,7 @@ breaking:
       // Check if path is already configured (with or without ${workspaceFolder} variable)
       const isAlreadyConfigured = currentIncludes.some(includePath => {
         // Expand ${workspaceFolder} variable if present
-        const expandedPath = includePath.replace(/\$\{workspaceFolder\}/g, workspaceFolderPath);
+        const expandedPath = expandWorkspaceVariables(includePath, workspaceFolderPath);
         return expandedPath === absoluteOutputPath;
       });
 
@@ -785,7 +664,7 @@ breaking:
         );
       } else {
         // Use ${workspaceFolder} variable in suggested path if possible for better portability
-        const suggestedPath = isPathWithin(workspaceFolderPath, absoluteOutputPath)
+        const suggestedPath = isInsideRoot(workspaceFolderPath, absoluteOutputPath)
           ? '${workspaceFolder}' + absoluteOutputPath.slice(workspaceFolderPath.length)
           : absoluteOutputPath;
 
@@ -803,7 +682,7 @@ breaking:
 
               // Check if path already exists (in case settings changed since initial check)
               const alreadyExists = latestIncludes.some(includePath => {
-                const expandedPath = includePath.replace(/\$\{workspaceFolder\}/g, workspaceFolderPath);
+                const expandedPath = expandWorkspaceVariables(includePath, workspaceFolderPath);
                 return expandedPath === absoluteOutputPath;
               });
 
@@ -865,8 +744,24 @@ breaking:
     },
     middleware: {
       workspace: {
+        // Only VS Code knows whether "buf" came from the manifest or was
+        // explicitly selected. Pass the same setting used by client commands.
+        configuration: async (params, token, next) => {
+          const values = await next(params, token);
+          if (!Array.isArray(values)) {
+            return values;
+          }
+          return values.map((value, index) => {
+            const item = params.items[index];
+            if (item?.section !== 'protobuf' || value?.buf?.path !== 'buf') {
+              return value;
+            }
+            const executable = bufPathSetting(item.scopeUri ? vscode.Uri.parse(item.scopeUri) : undefined);
+            return { ...value, buf: { ...value.buf, path: executable } };
+          });
+        },
         didChangeWatchedFile: async (event, next) => {
-          if (shouldForwardWorkspaceFileEvent(event.uri)) {
+          if (protoFileWatcher.accepts(vscode.Uri.parse(event.uri))) {
             await next(event);
           }
         },
@@ -932,11 +827,22 @@ breaking:
     clientOptions
   );
 
-  // Enable verbose tracing to capture definition crashes
-  client.setTrace(Trace.Verbose);
+  let verboseLogging = false;
+  const updateTrace = async () => {
+    verboseLogging = vscode.workspace.getConfiguration('protobuf').get<boolean>('debug.verboseLogging', false);
+    try {
+      await client.setTrace(verboseLogging ? Trace.Verbose : Trace.Off);
+    } catch (error) {
+      outputChannel.appendLine(`Failed to update language client tracing: ${String(error)}`);
+    }
+  };
 
   client.onDidChangeState(e => {
     outputChannel.appendLine(`Client state changed: ${e.oldState} -> ${e.newState}`);
+  });
+
+  client.onNotification(SERVICE_COUNTS_NOTIFICATION, ({ counts }: { counts: [string, number][] }) => {
+    sidebar.setServiceCounts(counts);
   });
 
   client.onNotification('window/logMessage', (msg: { type: number; message: string }) => {
@@ -952,6 +858,9 @@ breaking:
   });
 
   client.onNotification('$/logTrace', (params: { message?: string; verbose?: string }) => {
+    if (!verboseLogging) {
+      return;
+    }
     const msg = params.verbose || params.message || '(trace message without content)';
     outputChannel.appendLine(`server trace: ${msg}`);
   });
@@ -960,12 +869,23 @@ breaking:
   try {
     await client.start();
     outputChannel.appendLine('Language server started successfully');
+    // The language client resets tracing at startup and on every configuration
+    // or log-level event. Apply the extension preference after its listeners.
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration(updateTrace),
+      outputChannel.onDidChangeLogLevel(updateTrace)
+    );
+    await updateTrace();
 
     // Initialize Tree-sitter parser (if enabled)
     try {
       const wasmPath = path.join(context.extensionPath, 'dist', 'tree-sitter', 'tree-sitter-proto.wasm');
-      // Send initialization request to server
-      await client.sendRequest('protobuf/initTreeSitter', { wasmPath });
+      const result = await client.sendRequest<{ success: boolean; error?: string }>('protobuf/initTreeSitter', {
+        wasmPath,
+      });
+      if (!result?.success) {
+        throw new Error(result?.error || 'The server did not confirm parser initialization.');
+      }
       outputChannel.appendLine('Tree-sitter parser initialized');
     } catch (err) {
       outputChannel.appendLine(
@@ -1015,33 +935,37 @@ breaking:
           }
         }
 
-        // Suggest dependencies if we found unresolved imports that look like BSR modules
+        // A later diagnostics update supersedes even a previously scheduled prompt.
+        const key = uri.toString();
+        cancelDependencySuggestion(key);
         if (unresolvedImports.length > 0) {
-          // Debounce to avoid multiple prompts
-          const key = uri.toString();
-          if (!dependencySuggestionDebounce.has(key)) {
-            const timer = setTimeout(async () => {
-              dependencySuggestionDebounce.delete(key);
-              try {
-                await dependencySuggestionProvider.suggestDependencies(unresolvedImports, uri);
-              } catch (error) {
-                outputChannel.appendLine(`Dependency suggestion failed: ${String(error)}`);
-              }
-            }, 1000);
-            dependencySuggestionDebounce.set(key, timer);
-          }
+          const timer = setTimeout(async () => {
+            dependencySuggestionDebounce.delete(key);
+            try {
+              await dependencySuggestionProvider.suggestDependencies(unresolvedImports, uri);
+            } catch (error) {
+              outputChannel.appendLine(`Dependency suggestion failed: ${String(error)}`);
+            }
+          }, 1000);
+          dependencySuggestionDebounce.set(key, timer);
         }
       }
     })
   );
 
   // Register code generation on save handler
+  const savedVersions = new WeakMap<vscode.TextDocument, object>();
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument(async document => {
       if (document.languageId !== 'proto') {
         return;
       }
 
+      const version = document.version;
+      const save = {};
+      savedVersions.set(document, save);
+      const isCurrent = () =>
+        !document.isClosed && document.version === version && savedVersions.get(document) === save;
       const config = vscode.workspace.getConfiguration('protobuf', document.uri);
       const generateOnSave = config.get<boolean>('codegen.generateOnSave', false);
       const legacyCompileOnSave = config.get<boolean>('protoc.compileOnSave', false);
@@ -1053,33 +977,41 @@ breaking:
       const tool = config.get<string>('codegen.tool', 'buf');
 
       if (tool === 'buf' && generateOnSave) {
-        await runBufGenerate(document.uri, outputChannel);
+        try {
+          await runBufGenerate(document.uri, outputChannel, isCurrent);
+        } catch (error) {
+          if (isCurrent()) {
+            outputChannel.appendLine(
+              'buf generate failed. ' + (error instanceof Error ? error.message : String(error))
+            );
+            outputChannel.show(true);
+          }
+        }
       } else if (tool === 'protoc' || legacyCompileOnSave) {
         // Use existing protoc compilation via language server
         try {
           const result = (await client.sendRequest('protobuf/compileFile', { uri: document.uri.toString() })) as {
             success: boolean;
             stderr?: string;
-            errors?: Array<{ file: string; line: number; column: number; message: string }>;
+            errors?: Array<{
+              file: string;
+              line: number;
+              column: number;
+              message: string;
+              severity: 'error' | 'warning';
+            }>;
           };
 
-          if (!result.success) {
-            // Build detailed error message
-            let errorDetail = '';
-            if (result.errors && result.errors.length > 0) {
-              errorDetail = result.errors
-                .map(e => (e.file ? `${e.file}:${e.line}:${e.column}: ${e.message}` : e.message))
-                .join('\n');
-            } else if (result.stderr) {
-              errorDetail = result.stderr.trim();
-            }
-
+          if (!result.success && isCurrent()) {
+            const errorDetail = formatErrorsForDisplay(result);
             outputChannel.appendLine(`Protoc compilation failed: ${errorDetail || 'Unknown error'}`);
             outputChannel.show(true);
           }
         } catch (err) {
-          outputChannel.appendLine(`Protoc compilation failed: ${err}`);
-          outputChannel.show(true);
+          if (isCurrent()) {
+            outputChannel.appendLine(`Protoc compilation failed: ${err}`);
+            outputChannel.show(true);
+          }
         }
       }
     })
@@ -1091,191 +1023,36 @@ breaking:
 /**
  * Run buf generate for a proto file
  */
-async function runBufGenerate(uri: vscode.Uri, outputChannel: vscode.OutputChannel): Promise<void> {
-  // Find buf.yaml in the file's directory hierarchy
-  let currentDir = path.dirname(uri.fsPath);
-  let bufYamlDir: string | null = null;
-
-  const workspaceFolder = vscode.workspace.getWorkspaceFolder(uri);
-  while (!workspaceFolder || isPathWithin(workspaceFolder.uri.fsPath, currentDir)) {
-    if ((await fileExists(path.join(currentDir, 'buf.yaml'))) || (await fileExists(path.join(currentDir, 'buf.yml')))) {
-      bufYamlDir = currentDir;
-      break;
-    }
-    if (currentDir === path.dirname(currentDir)) {
-      break;
-    }
-    currentDir = path.dirname(currentDir);
-  }
-
-  if (!bufYamlDir) {
+async function runBufGenerate(
+  uri: vscode.Uri,
+  outputChannel: vscode.OutputChannel,
+  isCurrent: () => boolean
+): Promise<void> {
+  const root = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath;
+  const bufConfig = await findBufConfig(path.dirname(uri.fsPath), root);
+  if (!bufConfig) {
     outputChannel.appendLine('No buf.yaml found, skipping buf generate');
     return;
   }
 
-  // Check if buf.gen.yaml exists
-  const bufGenPath = path.join(bufYamlDir, 'buf.gen.yaml');
-  if (!(await fileExists(bufGenPath)) && !(await fileExists(path.join(bufYamlDir, 'buf.gen.yml')))) {
-    outputChannel.appendLine('No buf.gen.yaml found, skipping buf generate');
+  const bufYamlDir = path.dirname(bufConfig);
+  const args = ['generate'];
+  if (path.basename(bufConfig) === 'buf.yml') {
+    args.push('--config', 'buf.yml');
+  }
+  if (!(await fileExists(path.join(bufYamlDir, 'buf.gen.yaml')))) {
+    if (!(await fileExists(path.join(bufYamlDir, 'buf.gen.yml')))) {
+      outputChannel.appendLine('No buf.gen.yaml found, skipping buf generate');
+      return;
+    }
+    args.push('--template', 'buf.gen.yml');
+  }
+  if (!isCurrent()) {
     return;
   }
-
-  const config = vscode.workspace.getConfiguration('protobuf', uri);
-  const bufPath = config
-    .get<string>('buf.path', 'buf')
-    .replace(/\$\{workspaceFolder\}/g, workspaceFolder?.uri.fsPath || bufYamlDir)
-    .replace(/\$\{env(?::|\.)([^}]+)\}/g, (_match, name: string) => process.env[name] || '');
-
-  outputChannel.appendLine(`Running buf generate in ${bufYamlDir}...`);
-
-  const { spawn } = await import('child_process');
-
-  return new Promise(resolve => {
-    const proc = spawn(bufPath, ['generate'], {
-      cwd: bufYamlDir,
-      shell: false,
-    });
-
-    let _stdout = '';
-    let stderr = '';
-
-    proc.stdout?.on('data', (data: Buffer) => {
-      _stdout += data.toString('utf8');
-    });
-
-    proc.stderr?.on('data', (data: Buffer) => {
-      stderr += data.toString('utf8');
-    });
-
-    proc.on('close', (code: number | null) => {
-      if (code === 0) {
-        outputChannel.appendLine('buf generate completed successfully');
-      } else {
-        outputChannel.appendLine(`buf generate failed with code ${code}`);
-        if (stderr) {
-          outputChannel.appendLine(stderr);
-        }
-      }
-      resolve();
-    });
-
-    proc.on('error', (err: Error) => {
-      outputChannel.appendLine(`buf generate error: ${err.message}`);
-      resolve();
-    });
-  });
-}
-
-/**
- * Parse buf output for editions-related errors (optional/required labels)
- */
-function parseEditionsErrors(
-  stderr: string,
-  cwd: string
-): Array<{ filePath: string; line: number; fieldName: string; label: 'optional' | 'required' }> {
-  const errors: Array<{ filePath: string; line: number; fieldName: string; label: 'optional' | 'required' }> = [];
-
-  // Pattern: file.proto:43:9:field package.Message.field_name: label 'optional' is not allowed in editions
-  const regex =
-    /^([^:]+):(\d+):\d+:field\s+[\w.]+\.(\w+):\s+label\s+'(optional|required)'\s+is\s+not\s+allowed\s+in\s+editions/gm;
-
-  let match;
-  while ((match = regex.exec(stderr)) !== null) {
-    const [, filePath, lineStr, fieldName, label] = match;
-    const fullPath = path.isAbsolute(filePath!) ? filePath! : path.join(cwd, filePath!);
-    errors.push({
-      filePath: fullPath,
-      line: parseInt(lineStr!, 10),
-      fieldName: fieldName!,
-      label: label as 'optional' | 'required',
-    });
-  }
-
-  return errors;
-}
-
-/**
- * Fix editions errors by converting optional/required to features.field_presence
- */
-async function fixEditionsErrors(
-  errors: Array<{ filePath: string; line: number; fieldName: string; label: 'optional' | 'required' }>,
-  outputChannel: vscode.OutputChannel
-): Promise<void> {
-  // Group errors by file
-  const errorsByFile = new Map<string, Array<{ line: number; fieldName: string; label: 'optional' | 'required' }>>();
-
-  for (const error of errors) {
-    const existing = errorsByFile.get(error.filePath) || [];
-    existing.push({ line: error.line, fieldName: error.fieldName, label: error.label });
-    errorsByFile.set(error.filePath, existing);
-  }
-
-  for (const [filePath, fileErrors] of errorsByFile) {
-    try {
-      // Check if file exists
-      if (!(await fileExists(filePath))) {
-        outputChannel.appendLine(`  ERROR: File not found: ${filePath}`);
-        throw new Error(`File not found: ${filePath}`);
-      }
-
-      let content = await readFile(filePath);
-      const originalContent = content;
-      const lines = content.split('\n');
-      outputChannel.appendLine(`  Reading ${filePath} (${lines.length} lines)`);
-
-      // Sort errors by line number in descending order to avoid index shifts
-      fileErrors.sort((a, b) => b.line - a.line);
-
-      let fixCount = 0;
-      for (const error of fileErrors) {
-        const lineIndex = error.line - 1;
-        if (lineIndex >= 0 && lineIndex < lines.length) {
-          const line = lines[lineIndex]!;
-          outputChannel.appendLine(`  Line ${error.line}: "${line.substring(0, 60)}..."`);
-
-          // Match: optional/required Type name = N; or optional/required Type name = N [options];
-          const fieldMatch = line.match(/^(\s*)(optional|required)\s+(\S+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;/);
-          if (fieldMatch) {
-            const [, indent, , type, name, number, existingOptions] = fieldMatch;
-            const presenceValue = error.label === 'optional' ? 'EXPLICIT' : 'LEGACY_REQUIRED';
-
-            let newLine: string;
-            if (existingOptions) {
-              // Append to existing options
-              const optionsContent = existingOptions.slice(1, -1).trim();
-              newLine = `${indent!}${type!} ${name!} = ${number!} [${optionsContent}, features.field_presence = ${presenceValue}];`;
-            } else {
-              newLine = `${indent!}${type!} ${name!} = ${number!} [features.field_presence = ${presenceValue}];`;
-            }
-
-            lines[lineIndex] = newLine;
-            fixCount++;
-            outputChannel.appendLine(
-              `  Fixed: ${filePath}:${error.line} - converted '${error.label}' to features.field_presence = ${presenceValue}`
-            );
-          } else {
-            outputChannel.appendLine(
-              `  WARNING: Line ${error.line} did not match expected pattern: "${line.substring(0, 80)}"`
-            );
-          }
-        }
-      }
-
-      if (fixCount > 0) {
-        content = lines.join('\n');
-        if (content !== originalContent) {
-          await writeFile(filePath, content);
-          outputChannel.appendLine(`  Saved: ${filePath} (${fixCount} fixes applied)`);
-        } else {
-          outputChannel.appendLine(`  WARNING: No changes detected in ${filePath}`);
-        }
-      } else {
-        outputChannel.appendLine(`  WARNING: No fixes applied to ${filePath}`);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Failed to fix ${filePath}: ${msg}`);
-    }
+  await runBufCommand(bufYamlDir, args, outputChannel, { resource: uri });
+  if (isCurrent()) {
+    outputChannel.appendLine('buf generate completed successfully');
   }
 }
 

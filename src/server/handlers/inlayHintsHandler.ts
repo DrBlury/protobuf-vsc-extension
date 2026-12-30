@@ -49,6 +49,12 @@ export function handleInlayHints(
   // Get lines for position calculations
   const lines = content.split('\n');
 
-  // Get hints
-  return provider.getInlayHints(parseResult, lines);
+  // LSP ranges exclude the end position. Returning out-of-range hints can
+  // duplicate them when an editor requests adjacent visible regions.
+  const start = document.offsetAt(params.range.start);
+  const end = document.offsetAt(params.range.end);
+  return provider.getInlayHints(parseResult, lines).filter(hint => {
+    const offset = document.offsetAt(hint.position);
+    return offset >= start && offset < end;
+  });
 }

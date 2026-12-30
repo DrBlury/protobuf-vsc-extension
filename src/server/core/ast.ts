@@ -2,6 +2,8 @@
  * Abstract Syntax Tree types for Protocol Buffers
  */
 
+import type { OptionReference } from './optionReferences';
+
 export interface Position {
   line: number;
   character: number;
@@ -10,6 +12,11 @@ export interface Position {
 export interface Range {
   start: Position;
   end: Position;
+}
+
+/** Only non-contiguous type names need explicit spans for the identifiers around dots. */
+export interface TypeNameRange extends Range {
+  identifiers?: Range[];
 }
 
 export interface Location {
@@ -41,6 +48,7 @@ export interface ProtoFile extends ProtoNode {
   services: ServiceDefinition[];
   extends: ExtendDefinition[];
   syntaxErrors?: SyntaxError[];
+  optionReferences?: OptionReference[];
 }
 
 export interface SyntaxStatement extends ProtoNode {
@@ -91,7 +99,7 @@ export interface FieldDefinition extends ProtoNode {
   type: 'field';
   modifier?: 'optional' | 'required' | 'repeated';
   fieldType: string;
-  fieldTypeRange: Range;
+  fieldTypeRange: TypeNameRange;
   name: string;
   nameRange: Range;
   number: number;
@@ -102,7 +110,7 @@ export interface MapFieldDefinition extends ProtoNode {
   type: 'map';
   keyType: string;
   valueType: string;
-  valueTypeRange: Range;
+  valueTypeRange: TypeNameRange;
   name: string;
   nameRange: Range;
   number: number;
@@ -128,6 +136,19 @@ export interface GroupFieldDefinition extends ProtoNode {
   groups: GroupFieldDefinition[];
   /** Extensions declared in this scope */
   extends?: ExtendDefinition[];
+}
+
+export type MessageType = MessageDefinition | GroupFieldDefinition;
+
+/** A proto2 group declares a message type in the surrounding lexical scope,
+ * including when the group field belongs to an extend block. */
+export function messageTypesIn(scope: ProtoFile | MessageType): MessageType[] {
+  const messages = scope.type === 'file' ? scope.messages : scope.nestedMessages;
+  const groups = scope.type === 'file' ? undefined : scope.groups;
+  if (!groups?.length && !scope.extends?.length) {
+    return messages;
+  }
+  return [...messages, ...(groups ?? []), ...(scope.extends ?? []).flatMap(extension => extension.groups)];
 }
 
 export interface FieldOption extends ProtoNode {
@@ -174,10 +195,10 @@ export interface RpcDefinition extends ProtoNode {
   name: string;
   nameRange: Range;
   requestType: string;
-  requestTypeRange: Range;
+  requestTypeRange: TypeNameRange;
   requestStreaming: boolean;
   responseType: string;
-  responseTypeRange: Range;
+  responseTypeRange: TypeNameRange;
   responseStreaming: boolean;
   options: OptionStatement[];
   // Legacy field names for backward compatibility
@@ -192,7 +213,7 @@ export interface RpcDefinition extends ProtoNode {
 export interface ExtendDefinition extends ProtoNode {
   type: 'extend';
   extendType: string;
-  extendTypeRange: Range;
+  extendTypeRange: TypeNameRange;
   fields: FieldDefinition[];
   groups: GroupFieldDefinition[];
   // Legacy field names for backward compatibility
@@ -223,6 +244,9 @@ export interface SymbolInfo {
   kind: SymbolKind;
   location: Location;
   containerName?: string;
+  fieldType?: string;
+  isExtension?: boolean;
+  deprecated?: boolean;
 }
 
 export enum SymbolKind {

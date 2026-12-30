@@ -94,6 +94,19 @@ describe('RenameHandler', () => {
       expect(renameProvider.rename).not.toHaveBeenCalled();
     });
 
+    it('returns the reason for rejecting a conflicting rename to the editor', () => {
+      const uri = 'file:///test.proto';
+      documents.get.mockReturnValue(TextDocument.create(uri, 'proto', 1, 'message A {} message B {}'));
+      renameProvider.rename.mockReturnValue({ changes: new Map(), reason: 'B already exists' });
+      expect(() =>
+        handleRename(
+          { textDocument: { uri }, position: { line: 0, character: 8 }, newName: 'B' },
+          documents,
+          renameProvider
+        )
+      ).toThrow('B already exists');
+    });
+
     it('should return null when changes are empty', () => {
       const content = 'syntax = "proto3";';
       const uri = 'file:///test.proto';

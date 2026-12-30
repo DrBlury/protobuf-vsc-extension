@@ -290,6 +290,7 @@ message LocalUser {
 
     const content2 = `syntax = "proto3";
 package test;
+import "shared.proto";
 
 message ExternalUser {
   Shared shared = 1;
@@ -309,8 +310,37 @@ message ExternalUser {
     // Find the lens for Shared message
     const sharedLens = lenses.find(l => l.range.start.line === 3);
     expect(sharedLens).toBeDefined();
-    expect(sharedLens?.command?.title).toContain('external');
-    expect(sharedLens?.command?.title).toContain('internal');
+    expect(sharedLens?.command?.title).toContain('2 references (1 external, 1 internal)');
+  });
+
+  it('counts references by resolved declaration and includes maps and oneof members in field counts', () => {
+    const uri = 'file:///shared.proto';
+    const file = parser.parse(
+      `syntax = "proto3";
+package demo;
+message Shared {
+  enum State { UNKNOWN = 0; }
+  map<string, State> entries = 1;
+  oneof choice { State state = 2; string description = 3; }
+}
+message Holder { Shared item = 1; }`,
+      uri
+    );
+    analyzer.updateFile(uri, file);
+    const other = 'file:///unrelated.proto';
+    analyzer.updateFile(
+      other,
+      parser.parse(
+        `syntax = "proto3";
+package unrelated;
+message Shared {}
+message Holder { Shared item = 1; }`,
+        other
+      )
+    );
+    const titles = codeLensProvider.getCodeLenses(uri, file).map(lens => lens.command?.title);
+    expect(titles).toContain('1 reference (0 external, 1 internal) | 3 fields');
+    expect(titles).toContain('2 references (0 external, 2 internal) | 1 value');
   });
 
   describe('protovalidate code lenses', () => {
@@ -700,8 +730,10 @@ message Metadata {
       analyzer.updateFile(uri, file);
 
       const lenses = codeLensProvider.getCodeLenses(uri, file);
-      // Map fields may or may not generate lenses depending on parser support
-      expect(lenses).toBeDefined();
+      expect(lenses.some(lens => lens.command?.title.endsWith('1 field'))).toBe(true);
+      expect(
+        lenses.find(lens => lens.command?.command === 'protobuf.openProtovalidatePlayground')?.command?.arguments?.[0]
+      ).toMatchObject({ fieldName: 'tags', messageName: 'Metadata' });
     });
 
     it('should handle multiple validation rules on same field', () => {
@@ -1039,5 +1071,30 @@ service MyService {
       // Should have lenses for enum, both messages, and service
       expect(lenses.length).toBeGreaterThanOrEqual(4);
     });
+  });
+  it('shows group, extension group and explicit enclosing references without rescanning for each lens', () => {
+    const uri = 'file:///work/groups.proto';
+    const source = `syntax="proto2";
+message Log {
+  optional group Meta = 1 { optional string id = 1; }
+  extensions 10 to max;
+}
+extend Log { optional group Detail = 10 { optional Log.Meta meta = 1; } }
+message Holder { optional Detail detail = 1; }`;
+    const file = parser.parse(source, uri);
+    analyzer.updateFile(uri, file);
+    const resolve = jest.spyOn(analyzer, 'resolveType');
+    const counts = () => codeLensProvider.getCodeLenses(uri, file).map(lens => lens.command?.title);
+    expect(counts()).toEqual([
+      '2 references (0 external, 2 internal) | 1 field',
+      '1 reference (0 external, 1 internal) | 1 field',
+      '0 references (0 external, 0 internal) | 1 field',
+      '1 reference (0 external, 1 internal) | 1 field',
+    ]);
+    resolve.mockClear();
+    counts();
+    expect(resolve).not.toHaveBeenCalled();
+    analyzer.updateFile(uri, parser.parse(source.replace('Log.Meta meta', 'string meta'), uri));
+    expect(counts()[0]).toContain('1 reference (');
   });
 });

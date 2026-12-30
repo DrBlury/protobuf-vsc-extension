@@ -192,6 +192,24 @@ export const LANGUAGE_IDS = {
   TEXTPROTO: 'textproto',
 } as const;
 
+const TEXT_FORMAT_EXTENSIONS = [
+  FILE_EXTENSIONS.TEXTPROTO,
+  FILE_EXTENSIONS.PBTXT,
+  FILE_EXTENSIONS.PROTOTXT,
+  FILE_EXTENSIONS.TXTPB,
+  FILE_EXTENSIONS.TEXTPB,
+  FILE_EXTENSIONS.PB_TXT,
+];
+
+export function isTextProtoUri(uri: string): boolean {
+  const path = uri.split(/[?#]/, 1)[0]!.toLowerCase();
+  return TEXT_FORMAT_EXTENSIONS.some(extension => path.endsWith(extension));
+}
+
+export function isTextProtoDocument(document: { languageId: string; uri: string }): boolean {
+  return document.languageId === LANGUAGE_IDS.TEXTPROTO || isTextProtoUri(document.uri);
+}
+
 /**
  * Common validation messages
  */
@@ -236,6 +254,8 @@ export const ERROR_MESSAGES = {
   ERROR_GETTING_LINT_RULES: 'Error getting lint rules',
   UNKNOWN_ERROR: 'Unknown error',
 } as const;
+
+export const SERVICE_COUNTS_NOTIFICATION = 'protobuf/serviceCounts';
 
 /**
  * Request method names for custom LSP requests

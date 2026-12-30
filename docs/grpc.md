@@ -20,11 +20,12 @@ Find and list all gRPC services in your workspace:
 
 1. Press `Cmd/Ctrl+Shift+P`
 2. Run `Protobuf: List gRPC Services`
-3. Select a service to view details
+3. Select a service to open its declaration and search its RPCs by name, type or streaming pattern.
+4. Choose a method to jump to its declaration. Press Escape to leave the editor at the service.
 
 ### Service Analysis
 
-View detailed information about any gRPC service:
+Run **Protobuf: Show gRPC Service Details** inside a service to inspect its methods. When the cursor is outside a service and the file defines several, choose one from the list.
 
 - **RPC Methods** - All RPC methods in the service
 - **Streaming Types** - Unary, server-streaming, client-streaming, bidirectional
@@ -33,7 +34,7 @@ View detailed information about any gRPC service:
 
 ### Code Generation
 
-Generate client stubs and server templates in multiple languages:
+Generate client previews and server templates in Go, Java, Python or TypeScript. These snippets assume your generated message types and gRPC bindings are available. Add the imports and package aliases used by your project and implement the unfinished methods before using them.
 
 #### Generate Client Stub
 
@@ -77,22 +78,19 @@ type UserServiceClient struct {
 }
 
 func (c *UserServiceClient) GetUser(ctx context.Context, req *GetUserRequest) (*GetUserResponse, error) {
-  // Implementation
+  return nil, status.Error(codes.Unimplemented, "method GetUser not implemented")
 }
 ```
 
 **Server Template:**
 
 ```go
-type UserServiceServer struct {
-  // Add your dependencies here
+type UserServiceServerImpl struct {
+  UnimplementedUserServiceServer
 }
 
-func (s *UserServiceServer) mustEmbedUnimplementedUserServiceServer() {}
-
-func (s *UserServiceServer) GetUser(ctx context.Context, req *GetUserRequest) (*GetUserResponse, error) {
-  // Replace with service logic.
-  return nil, status.Errorf(codes.Unimplemented, "method GetUser not implemented")
+func (s *UserServiceServerImpl) GetUser(ctx context.Context, req *GetUserRequest) (*GetUserResponse, error) {
+  return nil, status.Error(codes.Unimplemented, "method GetUser not implemented")
 }
 ```
 
@@ -102,10 +100,16 @@ func (s *UserServiceServer) GetUser(ctx context.Context, req *GetUserRequest) (*
 
 ```java
 public class UserServiceClient {
-  private final UserServiceGrpc.UserServiceStub stub;
+  private final UserServiceGrpc.UserServiceBlockingStub blockingStub;
+  private final UserServiceGrpc.UserServiceStub asyncStub;
 
-  public GetUserResponse getUser(GetUserRequest request) {
-    // Implementation
+  public UserServiceClient(io.grpc.Channel channel) {
+    blockingStub = UserServiceGrpc.newBlockingStub(channel);
+    asyncStub = UserServiceGrpc.newStub(channel);
+  }
+
+  public GetUserResponse GetUser(GetUserRequest request) {
+    return blockingStub.getUser(request);
   }
 }
 ```
@@ -118,10 +122,7 @@ public class UserServiceImpl extends UserServiceGrpc.UserServiceImplBase {
   public void getUser(
       GetUserRequest request,
       StreamObserver<GetUserResponse> responseObserver) {
-    // Replace with service logic.
-    responseObserver.onError(
-      Status.UNIMPLEMENTED.withDescription("method getUser not implemented").asException()
-    );
+    throw Status.UNIMPLEMENTED.withDescription("method GetUser not implemented").asRuntimeException();
   }
 }
 ```
@@ -136,19 +137,15 @@ class UserServiceClient:
     self.stub = user_service_pb2_grpc.UserServiceStub(channel)
 
   def get_user(self, request):
-    # Implementation
-    pass
+    return self.stub.GetUser(request)
 ```
 
 **Server Template:**
 
 ```python
 class UserServiceServicer(user_service_pb2_grpc.UserServiceServicer):
-  def get_user(self, request, context):
-    # Replace with service logic.
-    context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-    context.set_details('method get_user not implemented')
-    raise NotImplementedError('method get_user not implemented')
+  def GetUser(self, request, context):
+    context.abort(grpc.StatusCode.UNIMPLEMENTED, 'method GetUser not implemented')
 ```
 
 ### TypeScript
@@ -159,8 +156,8 @@ class UserServiceServicer(user_service_pb2_grpc.UserServiceServicer):
 export class UserServiceClient {
   constructor(private client: Client) {}
 
-  getUser(request: GetUserRequest): Promise<GetUserResponse> {
-    // Implementation
+  GetUser(request: GetUserRequest): Promise<GetUserResponse> {
+    throw new Error('method GetUser not implemented');
   }
 }
 ```
@@ -168,17 +165,16 @@ export class UserServiceClient {
 **Server Template:**
 
 ```typescript
-export class UserServiceService implements UserServiceServiceDefinition {
-  getUser(call: ServerUnaryCall<GetUserRequest, GetUserResponse>): Promise<GetUserResponse> {
-    // Replace with service logic.
-    throw new Error('method getUser not implemented');
+export class UserServiceService {
+  GetUser(call: ServerUnaryCall<GetUserRequest, GetUserResponse>, callback: sendUnaryData<GetUserResponse>): void {
+    callback({ code: status.UNIMPLEMENTED, details: 'method GetUser not implemented' });
   }
 }
 ```
 
 ## Streaming Patterns
 
-The extension recognizes and supports all gRPC streaming patterns:
+The method picker shows `stream` beside each streaming type. Go previews use generic gRPC stream interfaces. Java clients use blocking calls for single requests and asynchronous observers for request streams. Python passes request iterators and yields streamed responses. TypeScript clients use async iterables, and server handlers use gRPC call types for each direction.
 
 ### Unary RPC
 

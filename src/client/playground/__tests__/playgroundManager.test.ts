@@ -132,6 +132,32 @@ describe('PlaygroundManager', () => {
       expect(mockWebviewPanel.reveal).toHaveBeenCalledWith(mockVscode.ViewColumn.Two);
     });
 
+    it('loads the new editor when reopening the panel, including before the ready event', async () => {
+      const open = (name: string) => {
+        mockVscode.window.activeTextEditor = createMockTextEditor({
+          languageId: 'proto',
+          uri: 'file:///test/' + name + '.proto',
+        });
+        manager.openPlayground();
+      };
+      mockSpawn.mockImplementation(() => createMockChildProcess('test.Api\n'));
+      open('first');
+      open('second');
+      expect(mockWebviewPanel.webview.postMessage).not.toHaveBeenCalled();
+      await (mockWebviewPanel.webview.onDidReceiveMessage as jest.Mock).mock.calls[0][0]({ command: 'ready' });
+      expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith({
+        command: 'setFile',
+        file: '/test/second.proto',
+      });
+      open('third');
+      await flushPromisesAndTimers();
+      expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith({
+        command: 'setFile',
+        file: '/test/third.proto',
+      });
+      expect(mockSpawn).toHaveBeenCalledTimes(2);
+    });
+
     it('sends the initial file only after the webview is ready', async () => {
       const mockEditor = createMockTextEditor({
         languageId: 'proto',
@@ -221,6 +247,25 @@ describe('PlaygroundManager', () => {
       });
     });
 
+    it('preserves a newer validation error when an older request completes', async () => {
+      let finish!: (value: string) => void;
+      jest.spyOn(manager as unknown as { runGrpcurl(): Promise<string> }, 'runGrpcurl').mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            finish = resolve;
+          })
+      );
+      const data = { address: 'localhost:50051', service: 'test.Service', method: 'Call', jsonBody: '{}' };
+      const first = messageHandler?.({ command: 'runRequestViaReflection', data });
+      await flushPromisesAndTimers();
+      await messageHandler?.({ command: 'runRequestViaReflection', data: { ...data, jsonBody: '{' } });
+      finish('stale result');
+      await first;
+      expect(mockWebviewPanel.webview.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ command: 'responseError' })
+      );
+    });
+
     it('rejects file-indirection and invalid JSON bodies before starting grpcurl', async () => {
       manager.openPlayground();
       const handler = (mockWebviewPanel.webview.onDidReceiveMessage as jest.Mock).mock.calls[0][0];
@@ -268,6 +313,40 @@ describe('PlaygroundManager', () => {
     });
 
     describe('listServices command', () => {
+      it('does not present grpcurl placeholders as callable services', async () => {
+        mockSpawn.mockReturnValueOnce(createMockChildProcess('(No services)\r\n'));
+        await messageHandler?.({ command: 'listServices', file: '/test/messages.proto' });
+        expect(mockWebviewPanel.webview.postMessage).toHaveBeenLastCalledWith({
+          command: 'servicesLoaded',
+          services: [],
+        });
+        mockSpawn.mockReturnValueOnce(
+          createMockChildProcess('grpc.reflection.v1.ServerReflection\r\ngrpc.health.v1.Health\r\ntest.User\r\n')
+        );
+        await messageHandler?.({ command: 'listServicesViaReflection', address: 'localhost:50051' });
+        expect(mockWebviewPanel.webview.postMessage).toHaveBeenLastCalledWith({
+          command: 'servicesLoaded',
+          services: ['grpc.health.v1.Health', 'test.User'],
+        });
+      });
+
+      it('includes the configured source root and protoc paths for schemas with imports', async () => {
+        mockVscode.workspace.getWorkspaceFolder.mockReturnValue({ uri: { fsPath: '/project' } });
+        const settings: Record<string, unknown> = {
+          protoSrcsDir: '${workspaceRoot}/proto',
+          'protoc.options': ['-I', 'third_party', '--proto_path=${workspaceFolder}/vendor'],
+          includes: ['${workspaceRoot}/imports'],
+        };
+        mockVscode.workspace.getConfiguration = jest.fn().mockReturnValue({
+          get: (key: string) => settings[key],
+        });
+        mockSpawn.mockReturnValueOnce(createMockChildProcess('test.Service\n'));
+        await messageHandler?.({ command: 'listServices', file: '/project/proto/pkg/api.proto' });
+        expect(mockSpawn.mock.calls[0][1]).toEqual(
+          expect.arrayContaining(['/project/proto', '/project/third_party', '/project/vendor', '/project/imports'])
+        );
+      });
+
       it('should run grpcurl to list services', async () => {
         const mockProc = createMockChildProcess('mypackage.Service1\nmypackage.Service2', '', 0);
         mockSpawn.mockReturnValue(mockProc);
@@ -359,13 +438,22 @@ describe('PlaygroundManager', () => {
             '-proto',
             '/test/user.proto',
             '-d',
-            '{"id": 1}',
+            '@',
             '-plaintext',
             'localhost:50051',
             'mypackage.UserService/GetUser',
           ]),
           expect.any(Object)
         );
+      });
+
+      it.each(['runRequest', 'runRequestViaReflection'])('streams JSON bodies over stdin for %s', async command => {
+        const proc = createMockChildProcess('{}');
+        mockSpawn.mockReturnValue(proc);
+        await messageHandler?.({ command, data: requestData });
+        expect(proc.stdin.end).toHaveBeenCalledWith(requestData.jsonBody);
+        expect(mockSpawn.mock.calls[0][1]).not.toContain(requestData.jsonBody);
+        expect(mockOutputChannel.appendLine).not.toHaveBeenCalledWith(expect.stringContaining(requestData.jsonBody));
       });
 
       it('should log command to output channel', async () => {

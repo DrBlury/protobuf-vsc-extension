@@ -510,8 +510,6 @@ describe('InlayHintsHandler', () => {
     });
 
     it('should handle nested enums inside messages', () => {
-      // Note: The InlayHintsProvider looks for `message.enums` but the AST has `nestedEnums`
-      // This is a known limitation - nested enums don't get processed for hints
       const content =
         'syntax = "proto3";\nmessage Outer {\n  enum Status {\n    UNKNOWN = 0;\n    ACTIVE = 2000;\n  }\n}';
       const uri = 'file:///test.proto';
@@ -578,8 +576,13 @@ describe('InlayHintsHandler', () => {
       const result = handleInlayHints(params, documents, parser);
       expect(result).toBeDefined();
       expect(Array.isArray(result)).toBe(true);
-      // Currently nested enums aren't processed due to AST type mismatch
-      // The provider looks for `enums` but AST has `nestedEnums`
+      expect(result).toHaveLength(1);
+      expect(result![0]!.label).toBe(' // 0x7D0');
+      const { line, character } = result![0]!.position;
+      expect(handleInlayHints({ ...params, range: createRange(0, 0, line, character) }, documents, parser)).toEqual([]);
+      expect(
+        handleInlayHints({ ...params, range: createRange(line, character, line, character + 1) }, documents, parser)
+      ).toEqual(result);
     });
 
     it('should handle fields without nameRange', () => {

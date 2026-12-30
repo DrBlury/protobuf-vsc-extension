@@ -1,6 +1,6 @@
 # Symbol Search
 
-Workspace symbol search finds messages, enums, services, RPCs, and fields across indexed proto files.
+Workspace symbol search finds messages, enums, services, RPCs, fields, extension fields, and enum values across indexed proto files.
 
 ## Overview
 
@@ -8,7 +8,7 @@ Search supports exact, prefix, substring, and fuzzy matching.
 
 ## How to Use
 
-1. Press `Cmd/Ctrl+T` (or `Cmd/Ctrl+P` then type `@`)
+1. Press `Cmd/Ctrl+T`
 2. Type part of the symbol name
 3. Results appear with relevance ranking
 4. Press `Enter` to navigate to the symbol
@@ -53,7 +53,10 @@ Searches across:
 - All messages in the workspace
 - All enums in the workspace
 - All services in the workspace
-- Nested types (messages within messages)
+- Nested types, oneofs and RPCs
+- Fields and enum values when you enter a search term
+
+Use `author_name` to find a field across messages. Use `library.Book.author_name` to narrow the results to a specific package and message. Extension fields use the scope where the extension is declared.
 
 ## Examples
 
@@ -94,7 +97,7 @@ Results:
 
 ## Tips
 
-1. **Use abbreviations** - Fuzzy matching finds symbols even with typos
+1. **Use abbreviations** - Fuzzy matching accepts skipped characters in order
 2. **Type partial names** - You don't need the full name
 3. **Use camelCase parts** - Search for "UserMsg" to find "UserMessage"
 4. **Check relevance** - Higher-ranked results are more relevant
@@ -150,3 +153,11 @@ When you know the symbol name:
 2. Type the name
 3. Press Enter
 4. Instantly navigate
+
+## Navigate and rename references
+
+Place the cursor on the exact identifier you want to inspect. In `Outer.Inner`, **Go to Definition**, **Find All References**, and **Rename Symbol** distinguish the enclosing message from the nested type.
+
+Rename also follows resolved proto2 enum defaults and custom option names, field paths, aggregate keys and enum values across indexed files. It leaves comments and quoted strings alone. If a proposed type name would redirect an existing reference, the editor explains the conflict and leaves the files unchanged.
+
+Check your import paths and review the edit preview before applying a workspace rename. References in unresolved dependencies and generated client code are outside the schema index.

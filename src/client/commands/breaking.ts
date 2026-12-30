@@ -20,6 +20,10 @@ export function registerBreakingCommands(
       return;
     }
     const document = editor.document;
+    if (document.uri.scheme !== 'file') {
+      vscode.window.showWarningMessage('Select the current file in the diff or open a saved .proto file to compare.');
+      return;
+    }
     const version = document.version;
     const request = ++latest;
     const stale = () => document.isClosed || document.version !== version;

@@ -17,7 +17,8 @@ import { registerBreakingCommands } from './breaking';
 import { registerLinterCommands } from './linter';
 import { registerGrpcCommands } from './grpc';
 import { registerDocumentationCommand } from './documentation';
-import { isDocumentUnchanged } from '../utils/textEditHelpers';
+import { createWorkspaceEditFromTextEdits, isDocumentUnchanged } from '../utils/textEditHelpers';
+import type { MigrationPlan } from '../../server/providers/migration';
 
 /**
  * Registers all commands for the Protobuf extension
@@ -54,31 +55,33 @@ export function registerAllCommands(context: vscode.ExtensionContext, client: La
       }
       const version = editor.document.version;
 
-      interface TextEdit {
-        range: { start: { line: number; character: number }; end: { line: number; character: number } };
-        newText: string;
-      }
-      const edits = await client.sendRequest<TextEdit[]>('protobuf/migrateToProto3', {
-        uri: editor.document.uri.toString(),
-      });
-      if (!isDocumentUnchanged(editor.document, version)) {
-        return;
-      }
-      if (edits && edits.length > 0) {
-        const workspaceEdit = new vscode.WorkspaceEdit();
-        workspaceEdit.set(
-          editor.document.uri,
-          edits.map(
-            e =>
-              new vscode.TextEdit(
-                new vscode.Range(e.range.start.line, e.range.start.character, e.range.end.line, e.range.end.character),
-                e.newText
-              )
-          )
+      try {
+        const result = await client.sendRequest<MigrationPlan | MigrationPlan['edits']>('protobuf/migrateToProto3', {
+          uri: editor.document.uri.toString(),
+          includeDiagnostics: true,
+        });
+        if (!isDocumentUnchanged(editor.document, version)) {
+          return;
+        }
+        const plan = Array.isArray(result) ? { edits: result } : result;
+        if (plan.blockedReason) {
+          void vscode.window.showWarningMessage(`Cannot migrate to proto3. ${plan.blockedReason}`);
+          return;
+        }
+        if (!plan.edits.length) {
+          void vscode.window.showInformationMessage('No migration changes needed.');
+          return;
+        }
+        const workspaceEdit = createWorkspaceEditFromTextEdits(editor.document.uri, plan.edits);
+        if (!(await vscode.workspace.applyEdit(workspaceEdit))) {
+          void vscode.window.showErrorMessage('Could not apply the proto3 migration edits.');
+        } else if (plan.warning) {
+          void vscode.window.showWarningMessage(plan.warning);
+        }
+      } catch (error) {
+        void vscode.window.showErrorMessage(
+          `Failed to migrate to proto3. ${error instanceof Error ? error.message : String(error)}`
         );
-        await vscode.workspace.applyEdit(workspaceEdit);
-      } else {
-        vscode.window.showInformationMessage('No migration changes needed.');
       }
     })
   );

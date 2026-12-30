@@ -15,7 +15,10 @@ These checks are enabled by default:
 - Field numbers outside the valid range `1` to `536870911`
 - Use of the reserved field-number range `19000` to `19999`
 - Use of reserved field names or field numbers
-- Duplicate enum values without `option allow_alias = true`
+- Duplicate enum names, duplicate numbers without `option allow_alias = true`, reserved enum names and numbers, and enum numbers outside the signed 32-bit range
+- Reversed or overlapping reserved and extension ranges, including nested declarations
+- Extension tags outside a resolved target's ranges and duplicate tags for that target in the same file
+- Duplicate RPC names and RPC input or output types that are scalars or enums
 - Invalid map key types
 - Invalid `required` fields in proto3
 - Invalid `optional` or `required` labels in editions files
@@ -69,7 +72,7 @@ Disabled by default.
 }
 ```
 
-Reports usage of fields or enum values marked with `[deprecated = true]`.
+Reports deprecated fields and enum values where they appear in custom options or proto2 defaults. The warning points to the exact identifier, including when its declaration comes from another file. Quoted strings do not count as enum references.
 
 ### Unused Symbols And Imports
 
@@ -81,7 +84,7 @@ Disabled by default.
 }
 ```
 
-Reports unused imports, messages, enums, and services.
+Reports unused imports and top-level messages and enums with no references in the indexed schemas. References through public imports and nested types count. Services and types referenced only by application code cannot be checked for use from schemas alone.
 
 ### Documentation Comments
 

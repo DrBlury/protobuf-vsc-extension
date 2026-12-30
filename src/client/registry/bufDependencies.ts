@@ -29,12 +29,17 @@ export function readBufDependencies(content: string): string[] {
   });
 }
 
+/** A suggestion for a module is already satisfied by an explicitly pinned version. */
+export function hasBufDependency(existing: readonly string[], module: string): boolean {
+  return existing.some(entry => entry === module || entry.startsWith(module + ':'));
+}
+
 export function addBufDependencies(content: string, modules: readonly string[]): string {
   if (modules.some(module => typeof module !== 'string' || module.trim().length === 0)) {
     throw new Error('Each Buf dependency must be a non-empty string');
   }
   const existing = readBufDependencies(content);
-  const additions = [...new Set(modules)].filter(module => !existing.includes(module));
+  const additions = [...new Set(modules)].filter(module => !hasBufDependency(existing, module));
   if (additions.length === 0) {
     return content;
   }
@@ -47,5 +52,6 @@ export function addBufDependencies(content: string, modules: readonly string[]):
   } else {
     document.set('deps', additions);
   }
-  return document.toString({ lineWidth: 0 });
+  const updated = document.toString({ lineWidth: 0 });
+  return content.includes('\r\n') ? updated.replace(/\n/g, '\r\n') : updated;
 }

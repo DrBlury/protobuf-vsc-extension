@@ -18,6 +18,112 @@ describe('SchemaGraphProvider Edge Cases', () => {
   });
 
   describe('buildGraph', () => {
+    it('keeps required modifiers and the source of a file containing only extensions', () => {
+      const base = 'file:///base.proto';
+      const extra = 'file:///custom%20fields.proto';
+      analyzer.updateFile(
+        base,
+        parser.parse(
+          `
+        syntax = "proto2";
+        package base;
+        message Entry { required Info info = 1; extensions 10 to max; }
+        message Info {}
+      `,
+          base
+        )
+      );
+      analyzer.updateFile(
+        extra,
+        parser.parse(
+          `
+        syntax = "proto2";
+        import "base.proto";
+        extend base.Entry { optional base.Info extra = 10; }
+      `,
+          extra
+        )
+      );
+      const graph = provider.buildGraph({ uri: extra, scope: 'file' });
+      expect(graph.nodes.find(n => n.id === 'base.Entry')?.fields).toMatchObject([
+        { name: 'info', required: true },
+        { name: 'extra', uri: extra, file: '/custom fields.proto' },
+      ]);
+      expect(graph.edges).toMatchObject([
+        { label: 'info', required: true },
+        { label: 'extra', file: '/custom fields.proto' },
+      ]);
+    });
+    it('shows proto2 groups as both fields and nested messages with their own dependencies', () => {
+      const uri = 'file:///groups.proto';
+      const text = `syntax = "proto2";
+package demo;
+message Envelope {
+  repeated group ItemData = 2 {
+    optional Product product = 1;
+    message Product {}
+  }
+  optional string name = 3;
+}`;
+      analyzer.updateFile(uri, parser.parse(text, uri));
+      const graph = provider.buildGraph({ uri, scope: 'file' });
+      expect(graph.nodes.map(n => [n.kind, n.fullName])).toEqual([
+        ['message', 'demo.Envelope'],
+        ['message', 'demo.Envelope.ItemData'],
+        ['message', 'demo.Envelope.ItemData.Product'],
+      ]);
+      expect(graph.nodes[0]?.fields).toMatchObject([
+        { name: 'itemdata', type: 'group ItemData', sourceName: 'ItemData', number: 2, repeated: true },
+        { name: 'name' },
+      ]);
+      expect(graph.edges.filter(edge => edge.kind !== 'nested')).toMatchObject([
+        { from: 'demo.Envelope', to: 'demo.Envelope.ItemData', label: 'itemdata', repeated: true },
+        { from: 'demo.Envelope.ItemData', to: 'demo.Envelope.ItemData.Product', label: 'product' },
+      ]);
+    });
+
+    it('resolves extension values and groups in the declaring scope and links them from the extended message', () => {
+      const base = 'file:///base.proto';
+      const uri = 'file:///extra.proto';
+      const text = `syntax = "proto2";
+package demo;
+import "base.proto";
+message Extra {
+  message Value {}
+  extend base.Entry { optional Value details = 10; }
+}
+extend base.Entry {
+  optional string note = 11;
+  repeated group Link = 12 { optional Extra extra = 1; }
+}`;
+      analyzer.updateFile(
+        base,
+        parser.parse('syntax="proto2"; package base; message Entry { message Value {} extensions 10 to max; }', base)
+      );
+      analyzer.updateFile(uri, parser.parse(text, uri));
+      const graph = provider.buildGraph({ uri, scope: 'file' });
+      const entry = graph.nodes.find(n => n.id === 'base.Entry');
+      expect(entry?.fields).toMatchObject([
+        {
+          name: 'demo.Extra.details',
+          kind: 'extend',
+          type: 'Value',
+          number: 10,
+          uri,
+          nameRange: { start: { line: 5 } },
+        },
+        { name: 'demo.note', kind: 'extend', type: 'string', number: 11, uri },
+        { name: 'demo.link', kind: 'extend', type: 'group Link', number: 12, sourceName: 'Link', uri },
+      ]);
+      expect(graph.edges.filter(e => e.kind === 'extend')).toMatchObject([
+        { from: 'base.Entry', to: 'demo.Extra.Value', label: 'demo.Extra.details' },
+        { from: 'base.Entry', to: 'demo.Link', label: 'demo.link', repeated: true },
+      ]);
+      expect(graph.edges).toContainEqual(expect.objectContaining({ from: 'demo.Link', to: 'demo.Extra' }));
+      const baseOnly = provider.buildGraph({ uri: base, scope: 'file' });
+      expect(baseOnly.nodes.find(n => n.id === 'base.Entry')?.fields).toEqual([]);
+    });
+
     it('resolves streaming methods against imported and nested types with declaration ranges', () => {
       const uri = 'file:///shipping.proto',
         imported = 'file:///common.proto';

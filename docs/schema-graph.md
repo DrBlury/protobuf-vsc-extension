@@ -11,11 +11,11 @@ Open a `.proto` file and run **Protobuf: Show Schema Graph** from the Command Pa
 
 ## Read the diagram
 
-| Card          | What it shows                                                                                                                                                     |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **S** Service | Methods with their **IN** request and **OUT** response types. `stream` marks a streaming side. Both arrows point from the service toward its type dependencies.   |
-| **M** Message | Field numbers, names and types. `[]` marks repeated fields, `?` marks optional fields, and a oneof member includes its group name. Maps link to their value type. |
-| **E** Enum    | Value names and numbers, including aliases.                                                                                                                       |
+| Card          | What it shows                                                                                                                                                                               |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **S** Service | Methods with their **IN** request and **OUT** response types. `stream` marks a streaming side. Both arrows point from the service toward its type dependencies.                             |
+| **M** Message | Field numbers, names and types. `[]` marks repeated fields, `?` marks optional fields and `!` marks required fields. Oneof members include their group name. Maps link to their value type. |
+| **E** Enum    | Value names and numbers, including aliases.                                                                                                                                                 |
 
 A dashed line connects a parent message to a nested declaration. The subtitle identifies the enclosing type or package. Each card previews up to eight members. Select the card to inspect the full list and follow incoming or outgoing references in the current view.
 
@@ -25,6 +25,7 @@ A dashed line connects a parent message to a nested declaration. The subtitle id
 
 - Search by name, qualified name, field, enum value or method. Matching is case-insensitive. A symbol with several matching fields counts once. Search highlights matches and keeps their context visible.
 - **Filters** combines package, file, enum visibility and **Only unreferenced types**. Files with the same basename show distinct paths. Choose **Reset** to clear filters.
+- Extension fields appear on the message they extend. Select the file containing the `extend` block to see its fields on that message, even if the message lives in another file. Select a field in the inspector to open its declaration.
 - An unreferenced type has no incoming reference from another symbol in the loaded scope. Nesting alone and self-references do not count. A type may still have callers outside this scope. Check consumers before removing it.
 - **Group by package** draws a frame around symbols that share a declared package. Nested types retain that package.
 - Switch between horizontal, vertical and compact layouts. Compact cards show member counts. Narrow panes open a searchable symbol list with the same inspection, navigation and tracing actions. Choose a diagram layout to switch back.

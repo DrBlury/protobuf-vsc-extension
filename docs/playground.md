@@ -1,10 +1,22 @@
-# Protobuf Playground
+# Protobuf Playgrounds
 
-The Protobuf Playground is a beta webview for sending JSON requests to gRPC services from VS Code.
+Enable `protobuf.enableBetaFeatures` to use both playgrounds. Reload VS Code if the commands are unavailable.
 
-> **Note:** The Playground is a beta feature. Enable `protobuf.enableBetaFeatures` in your VS Code settings (reload required) to access it.
+## Protovalidate Playground
 
-## Overview
+Select **Test in Protovalidate Playground** above a field in a schema that imports `buf/validate/validate.proto` or `validate/validate.proto`. Enter the field's JSON value and click **Validate**. For example, try `"US"` and `"USA"` with this field.
+
+```proto
+string country = 1 [(buf.validate.field).string = {len: 2}];
+```
+
+The local preview handles dotted options and flat groups of common rules. It checks string lengths in Unicode code points or UTF-8 bytes, patterns, email and UUID formats, numeric bounds and constants, boolean constants, list size and uniqueness of scalar items, and map size. It needs no server or `grpcurl`.
+
+Patterns use JavaScript regular expressions. **Not evaluated** means the preview could not check the rule, for example with CEL, nested item rules or integers outside JavaScript's safe range. Confirm results with your project's Protovalidate runtime.
+
+## Request Playground
+
+Use the Request Playground to send JSON requests to a plaintext gRPC server from VS Code.
 
 The Playground supports:
 
@@ -25,7 +37,7 @@ The Playground requires:
 
 ### Protobuf Editions Limitation
 
-> **Important:** `grpcurl` does not currently support Protobuf Editions syntax (`edition = "2023"`). If your proto files use Editions, use **Server Reflection mode** instead. This requires reflection to be enabled on the gRPC server.
+If your installed `grpcurl` rejects Editions syntax, enable **Use Server Reflection**, enter the server address and select **Refresh Services**. The server must support reflection.
 
 To enable server reflection in your server:
 
@@ -119,7 +131,6 @@ The playground opens in a side panel with:
 ### Basic Request
 
 ```json
-// Request Body
 {
   "user_id": "12345",
   "name": "John Doe"
@@ -162,7 +173,7 @@ The playground uses your configured import paths:
 }
 ```
 
-These paths are passed to `grpcurl` as `-import-path` flags.
+The Playground passes directories from `protobuf.protoc.options` (`-I` or `--proto_path`), `protobuf.includes`, and `protobuf.protoSrcsDir` to `grpcurl` as `-import-path` flags. Relative paths resolve from the workspace folder containing the selected file. Reopen the Playground from another editor to switch to that schema.
 
 ### Server Settings
 
@@ -216,9 +227,10 @@ If imports fail:
 
 ## Commands
 
-- `protobuf.openPlayground` - Open the Protobuf Playground
+- `protobuf.openPlayground` opens the Request Playground.
+- `protobuf.openProtovalidatePlayground` opens the validation panel. Use a field's CodeLens to load its rules.
 
-## Limitations
+## Request Playground limitations
 
 - **Plaintext only** - Uses `grpcurl -plaintext`; TLS is not currently exposed in the Playground UI
 - **Single file** - Works with one proto file at a time

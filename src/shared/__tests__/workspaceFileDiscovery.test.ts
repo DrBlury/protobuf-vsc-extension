@@ -1,7 +1,12 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { discoverWorkspaceFiles, discoverWorkspaceFilesSync, WorkspacePathFilter } from '../workspaceFileDiscovery';
+import {
+  expandWorkspaceVariables,
+  discoverWorkspaceFiles,
+  discoverWorkspaceFilesSync,
+  WorkspacePathFilter,
+} from '../workspaceFileDiscovery';
 
 describe('workspace file discovery', () => {
   let workspace: string;
@@ -20,6 +25,12 @@ describe('workspace file discovery', () => {
     fs.writeFileSync(target, contents);
     return target;
   }
+
+  it('treats the expanded folder as literal and never uses an unresolved root', () => {
+    const folder = '/project/$&/${env:HOME}';
+    expect(expandWorkspaceVariables('${workspaceFolder}/schemas', folder)).toBe(folder + '/schemas');
+    expect(expandWorkspaceVariables('${workspaceFolder}/', '')).toBe('');
+  });
 
   it('honors root and nested .gitignore rules', () => {
     write('.gitignore', 'DerivedData*/\ngenerated/*.proto\n');

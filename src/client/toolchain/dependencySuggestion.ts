@@ -1,4 +1,4 @@
-import { addBufDependencies, readBufDependencies } from '../registry/bufDependencies';
+import { hasBufDependency, readBufDependencies } from '../registry/bufDependencies';
 /**
  * Dependency Suggestion Provider
  * Suggests adding external packages to buf.yaml when imports cannot be resolved
@@ -6,8 +6,8 @@ import { addBufDependencies, readBufDependencies } from '../registry/bufDependen
 
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { spawn } from 'child_process';
-import { fileExists, readFile, writeFile } from '../utils/fsUtils';
+import { readFile } from '../utils/fsUtils';
+import { findBufConfig, runBufCommand, writeBufDependencies } from '../registry/bufProject';
 
 // Map of common import patterns to their Buf Schema Registry modules
 export const KNOWN_BSR_MODULES: { [pattern: string]: { module: string; description: string } } = {
@@ -47,6 +47,8 @@ export const KNOWN_BSR_MODULES: { [pattern: string]: { module: string; descripti
   'connectrpc/': { module: 'buf.build/connectrpc/connect', description: 'Connect RPC' },
 };
 
+const modulePatterns = Object.entries(KNOWN_BSR_MODULES).sort(([a], [b]) => b.length - a.length);
+
 export interface DependencySuggestion {
   importPath: string;
   module: string;
@@ -65,8 +67,8 @@ export class DependencySuggestionProvider {
    * Get suggestions for an unresolved import
    */
   public getSuggestion(importPath: string): DependencySuggestion | undefined {
-    for (const [pattern, info] of Object.entries(KNOWN_BSR_MODULES)) {
-      if (importPath.startsWith(pattern) || importPath === pattern.replace(/\/$/, '')) {
+    for (const [pattern, info] of modulePatterns) {
+      if (pattern.endsWith('/') ? importPath.startsWith(pattern) : importPath === pattern) {
         return {
           importPath,
           module: info.module,
@@ -80,7 +82,20 @@ export class DependencySuggestionProvider {
   /**
    * Handle multiple unresolved imports and suggest adding dependencies
    */
-  public async suggestDependencies(unresolvedImports: string[], documentUri: vscode.Uri): Promise<void> {
+  public async suggestDependencies(
+    unresolvedImports: string[],
+    documentUri: vscode.Uri,
+    mode: 'automatic' | 'manual' = 'automatic'
+  ): Promise<void> {
+    const key = documentUri.toString();
+    this.clearPendingSuggestions(key);
+    if (
+      mode === 'automatic' &&
+      !vscode.workspace.getConfiguration('protobuf', documentUri).get<boolean>('dependencySuggestion.enabled', true)
+    ) {
+      return;
+    }
+
     const suggestions: DependencySuggestion[] = [];
     const seenModules = new Set<string>();
 
@@ -93,11 +108,17 @@ export class DependencySuggestionProvider {
     }
 
     if (suggestions.length === 0) {
+      if (mode === 'manual') {
+        vscode.window.showInformationMessage('No unresolved imports match known Buf modules.');
+      }
       return;
     }
 
     // Find buf.yaml
-    const bufYamlPath = await this.findBufYaml(documentUri);
+    const bufYamlPath = await findBufConfig(
+      path.dirname(documentUri.fsPath),
+      vscode.workspace.getWorkspaceFolder(documentUri)?.uri.fsPath
+    );
 
     if (!bufYamlPath) {
       // No buf.yaml, suggest creating one
@@ -115,14 +136,17 @@ export class DependencySuggestionProvider {
 
     // Check which dependencies are already present
     const existingDeps = await this.getExistingDeps(bufYamlPath);
-    const newSuggestions = suggestions.filter(s => !existingDeps.includes(s.module));
+    const newSuggestions = suggestions.filter(s => !hasBufDependency(existingDeps, s.module));
 
     if (newSuggestions.length === 0) {
+      if (mode === 'manual') {
+        vscode.window.showInformationMessage('All suggested dependencies are already in buf.yaml.');
+      }
       return;
     }
 
     // Store pending suggestions for this document
-    this.pendingSuggestions.set(documentUri.toString(), newSuggestions);
+    this.pendingSuggestions.set(key, newSuggestions);
 
     // Show suggestion
     const moduleNames = newSuggestions.map(s => s.module.split('/').pop()).join(', ');
@@ -131,12 +155,17 @@ export class DependencySuggestionProvider {
         ? `Import requires "${newSuggestions[0]!.module}". Add to buf.yaml?`
         : `Imports require ${newSuggestions.length} dependencies (${moduleNames}). Add to buf.yaml?`;
 
-    const action = await vscode.window.showInformationMessage(message, 'Add Dependencies', 'Show Details', 'Ignore');
-
-    if (action === 'Add Dependencies') {
-      await this.addDependencies(bufYamlPath, newSuggestions);
-    } else if (action === 'Show Details') {
-      await this.showDependencyDetails(newSuggestions, bufYamlPath);
+    try {
+      const action = await vscode.window.showInformationMessage(message, 'Add Dependencies', 'Show Details', 'Ignore');
+      if (action === 'Add Dependencies') {
+        await this.addDependencies(bufYamlPath, newSuggestions);
+      } else if (action === 'Show Details') {
+        await this.showDependencyDetails(newSuggestions, bufYamlPath);
+      }
+    } finally {
+      if (this.pendingSuggestions.get(key) === newSuggestions) {
+        this.clearPendingSuggestions(key);
+      }
     }
   }
 
@@ -163,34 +192,6 @@ export class DependencySuggestionProvider {
   }
 
   /**
-   * Find buf.yaml in the document's directory hierarchy
-   */
-  private async findBufYaml(documentUri: vscode.Uri): Promise<string | null> {
-    let currentDir = path.dirname(documentUri.fsPath);
-    const root = path.parse(currentDir).root;
-
-    while (currentDir !== root) {
-      const bufYamlPath = path.join(currentDir, 'buf.yaml');
-      const bufYmlPath = path.join(currentDir, 'buf.yml');
-
-      if (await fileExists(bufYamlPath)) {
-        return bufYamlPath;
-      }
-      if (await fileExists(bufYmlPath)) {
-        return bufYmlPath;
-      }
-
-      const parent = path.dirname(currentDir);
-      if (parent === currentDir) {
-        break;
-      }
-      currentDir = parent;
-    }
-
-    return null;
-  }
-
-  /**
    * Get existing dependencies from buf.yaml
    */
   private async getExistingDeps(bufYamlPath: string): Promise<string[]> {
@@ -207,16 +208,13 @@ export class DependencySuggestionProvider {
    */
   private async addDependencies(bufYamlPath: string, suggestions: DependencySuggestion[]): Promise<void> {
     try {
-      let content = await readFile(bufYamlPath);
+      const directory = path.dirname(bufYamlPath);
       const modulesToAdd = suggestions.map(s => s.module);
-
-      content = addBufDependencies(content, modulesToAdd);
-
-      await writeFile(bufYamlPath, content);
-      this.outputChannel.appendLine(`Added ${modulesToAdd.length} dependencies to ${bufYamlPath}`);
-
-      // Run buf dep update
-      await this.runBufDepUpdate(path.dirname(bufYamlPath));
+      const { changed } = await writeBufDependencies(directory, modulesToAdd);
+      if (!changed) {
+        return;
+      }
+      await runBufCommand(directory, ['dep', 'update'], this.outputChannel, { fixEditions: true });
 
       vscode.window.showInformationMessage(
         `Added ${modulesToAdd.length} dependency(ies) to buf.yaml and ran buf dep update`
@@ -252,209 +250,25 @@ export class DependencySuggestionProvider {
       return;
     }
 
-    const bufYamlPath = path.join(location.path, 'buf.yaml');
-
-    // Create buf.yaml content
-    const modulesToAdd = suggestions.map(s => s.module);
-    const content = `version: v2
-deps:
-${modulesToAdd.map(m => `  - ${m}`).join('\n')}
-lint:
-  use:
-    - STANDARD
-breaking:
-  use:
-    - FILE
-`;
-
     try {
-      await writeFile(bufYamlPath, content);
-      this.outputChannel.appendLine(`Created ${bufYamlPath}`);
-
-      // Run buf dep update
-      await this.runBufDepUpdate(location.path);
+      const { file: bufYamlPath, changed } = await writeBufDependencies(
+        location.path,
+        suggestions.map(s => s.module),
+        true
+      );
+      if (!changed) {
+        return;
+      }
+      await runBufCommand(location.path, ['dep', 'update'], this.outputChannel, { fixEditions: true });
 
       // Open the file
       const doc = await vscode.workspace.openTextDocument(bufYamlPath);
       await vscode.window.showTextDocument(doc);
 
-      vscode.window.showInformationMessage('Created buf.yaml and ran buf dep update');
+      vscode.window.showInformationMessage('Saved dependencies and ran buf dep update');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       vscode.window.showErrorMessage(`Failed to create buf.yaml: ${message}`);
-    }
-  }
-
-  /**
-   * Run buf dep update
-   * If it fails due to editions issues (optional/required labels), auto-fix and retry
-   */
-  private async runBufDepUpdate(cwd: string, retryCount: number = 0): Promise<void> {
-    const config = vscode.workspace.getConfiguration('protobuf');
-    const bufPath = config.get<string>('buf.path') || config.get<string>('externalLinter.bufPath') || 'buf';
-    const maxRetries = 3;
-
-    return new Promise((resolve, reject) => {
-      this.outputChannel.appendLine(`Running: ${bufPath} dep update`);
-      // Don't use shell: true as it breaks paths with spaces
-      const proc = spawn(bufPath, ['dep', 'update'], { cwd });
-
-      let stderrOutput = '';
-
-      proc.stdout?.on('data', d => this.outputChannel.append(d.toString()));
-      proc.stderr?.on('data', d => {
-        const str = d.toString();
-        stderrOutput += str;
-        this.outputChannel.append(str);
-      });
-
-      proc.on('close', async code => {
-        if (code === 0) {
-          this.outputChannel.appendLine('buf dep update completed');
-          resolve();
-        } else {
-          // Check if the error is about 'optional' or 'required' labels in editions
-          const editionsErrors = this.parseEditionsErrors(stderrOutput, cwd);
-
-          if (editionsErrors.length > 0 && retryCount < maxRetries) {
-            this.outputChannel.appendLine(
-              `\nDetected ${editionsErrors.length} editions compatibility issue(s). Auto-fixing...`
-            );
-
-            try {
-              await this.fixEditionsErrors(editionsErrors);
-              this.outputChannel.appendLine('Auto-fix applied. Retrying buf dep update...\n');
-
-              // Retry after fixing
-              const result = await this.runBufDepUpdate(cwd, retryCount + 1);
-              resolve(result);
-            } catch (fixErr) {
-              const msg = fixErr instanceof Error ? fixErr.message : String(fixErr);
-              this.outputChannel.appendLine(`Auto-fix failed: ${msg}`);
-              reject(new Error(`buf dep update failed with code ${code}`));
-            }
-          } else {
-            reject(new Error(`buf dep update failed with code ${code}`));
-          }
-        }
-      });
-
-      proc.on('error', err => {
-        this.outputChannel.appendLine(`buf dep update error: ${err.message}`);
-        reject(err);
-      });
-    });
-  }
-
-  /**
-   * Parse buf output for editions-related errors (optional/required labels)
-   */
-  private parseEditionsErrors(
-    stderr: string,
-    cwd: string
-  ): Array<{ filePath: string; line: number; fieldName: string; label: 'optional' | 'required' }> {
-    const errors: Array<{ filePath: string; line: number; fieldName: string; label: 'optional' | 'required' }> = [];
-
-    // Pattern: file.proto:43:9:field package.Message.field_name: label 'optional' is not allowed in editions
-    const regex =
-      /^([^:]+):(\d+):\d+:field\s+[\w.]+\.(\w+):\s+label\s+'(optional|required)'\s+is\s+not\s+allowed\s+in\s+editions/gm;
-
-    let match;
-    while ((match = regex.exec(stderr)) !== null) {
-      const [, filePath, lineStr, fieldName, label] = match;
-      const fullPath = path.isAbsolute(filePath!) ? filePath! : path.join(cwd, filePath!);
-      errors.push({
-        filePath: fullPath,
-        line: parseInt(lineStr!, 10),
-        fieldName: fieldName!,
-        label: label as 'optional' | 'required',
-      });
-    }
-
-    return errors;
-  }
-
-  /**
-   * Fix editions errors by converting optional/required to features.field_presence
-   */
-  private async fixEditionsErrors(
-    errors: Array<{ filePath: string; line: number; fieldName: string; label: 'optional' | 'required' }>
-  ): Promise<void> {
-    // Group errors by file
-    const errorsByFile = new Map<string, Array<{ line: number; fieldName: string; label: 'optional' | 'required' }>>();
-
-    for (const error of errors) {
-      const existing = errorsByFile.get(error.filePath) || [];
-      existing.push({ line: error.line, fieldName: error.fieldName, label: error.label });
-      errorsByFile.set(error.filePath, existing);
-    }
-
-    for (const [filePath, fileErrors] of errorsByFile) {
-      try {
-        // Check if file exists
-        if (!(await fileExists(filePath))) {
-          this.outputChannel.appendLine(`  ERROR: File not found: ${filePath}`);
-          throw new Error(`File not found: ${filePath}`);
-        }
-
-        let content = await readFile(filePath);
-        const originalContent = content;
-        const lines = content.split('\n');
-        this.outputChannel.appendLine(`  Reading ${filePath} (${lines.length} lines)`);
-
-        // Sort errors by line number in descending order to avoid index shifts
-        fileErrors.sort((a, b) => b.line - a.line);
-
-        let fixCount = 0;
-        for (const error of fileErrors) {
-          const lineIndex = error.line - 1;
-          if (lineIndex >= 0 && lineIndex < lines.length) {
-            const line = lines[lineIndex]!;
-            this.outputChannel.appendLine(`  Line ${error.line}: "${line.substring(0, 60)}..."`);
-
-            // Match: optional/required Type name = N; or optional/required Type name = N [options];
-            const fieldMatch = line.match(/^(\s*)(optional|required)\s+(\S+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;/);
-            if (fieldMatch) {
-              const [, indent, , type, name, number, existingOptions] = fieldMatch;
-              const presenceValue = error.label === 'optional' ? 'EXPLICIT' : 'LEGACY_REQUIRED';
-
-              let newLine: string;
-              if (existingOptions) {
-                // Append to existing options
-                const optionsContent = existingOptions.slice(1, -1).trim();
-                newLine = `${indent!}${type!} ${name!} = ${number!} [${optionsContent}, features.field_presence = ${presenceValue}];`;
-              } else {
-                newLine = `${indent!}${type!} ${name!} = ${number!} [features.field_presence = ${presenceValue}];`;
-              }
-
-              lines[lineIndex] = newLine;
-              fixCount++;
-              this.outputChannel.appendLine(
-                `  Fixed: ${filePath}:${error.line} - converted '${error.label}' to features.field_presence = ${presenceValue}`
-              );
-            } else {
-              this.outputChannel.appendLine(
-                `  WARNING: Line ${error.line} did not match expected pattern: "${line.substring(0, 80)}"`
-              );
-            }
-          }
-        }
-
-        if (fixCount > 0) {
-          content = lines.join('\n');
-          if (content !== originalContent) {
-            await writeFile(filePath, content);
-            this.outputChannel.appendLine(`  Saved: ${filePath} (${fixCount} fixes applied)`);
-          } else {
-            this.outputChannel.appendLine(`  WARNING: No changes detected in ${filePath}`);
-          }
-        } else {
-          this.outputChannel.appendLine(`  WARNING: No fixes applied to ${filePath}`);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new Error(`Failed to fix ${filePath}: ${msg}`);
-      }
     }
   }
 

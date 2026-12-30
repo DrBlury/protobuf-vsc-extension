@@ -5,6 +5,8 @@ const mockVscode = createMockVscode();
 jest.mock('vscode', () => mockVscode, { virtual: true });
 
 import { ProtovalidatePlaygroundManager, type ProtovalidateRule } from '../protovalidatePlaygroundManager';
+import { ProtoParser } from '../../../server/core/parser';
+import { CodeLensProvider } from '../../../server/providers/codeLens';
 
 describe('ProtovalidatePlaygroundManager', () => {
   let manager: ProtovalidatePlaygroundManager;
@@ -177,6 +179,56 @@ describe('ProtovalidatePlaygroundManager', () => {
     });
 
     describe('validateData command', () => {
+      it.each([
+        ['string', 'string = { min_len: 2, max_len: 5 }', '"🍍"', false],
+        ['string', 'string = { min_len: 2, max_len: 5 }', '"🍍🍍🍍"', true],
+        ['string', 'string.max_bytes = 3', '"🍍"', false],
+        ['string', 'string.min_len = 2', '123', false],
+        ['string', 'string.pattern = "^[a-z]{3}$"', '"ABC"', false],
+        ['string', String.raw`string.pattern = "^\\d{4}$"`, '"1234"', true],
+        ['string', String.raw`string.pattern = "^\\d{4}$"`, '"hello"', false],
+        ['string', 'string = {email: false, uuid: true}', '"550e8400-e29b-41d4-a716-446655440000"', true],
+        ['double', 'double = {gt: -1.5, lte: 2.5}', '-1.5', false],
+        ['double', 'double = {gt: -1.5, lte: 2.5}', '2.5', true],
+        ['double', 'double.gt = 2.75', '2.5', false],
+        ['int32', 'int32.gte = -5', '-6', false],
+        ['int32', 'int32.gt = 0', '1.25', false],
+        ['int64', 'int64.gt = 9', '"2"', false],
+        ['repeated string', 'repeated = {min_items: 2, unique: true}', '["a"]', false],
+        ['repeated string', 'repeated.min_items = 1', '"hello"', false],
+        ['map<string, string>', 'map = {min_pairs: 1}', '{}', false],
+        ['bool', 'bool.const = true', 'false', false],
+      ] as const)('evaluates the actual CodeLens for %s %s with %s', async (type, options, jsonValue, valid) => {
+        const source = `syntax = "proto3"; import "buf/validate/validate.proto";
+          message Sample { ${type} value = 1 [(buf.validate.field).${options}]; }`;
+        const file = new ProtoParser().parse(source, 'file:///sample.proto');
+        expect(file.syntaxErrors).toEqual([]);
+        const lens = new CodeLensProvider({ findReferences: () => [] } as never)
+          .getCodeLenses('file:///sample.proto', file)
+          .find(item => item.command?.command === 'protobuf.openProtovalidatePlayground');
+        const rule = lens?.command?.arguments?.[0];
+        expect(rule).toBeDefined();
+        await messageHandler?.({ command: 'validateData', data: { rule, jsonValue } });
+        expect(mockWebviewPanel.webview.postMessage).toHaveBeenLastCalledWith({
+          command: 'validationResult',
+          result: expect.objectContaining({ valid }),
+        });
+      });
+
+      it.each([
+        ['string.hostname = true', '"not a host"'],
+        ['int64.gt = 9007199254740992', '9007199254740993'],
+        ['repeated.unique = true', '[9007199254740992, 9007199254740993]'],
+        ['repeated = {min_items:1,items:{string:{min_len:5}}}', '["x"]'],
+      ])('reports unsupported or imprecise constraints instead of passing %s', async (constraint, jsonValue) => {
+        const rule = { ruleType: 'constraint', ruleText: '(buf.validate.field).' + constraint };
+        await messageHandler?.({ command: 'validateData', data: { rule, jsonValue } });
+        expect(mockWebviewPanel.webview.postMessage).toHaveBeenLastCalledWith({
+          command: 'validationResult',
+          result: expect.objectContaining({ valid: null, info: expect.any(String) }),
+        });
+      });
+
       it('should validate string min_len constraint', async () => {
         const rule: ProtovalidateRule = {
           fieldName: 'name',
@@ -221,11 +273,12 @@ describe('ProtovalidatePlaygroundManager', () => {
 
         await messageHandler?.({
           command: 'validateData',
-          data: { rule, jsonValue: '"hello"' },
+          data: { rule, jsonValue: '"hello"', requestId: 7 },
         });
 
         expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith({
           command: 'validationResult',
+          requestId: 7,
           result: expect.objectContaining({ valid: true }),
         });
       });
@@ -247,11 +300,12 @@ describe('ProtovalidatePlaygroundManager', () => {
 
         await messageHandler?.({
           command: 'validateData',
-          data: { rule, jsonValue: 'not valid json' },
+          data: { rule, jsonValue: 'not valid json', requestId: 8 },
         });
 
         expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith({
           command: 'validationResult',
+          requestId: 8,
           result: expect.objectContaining({
             valid: false,
             error: expect.stringContaining('Invalid JSON'),
@@ -334,7 +388,7 @@ describe('ProtovalidatePlaygroundManager', () => {
         expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith({
           command: 'validationResult',
           result: expect.objectContaining({
-            valid: true,
+            valid: null,
             info: expect.stringContaining('CEL'),
           }),
         });

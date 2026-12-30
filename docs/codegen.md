@@ -1,6 +1,6 @@
 # Code Generation
 
-Code generation profiles run `protoc` or `buf generate` commands from VS Code.
+**Protobuf: Generate Code** runs the selected argument profile with the compiler configured in `protobuf.protoc.path`.
 
 ## Overview
 
@@ -51,7 +51,8 @@ Each profile is an array of strings representing `protoc` arguments:
 
 The extension supports VS Code variable substitution:
 
-- `${workspaceFolder}` - Path to the workspace folder
+- `${workspaceFolder}` or `${workspaceRoot}` - Path to the workspace folder
+- `${workspaceFolderBasename}` - Name of the workspace folder
 - `${file}` - Full path of the current file
 - `${fileDirname}` - Directory of the current file
 - `${fileBasename}` - Name of the current file
@@ -78,7 +79,9 @@ The extension supports VS Code variable substitution:
 
 ### Profile Selection
 
-When you run code generation, you'll see a quick pick menu with all configured profiles. Select the profile you want to use.
+The selected file's workspace folder supplies the profiles, compiler path and working directory. With no file selected in a multi-root workspace, choose the folder first. A profile that lists its input files explicitly can run without an editor.
+
+If the selected file has unsaved edits and the profile uses a file variable, choose **Save and Generate** to compile the latest contents. Cancelling or failing to save stops the job. A standalone file can use profiles that omit workspace variables, with relative paths resolved from its directory.
 
 ## Examples
 
@@ -87,12 +90,7 @@ When you run code generation, you'll see a quick pick menu with all configured p
 ```json
 {
   "protobuf.codegen.profiles": {
-    "go": [
-      "--go_out=${workspaceFolder}/gen/go",
-      "--go_opt=paths=source_relative",
-      "--go_opt=module=github.com/example/project",
-      "${file}"
-    ]
+    "go": ["--go_out=${workspaceFolder}/gen/go", "--go_opt=paths=source_relative", "${file}"]
   }
 }
 ```
@@ -139,6 +137,8 @@ When you run code generation, you'll see a quick pick menu with all configured p
 ```
 
 ### Using Import Paths
+
+When a profile passes the absolute `${file}` path, the extension supplies the working directory as the import root unless you provided import paths or a response file. Relative import roots such as `-I.` and `--proto_path=proto` that contain the selected file are expanded to absolute paths so `protoc` can match the input.
 
 ```json
 {

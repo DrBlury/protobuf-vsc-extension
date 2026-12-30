@@ -6,6 +6,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { LogLevel } from './logger';
+import { expandWorkspaceVariables, isInsideRoot } from '../../shared/workspaceFileDiscovery';
 import { logger } from './logger';
 import type { Settings } from './types';
 import { defaultSettings } from './types';
@@ -22,7 +23,7 @@ import type { ClangFormatProvider } from '../services/clangFormat';
 type CodeActionsProvider = import('../providers/codeActions').CodeActionsProvider;
 import { bufConfigProvider } from '../services/bufConfig';
 import { GOOGLE_WELL_KNOWN_TEST_FILE } from './constants';
-import { parsePathMapping, splitProtoPathOptions } from './protoPaths';
+import { expandedIncludes, explicitImports, parsePathMapping } from './protoPaths';
 
 /**
  * Map string log level to LogLevel enum
@@ -40,7 +41,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** LSP clients may return only overrides, or null when a setting is removed. */
-export function resolveSettings(value: unknown): Settings {
+export function resolveSettings(value: unknown, base: Settings = defaultSettings): Settings {
   const supplied = isRecord(value) ? (isRecord(value.protobuf) ? value.protobuf : value) : {};
   const merge = (defaults: Record<string, unknown>, overrides: Record<string, unknown>): Record<string, unknown> => {
     const result = { ...overrides };
@@ -59,7 +60,7 @@ export function resolveSettings(value: unknown): Settings {
     }
     return result;
   };
-  return { protobuf: merge(defaultSettings.protobuf, supplied) } as unknown as Settings;
+  return { protobuf: merge(base.protobuf, supplied) } as unknown as Settings;
 }
 
 /**
@@ -80,14 +81,7 @@ function containsGoogleProtos(includePath: string): boolean {
  * Expands VS Code variables like ${workspaceFolder} in a path
  */
 function expandVariables(value: string, workspaceFolders: string[]): string {
-  // Use the first workspace folder for ${workspaceFolder}
-  const workspaceFolder = workspaceFolders[0] || '';
-  const workspaceFolderBasename = workspaceFolder ? path.basename(workspaceFolder) : '';
-  return value
-    .replace(/\$\{workspaceRoot\}/g, workspaceFolder)
-    .replace(/\$\{workspaceFolder\}/g, workspaceFolder)
-    .replace(/\$\{workspaceFolderBasename\}/g, workspaceFolderBasename)
-    .replace(/\$\{env(?::|\.)([^}]+)\}/g, (_: string, name: string) => process.env[name] || '');
+  return expandWorkspaceVariables(value, workspaceFolders[0] ?? '');
 }
 
 function expandPathSetting(value: string | undefined, workspaceFolders: string[]): string | undefined {
@@ -149,9 +143,28 @@ function collectWorkspaceBufIncludes(workspaceFolders: string[]): string[] {
   return Array.from(includeSet);
 }
 
+export function configureProtoc(protocCompiler: ProtocCompiler, settings: Settings, workspaceFolders: string[]) {
+  const configuredIncludes = expandedIncludes(settings.protobuf.includes ?? [], workspaceFolders);
+  const protocSettings = settings.protobuf.protoc;
+  const expandedProtocPath = expandPathSetting(protocSettings.path, workspaceFolders);
+  const expandedCompileAllPath = expandPathSetting(protocSettings.compileAllPath, workspaceFolders);
+  const compilerSettings = {
+    path: expandedProtocPath || protocSettings.path,
+    compileOnSave: protocSettings.compileOnSave,
+    compileAllPath: expandedCompileAllPath || protocSettings.compileAllPath,
+    useAbsolutePath: protocSettings.useAbsolutePath,
+    // Compiler flags take precedence. Only forward explicit project includes,
+    // never the language server's generated fallback files.
+    options: [...protocSettings.options, ...configuredIncludes.map(include => `--proto_path=${include}`)],
+    excludePatterns: protocSettings.excludePatterns || [],
+  };
+  protocCompiler.updateSettings(compilerSettings);
+  return compilerSettings;
+}
+
 /**
  * Updates all providers with new settings
- * @returns Expanded include paths, protoSrcsDir, and workspace discovery ignore patterns
+ * @returns Additional directories to scan, protoSrcsDir, and workspace discovery ignore patterns
  */
 export function updateProvidersWithSettings(
   settings: Settings,
@@ -166,7 +179,8 @@ export function updateProvidersWithSettings(
   wellKnownIncludePath: string | undefined,
   wellKnownCacheDir: string | undefined,
   workspaceFolders: string[] = [],
-  codeActionsProvider?: CodeActionsProvider
+  codeActionsProvider?: CodeActionsProvider,
+  folderSettings: ReadonlyMap<string, Settings['protobuf']> = new Map()
 ): { includePaths: string[]; protoSrcsDir: string; workspaceIgnorePatterns: string[] } {
   // Update diagnostics settings
   const diag = settings.protobuf.diagnostics;
@@ -212,10 +226,11 @@ export function updateProvidersWithSettings(
     maxEmptyLines: settings.protobuf.formatter?.maxEmptyLines,
   };
   formatter.updateSettings(formatterSettings);
+  const clangEnabled = settings.protobuf.clangFormat.enabled || formatterSettings.preset === 'google';
   // Pass clangFormat.enabled to formatter so it can use clang-format even without preset='google'
   formatter.setClangFormatEnabled(settings.protobuf.clangFormat.enabled);
   logger.info(
-    `Formatter settings updated: renumberOnFormat=${formatterSettings.renumberOnFormat}, preset=${formatterSettings.preset}, alignFields=${formatterSettings.alignFields}, preserveMultiLineFields=${formatterSettings.preserveMultiLineFields}, insertEmptyLineBetweenDefinitions=${formatterSettings.insertEmptyLineBetweenDefinitions}, maxEmptyLines=${formatterSettings.maxEmptyLines}, clangFormatEnabled=${settings.protobuf.clangFormat.enabled}`
+    `Formatter settings updated: renumberOnFormat=${formatterSettings.renumberOnFormat}, preset=${formatterSettings.preset}, alignFields=${formatterSettings.alignFields}, preserveMultiLineFields=${formatterSettings.preserveMultiLineFields}, insertEmptyLineBetweenDefinitions=${formatterSettings.insertEmptyLineBetweenDefinitions}, maxEmptyLines=${formatterSettings.maxEmptyLines}, clangFormatEnabled=${clangEnabled}`
   );
 
   // Update code actions settings
@@ -245,24 +260,17 @@ export function updateProvidersWithSettings(
 
   // Update analyzer with import paths (expand variables like ${workspaceFolder})
   const workspaceBufIncludes = collectWorkspaceBufIncludes(workspaceFolders);
-  const protoPathIncludes = splitProtoPathOptions(settings.protobuf.protoc?.options).paths;
-  const expandInclude = (rawPath: string) => {
-    if (!rawPath?.trim()) {
-      return [];
+
+  const importsByFolder = new Map<string, string[]>();
+  const explicitIncludes = (workspaceFolders.length ? workspaceFolders : ['']).flatMap(folder => {
+    const config = folderSettings.get(folder) ?? settings.protobuf;
+    const imports = explicitImports(folder, config.includes, config.protoc?.options);
+    if (workspaceFolders.length > 1) {
+      importsByFolder.set(folder, imports);
     }
-    const contexts = workspaceFolders.length ? workspaceFolders.map(folder => [folder]) : [[]];
-    return contexts.map(context => {
-      const expanded = expandVariables(rawPath.trim(), context);
-      const mapping = parsePathMapping(expanded);
-      const actual = mapping?.actual ?? expanded;
-      const resolved = context[0] && !path.isAbsolute(actual) ? path.resolve(context[0], actual) : actual;
-      return mapping ? `${mapping.virtual}=${resolved}` : resolved;
-    });
-  };
-  const configuredIncludes = (settings.protobuf.includes ?? []).flatMap(expandInclude);
-  const expandedIncludePaths = [...workspaceBufIncludes, ...protoPathIncludes]
-    .flatMap(expandInclude)
-    .concat(configuredIncludes);
+    return imports;
+  });
+  const expandedIncludePaths = [...workspaceBufIncludes, ...explicitIncludes];
 
   const includePaths: string[] = [];
   const pathMappings: Array<{ virtual: string; actual: string }> = [];
@@ -315,22 +323,10 @@ export function updateProvidersWithSettings(
   }
 
   analyzer.setImportPathMappings(pathMappings);
-  analyzer.setImportPaths(includePaths);
+  analyzer.setImportPaths(includePaths, importsByFolder);
 
   // Update protoc compiler settings
-  const protocSettings = settings.protobuf.protoc;
-  const expandedProtocPath = expandPathSetting(protocSettings.path, workspaceFolders);
-  const expandedCompileAllPath = expandPathSetting(protocSettings.compileAllPath, workspaceFolders);
-  protocCompiler.updateSettings({
-    path: expandedProtocPath || protocSettings.path,
-    compileOnSave: protocSettings.compileOnSave,
-    compileAllPath: expandedCompileAllPath || protocSettings.compileAllPath,
-    useAbsolutePath: protocSettings.useAbsolutePath,
-    // Compiler flags take precedence. Only forward explicit project includes,
-    // never the language server's generated fallback files.
-    options: [...protocSettings.options, ...configuredIncludes.map(include => `--proto_path=${include}`)],
-    excludePatterns: protocSettings.excludePatterns || [],
-  });
+  const protocSettings = configureProtoc(protocCompiler, settings, workspaceFolders);
 
   // Update breaking change detector settings
   const breakingSettings = settings.protobuf.breaking;
@@ -341,6 +337,12 @@ export function updateProvidersWithSettings(
     againstGitRef: breakingSettings.againstGitRef,
     againstFilePath: expandedBreakingFilePath || breakingSettings.againstFilePath,
   });
+
+  // Expand protoSrcsDir with variable substitution
+  const protoSrcsDir = expandVariables(settings.protobuf.protoSrcsDir || '', workspaceFolders);
+  const workspaceIgnorePatterns = (settings.protobuf.workspace?.ignorePatterns || [])
+    .map(pattern => expandVariables(pattern, workspaceFolders).trim())
+    .filter(Boolean);
 
   // Update external linter settings
   const linterSettings = settings.protobuf.externalLinter;
@@ -360,14 +362,22 @@ export function updateProvidersWithSettings(
     protolintConfigPath: expandedProtolintConfigPath || linterSettings.protolintConfigPath,
     apiLinterConfigPath: expandedApiLinterConfigPath || linterSettings.apiLinterConfigPath,
     includePaths,
+    protoSrcsDir,
+    ignorePatterns: workspaceIgnorePatterns,
     runOnSave: linterSettings.runOnSave,
   });
 
-  const configuredBufPath = expandPathSetting(settings.protobuf.buf?.path?.trim(), workspaceFolders);
-  const resolvedBufPath = configuredBufPath || expandedLinterBufPath;
-  if (resolvedBufPath) {
-    formatter.setBufPath(resolvedBufPath);
+  const bufExecutable = (config: Settings['protobuf'], root: string | undefined) => {
+    const configured = config.buf?.path?.trim() || config.externalLinter.bufPath?.trim() || 'buf';
+    const expanded = expandWorkspaceVariables(configured, root ?? '') || 'buf';
+    return root && !path.isAbsolute(expanded) && /[\\/]/.test(expanded) ? path.resolve(root, expanded) : expanded;
+  };
+  const folderExecutables = new Map<string, string>();
+  for (const root of workspaceFolders) {
+    folderExecutables.set(root, bufExecutable(folderSettings.get(root) ?? settings.protobuf, root));
   }
+  const resolvedBufPath = bufExecutable(settings.protobuf, workspaceFolders[0]);
+  formatter.setBufPath(resolvedBufPath, folderExecutables);
 
   // Update clang-format settings
   const clangSettings = settings.protobuf.clangFormat;
@@ -377,14 +387,14 @@ export function updateProvidersWithSettings(
   const resolvedClangPath = expandedClangPath || clangSettings.path || 'clang-format';
   const resolvedClangStyle = expandedClangStyle || clangSettings.style;
   clangFormat.updateSettings({
-    enabled: clangSettings.enabled,
+    enabled: clangEnabled,
     path: resolvedClangPath,
     style: resolvedClangStyle,
     fallbackStyle: clangSettings.fallbackStyle,
     configPath: expandedClangConfigPath || clangSettings.configPath,
   });
 
-  if (clangSettings.enabled) {
+  if (clangEnabled) {
     const configuredPath = clangSettings.path?.trim() || 'clang-format';
     const usedPath = resolvedClangPath;
     let pathDetails = 'resolved via PATH';
@@ -428,7 +438,7 @@ export function updateProvidersWithSettings(
   if (debugSettings) {
     logger.setVerboseLogging(debugSettings.verboseLogging || false);
 
-    const level = LOG_LEVEL_MAP[debugSettings.logLevel?.toLowerCase() || 'info'] || LogLevel.INFO;
+    const level = LOG_LEVEL_MAP[debugSettings.logLevel?.toLowerCase() || 'info'] ?? LogLevel.INFO;
     logger.setLevel(level);
 
     if (debugSettings.verboseLogging) {
@@ -436,14 +446,8 @@ export function updateProvidersWithSettings(
     }
   }
 
-  // Expand protoSrcsDir with variable substitution
-  const protoSrcsDir = expandVariables(settings.protobuf.protoSrcsDir || '', workspaceFolders);
-  const workspaceIgnorePatterns = (settings.protobuf.workspace?.ignorePatterns || [])
-    .map(pattern => expandVariables(pattern, workspaceFolders).trim())
-    .filter(Boolean);
-
   logger.info('Tool configuration summary:');
-  logger.info(`  protoc.path: ${expandedProtocPath || protocSettings.path || 'protoc'}`);
+  logger.info(`  protoc.path: ${protocSettings.path || 'protoc'}`);
   logger.info(`  protoc.compileOnSave: ${protocSettings.compileOnSave}`);
   logger.info(`  buf.path: ${resolvedBufPath ?? 'not configured'}`);
   logger.info(`  externalLinter.enabled: ${linterSettings.enabled} (linter=${linterSettings.linter})`);
@@ -462,15 +466,22 @@ export function updateProvidersWithSettings(
   logger.info(
     `  externalLinter.apiLinterConfigPath: ${expandedApiLinterConfigPath || linterSettings.apiLinterConfigPath || 'not configured'}`
   );
-  logger.info(`  clangFormat.path: ${resolvedClangPath} (enabled=${clangSettings.enabled})`);
+  logger.info(`  clangFormat.path: ${resolvedClangPath} (enabled=${clangEnabled})`);
   logger.info(`  includePaths: ${includePaths.join(', ') || '(none)'}`);
   logger.info(`  protoSrcsDir: ${protoSrcsDir || '(workspace root)'}`);
   logger.info(`  workspace.ignorePatterns: ${workspaceIgnorePatterns.join(', ') || '(none)'}`);
 
-  // Return the user-configured include paths (expanded) and protoSrcsDir for scanning
-  // Note: includePaths already computed above with variable expansion
+  // A Buf module in the workspace supplies an import prefix, but its files
+  // are already discovered by the filtered workspace scan. Only scan it
+  // separately when the user explicitly includes it as a dependency root.
+  const explicitRoots = new Set(explicitIncludes.map(p => path.normalize(parsePathMapping(p)?.actual ?? p)));
   return {
-    includePaths: includePaths.filter(p => p !== wellKnownIncludePath && p !== wellKnownCacheDir),
+    includePaths: includePaths.filter(
+      p =>
+        p !== wellKnownIncludePath &&
+        p !== wellKnownCacheDir &&
+        (explicitRoots.has(path.normalize(p)) || !workspaceFolders.some(folder => isInsideRoot(folder, p)))
+    ),
     protoSrcsDir,
     workspaceIgnorePatterns,
   };

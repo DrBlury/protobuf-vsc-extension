@@ -4,6 +4,8 @@
 import * as vscode from 'vscode';
 import type { LanguageClient } from 'vscode-languageclient/node';
 import type { TextEdit } from 'vscode-languageserver/node';
+import { TextDocument } from 'vscode-languageserver-textdocument';
+import { maskComments } from '../../shared/sourceTokens';
 import { REQUEST_METHODS, VALIDATION_MESSAGES } from '../../server/utils/constants';
 import { createWorkspaceEditFromTextEdits, isDocumentUnchanged, textEditToVSCodeRange } from '../utils/textEditHelpers';
 
@@ -25,29 +27,32 @@ async function getTargetDocument(uri?: DocumentTarget): Promise<vscode.TextDocum
   return document;
 }
 
-function describeChange(document: vscode.TextDocument, edit: TextEdit) {
+function describeChange(document: TextDocument, edit: TextEdit) {
   const { start, end } = edit.range;
-  if (
-    start.line < 0 ||
-    start.line >= document.lineCount ||
-    start.line !== end.line ||
-    start.character < 0 ||
-    !/^-?\d+$/.test(edit.newText)
-  ) {
+  const valid = (position: Position) => {
+    const actual = document.positionAt(document.offsetAt(position));
+    return position.line === actual.line && position.character === actual.character;
+  };
+  if (!valid(start) || !valid(end) || document.offsetAt(end) <= document.offsetAt(start)) {
     return undefined;
   }
-  const line = document.lineAt(start.line).text;
-  const before = line.slice(start.character, end.character);
-  if (
-    end.character <= start.character ||
-    end.character > line.length ||
-    !/^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)$/.test(before)
-  ) {
+  // A signed enum value can span lines. Only accept an edit that preserves
+  // every character between the sign and the original magnitude.
+  const source = document.getText(edit.range);
+  const match = /^([+-]?)(\s*)(0[xX][0-9a-fA-F]+|\d+)$/.exec(maskComments(source));
+  if (!match || (!match[1] && match[2])) {
     return undefined;
   }
-  const name = /([A-Za-z_]\w*)\s*=\s*$/.exec(line.slice(0, start.character))?.[1];
+  const between = source.slice(match[1]!.length, source.length - match[3]!.length);
+  const after = edit.newText.slice(between.length);
+  if (!edit.newText.startsWith(between) || !/^-?\d+$/.test(after)) {
+    return undefined;
+  }
+  const before = match[1]! + match[3]!;
+  const prefix = document.getText({ start: { line: start.line, character: 0 }, end: start });
+  const name = /([A-Za-z_]\w*)\s*=\s*$/.exec(prefix)?.[1];
   return {
-    label: (name ? name + '   ' : '') + before + ' → ' + edit.newText,
+    label: (name ? name + '   ' : '') + before + ' → ' + after,
     description: 'Line ' + (start.line + 1),
     range: textEditToVSCodeRange(edit),
   };
@@ -57,14 +62,17 @@ function describeChange(document: vscode.TextDocument, edit: TextEdit) {
 // to the original tag, and dismissing either view cancels the command.
 async function confirmChanges(document: vscode.TextDocument, version: number, scope: string, edits: TextEdit[]) {
   const rows = [];
+  const source = TextDocument.create(document.uri.toString(), 'proto', version, document.getText());
+  let previousEnd = 0;
   for (const edit of edits) {
-    const row = describeChange(document, edit);
-    if (!row) {
+    const row = describeChange(source, edit);
+    if (!row || source.offsetAt(edit.range.start) < previousEnd) {
       vscode.window.showErrorMessage(
         'Could not match the proposed numbers to the current document. Run the command again.'
       );
       return false;
     }
+    previousEnd = source.offsetAt(edit.range.end);
     rows.push(row);
   }
   const count = rows.length;

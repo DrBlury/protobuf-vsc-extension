@@ -15,6 +15,13 @@ describe('Buf dependencies', () => {
     expect(addBufDependencies(updated, ['buf.build/acme/api'])).toBe(updated);
   });
 
+  it('keeps pinned versions when suggesting a module and preserves CRLF when extending the list', () => {
+    const content = 'version: v2\r\ndeps:\r\n  - buf.build/acme/api:v1.2.3\r\n';
+    const updated = addBufDependencies(content, ['buf.build/acme/api', 'buf.build/acme/other']);
+    expect(readBufDependencies(updated)).toEqual(['buf.build/acme/api:v1.2.3', 'buf.build/acme/other']);
+    expect(updated).not.toMatch(/(?<!\r)\n/);
+  });
+
   it('ignores comments containing deps and safely quotes module text', () => {
     const module = 'value\nlint:\n  use: []';
     const updated = addBufDependencies('version: v2\n# deps: []\n', [module]);

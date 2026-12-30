@@ -42,7 +42,7 @@ let mockReadFile: jest.Mock;
 let mockWriteFile: jest.Mock;
 
 jest.mock('path', () => ({
-  join: (...args: string[]) => args.join('/'),
+  ...jest.requireActual('path').posix,
 }));
 
 const mockStdout = {
@@ -181,7 +181,7 @@ describe('RegistryManager', () => {
 
     it('should run buf mod init when user chooses to create buf.yaml', async () => {
       mockVscode.window.showInputBox.mockResolvedValue('buf.build/test/module');
-      mockFileExists.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      mockFileExists.mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
       mockVscode.window.showInformationMessage.mockResolvedValue('Yes');
       mockReadFile.mockResolvedValue('version: v1\nname: test\n');
 
@@ -189,7 +189,7 @@ describe('RegistryManager', () => {
       await flushPromisesAndTimers();
       await addPromise;
 
-      expect(mockSpawn).toHaveBeenCalledWith('buf', ['mod', 'init'], { cwd: '/test/workspace' });
+      expect(mockSpawn).toHaveBeenCalledWith('buf', ['mod', 'init'], { cwd: '/test/workspace', shell: false });
     });
 
     it('should return early when user declines to create buf.yaml', async () => {
@@ -211,6 +211,60 @@ describe('RegistryManager', () => {
       );
       expect(mockWriteFile).not.toHaveBeenCalled();
       expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
+    it('asks which project to update without an active document and leaves files untouched on cancellation', async () => {
+      const second = { uri: mockVscode.Uri.file('/second') };
+      mockVscode.workspace.workspaceFolders = [{ uri: mockVscode.Uri.file('/first') }, second];
+      const pick = jest.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(second);
+      Object.assign(mockVscode.window, { showWorkspaceFolderPick: pick });
+      mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
+      await registryManager.addDependency();
+      expect(mockWriteFile).not.toHaveBeenCalled();
+      expect(mockSpawn).not.toHaveBeenCalled();
+      await registryManager.addDependency();
+      expect(mockWriteFile).toHaveBeenCalledWith('/second/buf.yaml', expect.stringContaining('buf.build/new/module'));
+      expect(mockSpawn).toHaveBeenCalledWith('buf', ['dep', 'update'], { cwd: '/second', shell: false });
+    });
+
+    it('updates the module containing the active editor using that workspace tool path', async () => {
+      mockVscode.workspace.workspaceFolders = [{ uri: { fsPath: '/first' } }, { uri: { fsPath: '/second' } }];
+      mockVscode.workspace.getWorkspaceFolder.mockReturnValue({ uri: { fsPath: '/second' } });
+      mockVscode.window.activeTextEditor = { document: { uri: { fsPath: '/second/api/v1/item.proto' } } };
+      mockFileExists.mockImplementation(async file => file === '/second/api/buf.yaml' || file === '/first/buf.yaml');
+      mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
+      (mockVscode.workspace.getConfiguration as jest.Mock).mockImplementation((_section, resource) => ({
+        get: (key: string) =>
+          key === 'buf.path' && resource?.fsPath.startsWith('/second/') ? '${workspaceFolder}/tools/buf' : undefined,
+      }));
+      try {
+        await registryManager.addDependency();
+        expect(mockWriteFile).toHaveBeenCalledWith(
+          '/second/api/buf.yaml',
+          expect.stringContaining('buf.build/new/module')
+        );
+        expect(mockSpawn).toHaveBeenCalledWith('/second/tools/buf', ['dep', 'update'], {
+          cwd: '/second/api',
+          shell: false,
+        });
+      } finally {
+        mockVscode.window.activeTextEditor = undefined;
+        mockVscode.workspace.getWorkspaceFolder.mockReset();
+      }
+    });
+
+    it('does not replace a configuration with unsaved edits', async () => {
+      const workspace = mockVscode.workspace as any;
+      workspace.textDocuments = [{ uri: { fsPath: '/test/workspace/buf.yaml' }, isDirty: true }];
+      mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
+      try {
+        await registryManager.addDependency();
+        expect(mockWriteFile).not.toHaveBeenCalled();
+        expect(mockSpawn).not.toHaveBeenCalled();
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('unsaved'));
+      } finally {
+        workspace.textDocuments = [];
+      }
     });
 
     it('should add dependency to existing deps section', async () => {
@@ -269,7 +323,7 @@ describe('RegistryManager', () => {
       await flushPromisesAndTimers();
       await addPromise;
 
-      expect(mockSpawn).toHaveBeenCalledWith('buf', ['dep', 'update'], { cwd: '/test/workspace' });
+      expect(mockSpawn).toHaveBeenCalledWith('buf', ['dep', 'update'], { cwd: '/test/workspace', shell: false });
     });
 
     it('should show success message after adding dependency', async () => {
@@ -306,6 +360,26 @@ describe('RegistryManager', () => {
       expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(
         expect.stringContaining('Failed to add dependency')
       );
+    });
+
+    it('does not claim the lock was updated when Buf ignored a .yml config', async () => {
+      mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
+      mockFileExists.mockImplementation(async file => file.endsWith('/buf.yml'));
+      mockStderr.on.mockImplementation((event: string, callback: (data: Buffer) => void) => {
+        if (event === 'data') {
+          callback(Buffer.from('WARN No configured dependencies were found to update in ".".'));
+        }
+        return mockStderr;
+      });
+      await registryManager.addDependency();
+      expect(mockWriteFile).toHaveBeenCalledWith(
+        '/test/workspace/buf.yml',
+        expect.stringContaining('buf.build/new/module')
+      );
+      expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(
+        expect.stringContaining('use the filename buf.yaml')
+      );
+      expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
     });
 
     it('should handle buf command failure', async () => {
@@ -373,6 +447,19 @@ describe('RegistryManager', () => {
       expect(mockSpawn).toHaveBeenCalledWith('/custom/path/buf', expect.any(Array), expect.any(Object));
     });
 
+    it.each([
+      { source: { defaultValue: 'buf' }, executable: '/fallback/buf' },
+      { source: { defaultValue: 'buf', workspaceFolderValue: 'buf' }, executable: 'buf' },
+    ])('distinguishes an explicit executable from the contributed default $source', async ({ source, executable }) => {
+      mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
+      (mockVscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+        get: (key: string) => (key === 'buf.path' ? 'buf' : '/fallback/buf'),
+        inspect: (key: string) => (key === 'buf.path' ? source : undefined),
+      });
+      await registryManager.addDependency();
+      expect(mockSpawn).toHaveBeenCalledWith(executable, ['dep', 'update'], expect.any(Object));
+    });
+
     it('should fallback to externalLinter.bufPath if buf.path is not set', async () => {
       mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
       mockFileExists.mockResolvedValue(true);
@@ -400,7 +487,7 @@ describe('RegistryManager', () => {
     });
   });
 
-  describe('runBufCommand (private)', () => {
+  describe('Buf command output', () => {
     it('should capture stdout output', async () => {
       mockVscode.window.showInputBox.mockResolvedValue('buf.build/new/module');
       mockFileExists.mockResolvedValue(true);

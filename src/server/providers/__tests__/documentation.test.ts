@@ -23,9 +23,195 @@ describe('DocumentationProvider', () => {
   });
 
   describe('getDocumentation', () => {
+    it('documents reserved names, number ranges and extension ranges on the declaring type', () => {
+      const uri = 'file:///reserved.proto';
+      parseAndUpdate(
+        uri,
+        `
+        syntax = "proto2";
+        message Entry {
+          reserved 2, 4 to 7;
+          reserved "old_id", "old_name";
+          extensions 100 to max;
+          enum State { NONE = 0; reserved 5 to 9; reserved "REMOVED"; }
+        }
+      `
+      );
+      expect(docProvider.getDocumentation(uri)?.messages[0]).toMatchObject({
+        reservedNames: ['old_id', 'old_name'],
+        reservedNumbers: ['2', '4 to 7'],
+        extensionRanges: ['100 to max'],
+        nestedEnums: [{ reservedNumbers: ['5 to 9'], reservedNames: ['REMOVED'] }],
+      });
+    });
+    it('keeps extension fields in their declaring scope even if the extended type is imported', () => {
+      const uri = 'file:///options.proto';
+      parseAndUpdate(
+        uri,
+        [
+          'syntax = "proto2";',
+          'import "shared.proto";',
+          'extend shared.Record {',
+          '  // Language tag',
+          '  optional string locale = 101 [deprecated = true];',
+          '  repeated group ItemData = 100 { optional int32 id = 1; }',
+          '}',
+          'message Owner { extend shared.Record { optional string label = 102; } }',
+        ].join('\n')
+      );
+      const doc = docProvider.getDocumentation(uri)!;
+      expect(doc).toMatchObject({
+        extensions: [
+          {
+            type: 'shared.Record',
+            fields: [
+              {
+                name: 'itemdata',
+                type: 'ItemData',
+                number: 100,
+                sourceName: 'ItemData',
+                namePosition: { line: 5, character: 17 },
+              },
+              {
+                name: 'locale',
+                number: 101,
+                modifier: 'optional',
+                deprecated: true,
+                comments: expect.stringContaining('Language tag'),
+                namePosition: { line: 4, character: 18 },
+              },
+            ],
+          },
+        ],
+      });
+      expect(doc.messages.find(m => m.name === 'Owner')).toMatchObject({
+        fields: [],
+        extensions: [{ type: 'shared.Record', fields: [{ name: 'label', number: 102 }] }],
+      });
+    });
+
+    it('retains the source position of table entries when sorting by tag number', () => {
+      const uri = 'file:///members.proto';
+      parseAndUpdate(
+        uri,
+        [
+          'message Record {',
+          '  string title = 3;',
+          '  map<string, int32> ids = 2;',
+          '  oneof mode { int32 code = 1; }',
+          '  enum Order { FIRST = 0; }',
+          '}',
+        ].join('\n')
+      );
+      expect(docProvider.getDocumentation(uri)?.messages[0]).toMatchObject({
+        fields: [
+          { name: 'code', namePosition: { line: 3, character: 21 } },
+          { name: 'ids', namePosition: { line: 2, character: 21 } },
+          { name: 'title', namePosition: { line: 1, character: 9 } },
+        ],
+        nestedEnums: [{ values: [{ name: 'FIRST', namePosition: { line: 4, character: 15 } }] }],
+      });
+    });
+
     it('should return null for non-existent file', () => {
       const doc = docProvider.getDocumentation('file:///nonexistent.proto');
       expect(doc).toBeNull();
+    });
+
+    it('uses the decoded URI basename and exact positions of repeated nested names', () => {
+      const uri = 'vscode-remote://host/work/test%20%231.proto?version=23#selection';
+      parseAndUpdate(
+        uri,
+        [
+          '// message Entry {}',
+          'message First { message Entry {} }',
+          'message Second { message Entry {} enum State { NONE = 0; } }',
+          'service Api { rpc Get(First) returns (Second); }',
+        ].join('\n')
+      );
+
+      const doc = docProvider.getDocumentation(uri)!;
+      expect(doc.fileName).toBe('test #1.proto');
+      expect(doc.messages[1]!.nestedMessages![0]!.namePosition).toEqual({ line: 2, character: 25 });
+      expect(doc.messages[1]!.nestedEnums![0]!.namePosition).toEqual({ line: 2, character: 39 });
+      expect(doc.services[0]!.namePosition).toEqual({ line: 3, character: 8 });
+      expect(doc.services[0]!.rpcs![0]!.namePosition).toEqual({ line: 3, character: 18 });
+    });
+
+    it('documents group types declared in file and message extensions in their lexical scope', () => {
+      const uri = 'file:///extended.proto';
+      parseAndUpdate(
+        uri,
+        [
+          'syntax = "proto2";',
+          'message Log { extensions 100 to 199; }',
+          'extend Log { optional group Meta = 100 { optional string label = 1; } }',
+          'message Holder { extend Log { optional group Data = 101 { optional int32 id = 1; } } }',
+        ].join('\n')
+      );
+      const doc = docProvider.getDocumentation(uri)!;
+      expect(doc.messages.find(m => m.name === 'Meta')).toMatchObject({ kind: 'group', fields: [{ name: 'label' }] });
+      expect(doc.messages.find(m => m.name === 'Holder')).toMatchObject({
+        fields: [],
+        nestedMessages: [{ fullName: 'Holder.Data', kind: 'group', fields: [{ name: 'id' }] }],
+      });
+    });
+
+    it('documents proto2 groups as fields and nested types, including group field options', () => {
+      const uri = 'file:///group.proto';
+      parseAndUpdate(
+        uri,
+        `syntax = "proto2";
+        message Log {
+          repeated group LogEntry = 1 [deprecated = true] {
+            optional string text = 2;
+            optional group Context = 3 { optional uint64 id = 4; }
+          }
+        }`
+      );
+      const log = docProvider.getDocumentation(uri)!.messages[0]!;
+      expect(log.fields).toMatchObject([
+        {
+          name: 'logentry',
+          type: 'LogEntry',
+          number: 1,
+          modifier: 'repeated',
+          deprecated: true,
+          options: ['deprecated = true'],
+        },
+      ]);
+      expect(log.nestedMessages).toMatchObject([
+        {
+          kind: 'group',
+          fullName: 'Log.LogEntry',
+          fields: [{ name: 'text' }, { name: 'context' }],
+          nestedMessages: [{ fullName: 'Log.LogEntry.Context', fields: [{ name: 'id' }] }],
+        },
+      ]);
+    });
+
+    it('keeps enum and RPC options, including aggregate and identifier values', () => {
+      const uri = 'file:///options.proto';
+      parseAndUpdate(
+        uri,
+        `syntax = "proto3";
+        option optimize_for = SPEED;
+        enum State { NONE = 0 [deprecated = true]; }
+        message Request {}
+        service Api {
+          rpc Get (Request) returns (Request) {
+            option (google.api.http) = {get: "/get"};
+            option idempotency_level = NO_SIDE_EFFECTS;
+          }
+        }`
+      );
+      const doc = docProvider.getDocumentation(uri)!;
+      expect(doc.options).toContain('optimize_for = SPEED');
+      expect(doc.enums[0]!.values![0]!.options).toContain('deprecated = true');
+      expect(doc.services[0]!.rpcs![0]!.options).toEqual([
+        '(google.api.http) = { get : "/get" }',
+        'idempotency_level = NO_SIDE_EFFECTS',
+      ]);
     });
 
     it('should return basic documentation for simple proto file', () => {
@@ -379,7 +565,7 @@ describe('DocumentationProvider', () => {
         syntax = "proto3";
 
         message User {
-          map<string, int32> scores = 1;
+          map<string, int32> scores = 1 [deprecated = true];
           map<string, Address> addresses = 2;
         }
 
@@ -395,6 +581,8 @@ describe('DocumentationProvider', () => {
       expect(message.fields).toHaveLength(2);
       expect(message.fields![0]!.name).toBe('scores');
       expect(message.fields![0]!.type).toBe('map<string, int32>');
+      expect(message.fields![0]!.deprecated).toBe(true);
+      expect(message.fields![0]!.options).toEqual(['deprecated = true']);
       expect(message.fields![1]!.name).toBe('addresses');
       expect(message.fields![1]!.type).toBe('map<string, Address>');
     });

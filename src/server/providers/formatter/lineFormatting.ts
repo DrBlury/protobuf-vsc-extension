@@ -3,7 +3,7 @@
  */
 
 import type { AlignmentData, FormatterSettings } from './types';
-import { parseMapTypes } from './alignment';
+import { fieldAssignment } from './alignment';
 
 /**
  * Get indent string for a given level
@@ -24,6 +24,18 @@ export function formatLine(
   settings: FormatterSettings,
   originalLine?: string
 ): string {
+  return formatLineWithAlignment(line, indentLevel, undefined, settings, originalLine);
+}
+
+/** Range and document formatting share the same source-preserving field handling. */
+export function formatLineWithAlignment(
+  line: string,
+  indentLevel: number,
+  alignmentData: AlignmentData | undefined,
+  settings: FormatterSettings,
+  originalLine?: string
+): string {
+  const alignment = alignmentData?.isOptionBlock ? undefined : alignmentData;
   const indent = getIndent(indentLevel, settings);
 
   // Handle comment-only lines - preserve original indentation for continuation comments
@@ -38,16 +50,15 @@ export function formatLine(
     return indent + line;
   }
 
-  // Handle multi-line field declaration start (e.g., "float value =" or "float value = // comment")
-  // When preserveMultiLineFields is enabled, these should be preserved
-  const multiLineFieldStart = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\/\/.*)?$/);
-  if (multiLineFieldStart) {
-    const [, modifier, type, name, comment] = multiLineFieldStart;
-    const commentPart = comment ? ` ${comment}` : '';
-    if (modifier) {
-      return `${indent}${modifier} ${type} ${name} =${commentPart}`;
+  const field = fieldAssignment(line);
+  if (field) {
+    const { type, name, tail } = field;
+    if (!tail || tail.startsWith('//')) {
+      return `${indent}${type} ${name} =${tail ? ' ' + tail : ''}`;
     }
-    return `${indent}${type} ${name} =${commentPart}`;
+    if (/^\d/.test(tail)) {
+      return `${indent}${type.padEnd(alignment?.maxTypeLength ?? 0)} ${name.padEnd(alignment?.maxFieldNameLength ?? 0)} = ${tail}`;
+    }
   }
 
   // Handle multi-line field continuation (e.g., "    1;  // comment")
@@ -60,29 +71,11 @@ export function formatLine(
     return `${continuationIndent}${number}${space && !/^[;,]/.test(rest!) ? ' ' : ''}${rest}`;
   }
 
-  // Format field definitions with alignment
-  const fieldMatch = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\d+)(.*)$/);
-  if (fieldMatch) {
-    const [, modifier, type, name, number, rest] = fieldMatch;
-    if (modifier) {
-      return `${indent}${modifier} ${type} ${name} = ${number}${rest}`;
-    }
-    return `${indent}${type} ${name} = ${number}${rest}`;
-  }
-
-  // Format map fields
-  const mapMatch = line.match(/^map\s*<(.+)>\s+(\w+)\s*=\s*(\d+)(.*)$/);
-  if (mapMatch) {
-    const [, mapContent, name, number, rest] = mapMatch;
-    const { keyType, valueType } = parseMapTypes(mapContent!);
-    return `${indent}map<${keyType}, ${valueType}> ${name} = ${number}${rest}`;
-  }
-
   // Format enum values while preserving all options and trailing comments
   const enumValueMatch = line.match(/^(\w+)\s*=\s*(-?\d+)(.*)$/);
   if (enumValueMatch && !line.match(/^(option|syntax|edition)\s/)) {
     const [, name, value, rest] = enumValueMatch;
-    return `${indent}${name} = ${value}${rest}`;
+    return `${indent}${name!.padEnd(alignment?.maxFieldNameLength ?? 0)} = ${value}${rest}`;
   }
 
   // Format declarations (message, enum, service, etc.)
@@ -103,98 +96,14 @@ export function formatLine(
   const optionKeyMatch = line.match(/^(\w+)\s*:\s*(.*)$/);
   if (optionKeyMatch) {
     const [, key, value] = optionKeyMatch;
-    return `${indent}${key}: ${value}`;
+    return `${indent}${key}:${value ? ' ' + value : ''}`;
   }
 
-  // Format syntax/edition/package/import statements (no indent)
-  if (
-    line.startsWith('syntax') ||
-    line.startsWith('edition') ||
-    line.startsWith('package') ||
-    line.startsWith('import')
-  ) {
+  if (/^(?:syntax|edition|package|import)\b/.test(line)) {
     return line;
   }
 
   return indent + line;
-}
-
-/**
- * Format a field line with alignment
- */
-export function formatLineWithAlignment(
-  line: string,
-  indentLevel: number,
-  alignmentData: AlignmentData | undefined,
-  settings: FormatterSettings,
-  originalLine?: string
-): string {
-  if (!alignmentData || alignmentData.isOptionBlock) {
-    return formatLine(line, indentLevel, settings, originalLine);
-  }
-
-  const indent = getIndent(indentLevel, settings);
-  const { maxFieldNameLength, maxTypeLength } = alignmentData;
-
-  // Handle comment-only lines - preserve original indentation for continuation comments
-  if (line.startsWith('//') || line.startsWith('/*')) {
-    if (originalLine !== undefined) {
-      const originalIndent = originalLine.match(/^(\s*)/)?.[1] || '';
-      return originalIndent + line;
-    }
-    return indent + line;
-  }
-
-  // Handle multi-line field declaration start (e.g., "float value =" or "float value = // comment")
-  const multiLineFieldStart = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\/\/.*)?$/);
-  if (multiLineFieldStart) {
-    const [, modifier, type, name, comment] = multiLineFieldStart;
-    const commentPart = comment ? ` ${comment}` : '';
-    if (modifier) {
-      return `${indent}${modifier} ${type} ${name} =${commentPart}`;
-    }
-    return `${indent}${type} ${name} =${commentPart}`;
-  }
-
-  // Handle multi-line field continuation (e.g., "    1;  // comment")
-  const multiLineContinuation = line.match(/^(\d+)(\s*)(.*)$/);
-  if (multiLineContinuation) {
-    const [, number, space, rest] = multiLineContinuation;
-    const continuationIndent = getIndent(indentLevel + 2, settings);
-    return `${continuationIndent}${number}${space && !/^[;,]/.test(rest!) ? ' ' : ''}${rest}`;
-  }
-
-  // Format field definitions with alignment
-  const fieldMatch = line.match(/^(?:(optional|required|repeated)\s+)?(\S+)\s+(\w+)\s*=\s*(\d+)(.*)$/);
-  if (fieldMatch) {
-    const [, modifier, type, name, number, rest] = fieldMatch;
-    const typeWithModifier = modifier ? `${modifier} ${type}` : type!;
-    const typePadding = ' '.repeat(Math.max(0, maxTypeLength - typeWithModifier.length));
-    const namePadding = ' '.repeat(Math.max(0, maxFieldNameLength - name!.length));
-    return `${indent}${typeWithModifier}${typePadding} ${name}${namePadding} = ${number}${rest}`;
-  }
-
-  // Format map fields with alignment
-  const mapMatch = line.match(/^map\s*<(.+)>\s+(\w+)\s*=\s*(\d+)(.*)$/);
-  if (mapMatch) {
-    const [, mapContent, name, number, rest] = mapMatch;
-    const { keyType, valueType } = parseMapTypes(mapContent!);
-    const mapType = `map<${keyType}, ${valueType}>`;
-    const typePadding = ' '.repeat(Math.max(0, maxTypeLength - mapType.length));
-    const namePadding = ' '.repeat(Math.max(0, maxFieldNameLength - name!.length));
-    return `${indent}${mapType}${typePadding} ${name}${namePadding} = ${number}${rest}`;
-  }
-
-  // Format enum values with alignment
-  const enumValueMatch = line.match(/^(\w+)\s*=\s*(-?\d+)(.*)$/);
-  if (enumValueMatch && !line.match(/^(option|syntax|edition)\s/)) {
-    const [, name, value, rest] = enumValueMatch;
-    const namePadding = ' '.repeat(Math.max(0, maxFieldNameLength - name!.length));
-    return `${indent}${name}${namePadding} = ${value}${rest}`;
-  }
-
-  // For other lines, use standard formatting
-  return formatLine(line, indentLevel, settings);
 }
 
 /**
@@ -220,7 +129,7 @@ export function formatOptionLine(
   if (keyValueMatch) {
     const [, key, value] = keyValueMatch;
     const keyPadding = ' '.repeat(Math.max(0, maxKeyLength - key!.length));
-    return `${indent}${key}${keyPadding}: ${value}`;
+    return `${indent}${key}${keyPadding}:${value ? ' ' + value : ''}`;
   }
 
   // For other lines (like closing braces, expressions), just add indent

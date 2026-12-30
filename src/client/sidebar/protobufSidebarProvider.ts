@@ -2,11 +2,15 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import {
   discoverWorkspaceFiles,
+  expandWorkspaceVariables,
+  isInsideRoot,
+  workspaceSourceRoot,
   hasSymlinkedPathComponentSync,
   WorkspacePathFilter,
 } from '../../shared/workspaceFileDiscovery';
 
 const WORKSPACE_SCAN_DEBOUNCE_MS = 300;
+const BUF_CONFIG_NAMES = ['buf.yaml', 'buf.yml'];
 
 /**
  * Section IDs for the sidebar
@@ -84,7 +88,9 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
   private _onDidChangeTreeData = new vscode.EventEmitter<TreeItemType | undefined | null | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
-  private protoFileCount = 0;
+  private disposed = false;
+  private protoUris = new Set<string>();
+  private serviceCounts: readonly [string, number][] = [];
   private serviceCount = 0;
   private hasBufConfig = false;
   private readonly betaFeaturesEnabled: boolean;
@@ -123,7 +129,9 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
           if (this.scanTimer) {
             clearTimeout(this.scanTimer);
           }
+          this.disposed = true;
           this.disposeWatchers();
+          this._onDidChangeTreeData.dispose();
         },
       }
     );
@@ -133,7 +141,26 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
     this.scheduleScan(0);
   }
 
+  setServiceCounts(counts: readonly [string, number][]): void {
+    if (this.disposed) {
+      return;
+    }
+    this.serviceCounts = counts;
+    const total = this.countWorkspaceServices();
+    if (total !== this.serviceCount) {
+      this.serviceCount = total;
+      this._onDidChangeTreeData.fire();
+    }
+  }
+
+  private countWorkspaceServices(): number {
+    return this.serviceCounts.reduce((total, [uri, count]) => (this.protoUris.has(uri) ? total + count : total), 0);
+  }
+
   private scheduleScan(delay = WORKSPACE_SCAN_DEBOUNCE_MS): void {
+    if (this.disposed) {
+      return;
+    }
     if (this.scanTimer) {
       clearTimeout(this.scanTimer);
     }
@@ -150,14 +177,12 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
       const watcher = vscode.workspace.createFileSystemWatcher(pattern);
       watcher.onDidCreate(uri => this.scheduleScanForUri(uri));
       watcher.onDidDelete(uri => this.scheduleScanForUri(uri));
-      watcher.onDidChange(uri => this.scheduleScanForUri(uri));
       this.watcherDisposables.push(watcher);
     }
 
-    const bufWatcher = vscode.workspace.createFileSystemWatcher('**/buf.yaml');
+    const bufWatcher = vscode.workspace.createFileSystemWatcher('**/buf.{yaml,yml}');
     bufWatcher.onDidCreate(uri => this.scheduleScanForUri(uri));
     bufWatcher.onDidDelete(uri => this.scheduleScanForUri(uri));
-    bufWatcher.onDidChange(uri => this.scheduleScanForUri(uri));
     this.watcherDisposables.push(bufWatcher);
 
     const gitIgnoreWatcher = vscode.workspace.createFileSystemWatcher('**/.gitignore');
@@ -188,16 +213,8 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
 
     const rootDir = folder.uri.fsPath;
     const scanRoot = this.getProtoScanRoot(folder);
-    if (uri.fsPath.endsWith('.proto')) {
-      const relativeToScanRoot = path.relative(path.resolve(scanRoot), path.resolve(uri.fsPath));
-      const isInScanRoot =
-        relativeToScanRoot === '' ||
-        (!path.isAbsolute(relativeToScanRoot) &&
-          relativeToScanRoot !== '..' &&
-          !relativeToScanRoot.startsWith(`..${path.sep}`));
-      if (!isInScanRoot) {
-        return;
-      }
+    if (uri.fsPath.endsWith('.proto') && !isInsideRoot(scanRoot, uri.fsPath)) {
+      return;
     }
 
     const ignorePatterns = this.getIgnorePatterns(folder);
@@ -245,18 +262,7 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
   private getProtoScanRoot(folder: vscode.WorkspaceFolder): string {
     const config = vscode.workspace.getConfiguration('protobuf', folder.uri);
     const configuredValue = config.get<unknown>('protoSrcsDir', '');
-    const configured = typeof configuredValue === 'string' ? configuredValue.trim() : '';
-    if (!configured) {
-      return folder.uri.fsPath;
-    }
-
-    const expanded = configured.replace(/\$\{workspaceFolder\}/g, folder.uri.fsPath);
-    const candidate = path.resolve(path.isAbsolute(expanded) ? expanded : path.join(folder.uri.fsPath, expanded));
-    const relative = path.relative(path.resolve(folder.uri.fsPath), candidate);
-    const isInsideWorkspace =
-      relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
-
-    return isInsideWorkspace ? candidate : folder.uri.fsPath;
+    return workspaceSourceRoot(folder.uri.fsPath, typeof configuredValue === 'string' ? configuredValue : '');
   }
 
   private getIgnorePatterns(folder: vscode.WorkspaceFolder): string[] {
@@ -268,7 +274,7 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
 
     return configured
       .filter((pattern): pattern is string => typeof pattern === 'string')
-      .map(pattern => pattern.replace(/\$\{workspaceFolder\}/g, folder.uri.fsPath).trim())
+      .map(pattern => expandWorkspaceVariables(pattern, folder.uri.fsPath).trim())
       .filter(Boolean);
   }
 
@@ -294,10 +300,10 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
             rootDir,
             ignorePatterns,
             fileExtensions: ['.proto'],
-            fileNames: ['buf.yaml'],
+            fileNames: BUF_CONFIG_NAMES,
           });
           protoPaths.push(...discovered.filter(filePath => filePath.endsWith('.proto')));
-          hasBufConfig ||= discovered.some(filePath => path.basename(filePath) === 'buf.yaml');
+          hasBufConfig ||= discovered.some(filePath => BUF_CONFIG_NAMES.includes(path.basename(filePath)));
           continue;
         }
 
@@ -314,32 +320,18 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
             rootDir,
             ignorePatterns,
             fileExtensions: [],
-            fileNames: ['buf.yaml'],
+            fileNames: BUF_CONFIG_NAMES,
             maxResults: 1,
           });
           hasBufConfig = bufConfigs.length > 0;
         }
       }
 
-      const protoFiles = protoPaths.map(filePath => vscode.Uri.file(filePath));
-      this.protoFileCount = protoFiles.length;
-
-      // Count services
-      let services = 0;
-      for (const file of protoFiles.slice(0, 50)) {
-        // Limit for performance
-        try {
-          const doc = await vscode.workspace.openTextDocument(file);
-          const text = doc.getText();
-          const matches = text.match(/\bservice\s+\w+/g);
-          if (matches) {
-            services += matches.length;
-          }
-        } catch {
-          // Skip files that can't be read
-        }
+      if (this.disposed || this.rescanRequested || this.scanTimer) {
+        return;
       }
-      this.serviceCount = services;
+      this.protoUris = new Set(protoPaths.map(filePath => vscode.Uri.file(filePath).toString()));
+      this.serviceCount = this.countWorkspaceServices();
       this.hasBufConfig = hasBufConfig;
 
       this._onDidChangeTreeData.fire();
@@ -375,7 +367,12 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
       new SectionItem('analysis', 'ANALYZE & COMPARE', 'graph'),
       new SectionItem('registry', 'BUF REGISTRY', 'cloud'),
       new SectionItem('help', 'HELP', 'question'),
-      new SectionItem('workspace', 'WORKSPACE INSIGHTS', 'folder-opened', `${this.protoFileCount} files`),
+      new SectionItem(
+        'workspace',
+        'WORKSPACE INSIGHTS',
+        'folder-opened',
+        `${this.protoUris.size} file${this.protoUris.size === 1 ? '' : 's'}`
+      ),
     ];
 
     if (this.betaFeaturesEnabled) {
@@ -463,21 +460,21 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
 
     items.push(
       new InfoItem(
-        `${this.protoFileCount} Proto Files`,
-        this.protoFileCount > 0 ? 'in workspace' : 'none found',
+        `${this.protoUris.size} Proto File${this.protoUris.size === 1 ? '' : 's'}`,
+        this.protoUris.size > 0 ? 'in workspace' : 'none found',
         'file-code',
-        `Found ${this.protoFileCount} .proto files in workspace`,
-        this.protoFileCount > 0 ? 'success' : 'warning'
+        `Found ${this.protoUris.size} .proto file${this.protoUris.size === 1 ? '' : 's'} in workspace`,
+        this.protoUris.size > 0 ? 'success' : 'warning'
       )
     );
 
     if (this.serviceCount > 0) {
       items.push(
         new InfoItem(
-          `${this.serviceCount} gRPC Services`,
+          `${this.serviceCount} gRPC Service${this.serviceCount === 1 ? '' : 's'}`,
           'detected',
           'server',
-          `Found ${this.serviceCount} gRPC service definitions`,
+          `Found ${this.serviceCount} gRPC service definition${this.serviceCount === 1 ? '' : 's'}`,
           'info'
         )
       );
@@ -487,9 +484,9 @@ export class ProtobufSidebarProvider implements vscode.TreeDataProvider<TreeItem
       items.push(
         new InfoItem(
           'Buf Project',
-          'buf.yaml found',
+          'configuration found',
           'verified-filled',
-          'This workspace has a buf.yaml configuration',
+          'This workspace contains buf.yaml or buf.yml',
           'success'
         )
       );

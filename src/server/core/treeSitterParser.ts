@@ -55,12 +55,14 @@ import type {
   ReservedStatement,
   ExtensionsStatement,
   Range,
+  TypeNameRange,
   Position,
 } from './ast';
 import { parseFloatLiteral } from './parser';
 
 import { MAX_FIELD_NUMBER } from './ast';
 import { logger } from '../utils/logger';
+import { recordOptionReferences } from './optionReferences';
 
 let parserInstance: Parser | null = null;
 let initPromise: Promise<void> | null = null;
@@ -417,7 +419,9 @@ export class TreeSitterProtoParser {
       throw new Error('Failed to parse proto file');
     }
     try {
-      return this.convertToAST(tree.rootNode);
+      const file = this.convertToAST(tree.rootNode);
+      recordOptionReferences(file, content);
+      return file;
     } finally {
       // The AST contains only copied values. Release the WASM tree after each edit.
       tree.delete?.();
@@ -584,6 +588,25 @@ export class TreeSitterProtoParser {
     return this.stripDeclarationComments(getText(node)).replace(/\s+/g, '');
   }
 
+  private getTypeRange(node: Node): TypeNameRange {
+    const range: TypeNameRange = nodeToRange(node);
+    if (/\s|\//.test(node.text)) {
+      // Capture the grammar's identifier tokens, excluding dots and comments.
+      // Tree-sitter nodes cannot be retained after the parse tree is released.
+      const identifiers: Range[] = [];
+      const visit = (part: Node): void => {
+        if (part.type === 'identifier') {
+          identifiers.push(nodeToRange(part));
+        } else {
+          getChildren(part).forEach(visit);
+        }
+      };
+      visit(node);
+      range.identifiers = identifiers;
+    }
+    return range;
+  }
+
   private parseSyntax(node: Node): SyntaxStatement {
     const text = getText(node);
     const version = text.includes('proto2') ? 'proto2' : 'proto3';
@@ -609,7 +632,7 @@ export class TreeSitterProtoParser {
 
   private parsePackage(node: Node): PackageStatement {
     const nameNode = getField(node, 'name');
-    const name = nameNode ? getText(nameNode) : '';
+    const name = nameNode ? this.getTypeName(nameNode) : '';
 
     return {
       type: 'package',
@@ -831,7 +854,7 @@ export class TreeSitterProtoParser {
         type: 'field',
         modifier: modifierNode ? (getText(modifierNode) as FieldDefinition['modifier']) : undefined,
         fieldType: this.getTypeName(typeNode),
-        fieldTypeRange: nodeToRange(typeNode),
+        fieldTypeRange: this.getTypeRange(typeNode),
         name: getText(nameNode),
         nameRange: nodeToRange(nameNode),
         number: this.parseIntegerLiteral(getText(numberNode)),
@@ -1026,7 +1049,11 @@ export class TreeSitterProtoParser {
     // Split by comma, but be careful with nested structures
     const parts = this.splitFieldOptions(inner);
 
+    let nextOffset = 1;
     for (const part of parts) {
+      // Repeated options may be identical, or even appear inside an earlier string.
+      const optionIdx = optionsStr.indexOf(part.trim(), nextOffset);
+      nextOffset = optionIdx + part.trim().length;
       // Strip comments from the part before parsing
       const strippedPart = this.stripComments(part);
       const trimmed = strippedPart.trim();
@@ -1049,7 +1076,6 @@ export class TreeSitterProtoParser {
         let optRange: Range = { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } };
         if (baseRange) {
           // Find the position of this option in the original optionsStr
-          const optionIdx = optionsStr.indexOf(part.trim());
           if (optionIdx !== -1) {
             // Calculate offset from the base range
             // Count newlines and chars to get the start position
@@ -1308,7 +1334,7 @@ export class TreeSitterProtoParser {
           : undefined,
         keyType: getText(keyNode),
         valueType: this.getTypeName(valueNode),
-        valueTypeRange: nodeToRange(valueNode),
+        valueTypeRange: this.getTypeRange(valueNode),
         name: getText(nameNode),
         nameRange: nodeToRange(nameNode),
         number: this.parseIntegerLiteral(getText(numberNode)),
@@ -1554,23 +1580,24 @@ export class TreeSitterProtoParser {
             /rpc\s+([A-Za-z_]\w*)\s*\(\s*(stream\s+)?(\.?[\w.]+)\s*\)\s*returns\s*\(\s*(stream\s+)?(\.?[\w.]+)\s*\)/
           );
     const name = nameNode?.text ?? match?.[1] ?? '';
-    const requestType = requestNode?.text ?? match?.[3] ?? '';
-    const responseType = responseNode?.text ?? match?.[5] ?? '';
+    const requestType = requestNode ? this.getTypeName(requestNode) : (match?.[3] ?? '');
+    const responseType = responseNode ? this.getTypeName(responseNode) : (match?.[5] ?? '');
     const returnsIndex = children.findIndex(child => child.type === 'returns');
     const requestStreaming =
       returnsIndex < 0 ? !!match?.[2] : children.slice(0, returnsIndex).some(child => child.type === 'stream');
     const responseStreaming =
       returnsIndex < 0 ? !!match?.[4] : children.slice(returnsIndex).some(child => child.type === 'stream');
-    const tokenRange = (child: Node | null, value: string, from: number): Range => {
-      if (child) {
-        return nodeToRange(child);
-      }
+    const tokenRange = (value: string, from: number): Range => {
       const offset = value ? text.indexOf(value, from) : -1;
       return offset < 0 ? nodeRange : this.rangeFromOffsets(node, text, offset, value.length);
     };
-    const nameRange = tokenRange(nameNode, name, 3);
-    const requestTypeRange = tokenRange(requestNode, requestType, text.indexOf('(') + 1);
-    const responseTypeRange = tokenRange(responseNode, responseType, text.indexOf('(', text.indexOf('returns')) + 1);
+    const nameRange = nameNode ? nodeToRange(nameNode) : tokenRange(name, 3);
+    const requestTypeRange = requestNode
+      ? this.getTypeRange(requestNode)
+      : tokenRange(requestType, text.indexOf('(') + 1);
+    const responseTypeRange = responseNode
+      ? this.getTypeRange(responseNode)
+      : tokenRange(responseType, text.indexOf('(', text.indexOf('returns')) + 1);
 
     return {
       type: 'rpc',
@@ -1599,7 +1626,7 @@ export class TreeSitterProtoParser {
     const typeNode = getField(node, 'type');
     const match = text.match(/extend\s+(\.?\w+(?:\.\w+)*)/);
     const extendType = (typeNode ? this.getTypeName(typeNode) : match?.[1]) ?? '';
-    const extendTypeRange = typeNode ? nodeToRange(typeNode) : nodeToRange(node);
+    const extendTypeRange = typeNode ? this.getTypeRange(typeNode) : nodeToRange(node);
 
     const extendDef: ExtendDefinition = {
       type: 'extend',

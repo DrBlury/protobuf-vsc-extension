@@ -72,7 +72,7 @@ export class ClangFormatProvider {
 
     return new Promise(resolve => {
       logger.verbose(`Checking clang-format availability via "${this.settings.path}" --version`);
-      const proc = spawn(this.settings.path, ['--version']);
+      const proc = spawn(this.settings.path, ['--version'], { timeout: 5000, stdio: 'ignore' });
 
       proc.on('close', (code: number | null) => resolve(code === 0));
       proc.on('error', err => {
@@ -90,7 +90,7 @@ export class ClangFormatProvider {
   async getVersion(): Promise<string | null> {
     return new Promise(resolve => {
       logger.verbose(`Requesting clang-format version via "${this.settings.path}" --version`);
-      const proc = spawn(this.settings.path, ['--version']);
+      const proc = spawn(this.settings.path, ['--version'], { timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] });
 
       let output = '';
       proc.stdout?.on('data', (data: Buffer) => {
@@ -224,7 +224,7 @@ export class ClangFormatProvider {
       // clang-format searches for config files starting from the working directory when reading from stdin
       const cwd = actualPath ? path.dirname(actualPath) : undefined;
 
-      const spawnOptions: SpawnOptions = {};
+      const spawnOptions: SpawnOptions = { timeout: 30_000 };
       if (cwd) {
         spawnOptions.cwd = cwd;
       }
@@ -258,7 +258,10 @@ export class ClangFormatProvider {
         const stdout = Buffer.concat(stdoutChunks).toString('utf8');
         const stderrOutput = Buffer.concat(stderrChunks).toString('utf8');
 
-        if (code === 0) {
+        if (code === 0 && text.trim() && !stdout.trim()) {
+          logger.warn('clang-format returned no source for a nonempty document. Ignoring its output.');
+          resolve(null);
+        } else if (code === 0) {
           logger.verboseWithContext('clang-format completed successfully', {
             operation: 'clang-format',
             filePath,

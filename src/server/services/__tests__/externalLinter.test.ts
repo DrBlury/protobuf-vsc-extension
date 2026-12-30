@@ -3,6 +3,9 @@
  */
 
 import { ExternalLinterProvider } from '../externalLinter';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { spawn } from 'child_process';
 import { pathToUri } from '../../utils/utils';
 
@@ -368,13 +371,11 @@ describe('ExternalLinterProvider', () => {
       expect(results).toHaveLength(2);
     });
 
-    it('should skip non-JSON lines when parsing', () => {
-      // Note: The current implementation catches individual line JSON.parse failures
-      // but doesn't fall back to regex - it just skips those lines
-      const output = 'test.proto:10:5:Some error message\n';
-      const results = (provider as any).parseBufOutput(output);
-      // Non-JSON lines are skipped, regex fallback not triggered
-      expect(results).toHaveLength(0);
+    it('parses location-based text errors and skips unrelated JSON and logging', () => {
+      const output = '[]\n{"error":"unrelated"}\nwarning\ntest.proto:10:5:Some error message\n';
+      expect((provider as any).parseBufOutput(output)).toEqual([
+        expect.objectContaining({ file: 'test.proto', line: 10, column: 5, message: 'Some error message' }),
+      ]);
     });
 
     it('should handle empty output', () => {
@@ -498,10 +499,15 @@ describe('ExternalLinterProvider', () => {
       expect(result).toBe(true);
     });
 
-    it('should match files with different case', () => {
+    it('uses the workspace discovery case convention', () => {
       const result = (provider as any).matchesFile('/PATH/TO/Test.proto', '/path/to/test.proto');
-      expect(result).toBe(true);
+      expect(result).toBe(process.platform !== 'linux');
     });
+
+    it.each(['/workspace/other/test.proto', 'other/test.proto', 'est.proto', ''])(
+      'rejects a conflicting or incomplete path %s',
+      file => expect((provider as any).matchesFile(file, '/workspace/api/test.proto')).toBe(false)
+    );
 
     it('should match relative path against absolute', () => {
       const result = (provider as any).matchesFile('test.proto', '/workspace/test.proto');
@@ -1487,7 +1493,8 @@ describe('ExternalLinterProvider', () => {
       expect(mockSpawn).toHaveBeenCalled();
       const callArgs = mockSpawn.mock.calls[0];
       expect(callArgs[1]).toContain('--config');
-      expect(callArgs[1]).toContain('../configs/buf.yaml');
+      expect(callArgs[1]).toContain(path.resolve('/workspace/configs/buf.yaml'));
+      expect(callArgs[2]).toEqual({ cwd: path.resolve('/workspace/configs') });
     });
 
     it('should use protolint config path when configured', async () => {
@@ -1626,7 +1633,7 @@ describe('ExternalLinterProvider', () => {
       const stderr = JSON.stringify({
         lints: [{ filename: 'test.proto', line: 12, column: 3, message: 'Bad field name', rule: 'FIELD_NAMES' }],
       });
-      mockSpawn.mockReturnValue(mockLinterProcess({ stderr, code: 1 }));
+      mockSpawn.mockReturnValue(mockLinterProcess({ stdout: 'running lint', stderr, code: 1 }));
 
       const result = await settle(provider.lint('/workspace/test.proto'));
 
@@ -1671,6 +1678,50 @@ describe('ExternalLinterProvider', () => {
       expect(result).toHaveLength(1);
       expect(result[0]!.range.start).toEqual({ line: 2, character: 7 });
       expect(result[0]!.message).toBe('open google/api/annotations.proto: no such file or directory');
+    });
+
+    it('runs api-linter on discovered workspace files and maps the results back to their URIs', async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'protobuf-api-lint-'));
+      try {
+        fs.mkdirSync(path.join(root, 'api'));
+        fs.writeFileSync(path.join(root, 'api', 'item.proto'), 'message Item {}');
+        fs.writeFileSync(path.join(root, 'api', 'hidden.proto'), 'message Hidden {}');
+        fs.writeFileSync(path.join(root, 'api', 'ignored.proto'), 'message Ignored {}');
+        fs.writeFileSync(path.join(root, 'outside.proto'), 'message Outside {}');
+        fs.writeFileSync(path.join(root, '.gitignore'), 'hidden.proto\n');
+        provider.setWorkspaceRoot(root);
+        provider.updateSettings({
+          enabled: true,
+          linter: 'api-linter',
+          protoSrcsDir: 'api',
+          ignorePatterns: ['ignored.proto'],
+        });
+        const stdout = JSON.stringify([{ file_path: 'api/item.proto', problems: [{ message: 'Check the package' }] }]);
+        mockSpawn.mockReturnValue(mockLinterProcess({ stdout }));
+        jest.useRealTimers();
+        const results = await provider.lintWorkspace();
+        expect(mockSpawn.mock.calls[0]![1]).toEqual(['--output-format=json', '-I', root, 'api/item.proto']);
+        expect(results.get(pathToUri(path.join(root, 'api', 'item.proto')))?.[0]?.message).toBe('Check the package');
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('maps Buf findings relative to the configured module and excludes same-name siblings', async () => {
+      const root = path.resolve('/workspace');
+      provider.setWorkspaceRoot(root);
+      provider.updateSettings({ enabled: true, linter: 'buf', bufConfigPath: 'module/buf.yaml' });
+      const stdout = ['api/item.proto', 'other/item.proto']
+        .map(file => JSON.stringify({ path: file, message: file }))
+        .join('\n');
+      mockSpawn.mockReturnValue(mockLinterProcess({ stdout, code: 100 }));
+      const file = path.join(root, 'module', 'api', 'item.proto');
+      const diagnostics = await settle(provider.lint(file));
+      expect(mockSpawn.mock.calls[0]![1]).toContain(path.join(root, 'module', 'buf.yaml'));
+      expect(mockSpawn.mock.calls[0]![1]).toContain(path.join('api', 'item.proto'));
+      expect(diagnostics.map(d => d.message)).toEqual(['api/item.proto']);
+      const results = await settle(provider.lintWorkspace());
+      expect(results.get(pathToUri(file))).toEqual(diagnostics);
     });
 
     it('should pass api-linter a path relative to the workspace root', async () => {

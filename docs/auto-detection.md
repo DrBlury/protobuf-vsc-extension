@@ -27,6 +27,8 @@ On first activation, the extension scans for installed tools in:
    - Windows: Program Files, Scoop, WinGet, Go bin directories
 3. **System PATH** - Standard PATH environment variable
 
+The extension checks for project configuration files from the active document's directory up to its workspace folder. This keeps tools configured in other folders from affecting its suggestions.
+
 ### Configuration Prompt
 
 When tools are detected, the extension offers to configure settings:
@@ -52,11 +54,15 @@ You can manually trigger tool detection at any time:
 1. Open Command Palette (`Cmd+Shift+P` / `Ctrl+Shift+P`)
 2. Run: **Protobuf: Detect and Configure Tools**
 
+Manual scans remain available after you select **Don't Ask Again** or disable startup detection. You can scan again after installing a tool. If there are no settings to change, the command reports what it found.
+
 ## Dependency Suggestions
 
 ### Automatic Detection
 
 When you import an external proto file that cannot be resolved, the extension recognizes common Buf Schema Registry (BSR) modules and suggests adding them as dependencies.
+
+To check on demand, open the relevant `.proto` file and run **Protobuf: Suggest Dependencies for Unresolved Imports**. This command checks current import resolution even when automatic suggestions are disabled. It skips modules already listed in the nearest Buf configuration, including pinned versions, and asks before changing files.
 
 ### Supported External Dependencies
 
@@ -125,7 +131,7 @@ buf.yaml not found. Create one with dependency 'buf.build/googleapis/googleapis'
   // Enable/disable automatic tool detection on startup
   "protobuf.autoDetection.enabled": true,
 
-  // Internal flag - set to true after first prompt
+  // Set when you choose Don't Ask Again
   "protobuf.autoDetection.prompted": false
 }
 ```
@@ -134,21 +140,19 @@ buf.yaml not found. Create one with dependency 'buf.build/googleapis/googleapis'
 
 ```json
 {
-  // Enable/disable dependency suggestions for unresolved imports
-  "protobuf.dependencySuggestion.enabled": true,
-
-  // Auto-add dependencies without prompting (not recommended)
-  "protobuf.dependencySuggestion.autoAdd": false
+  // Enable automatic dependency suggestions for unresolved imports
+  "protobuf.dependencySuggestion.enabled": true
 }
 ```
 
 ## Commands
 
-| Command                                | Description                               |
-| -------------------------------------- | ----------------------------------------- |
-| `Protobuf: Detect and Configure Tools` | Manually trigger tool detection           |
-| `Protobuf: Add Buf Dependency`         | Interactively add a BSR module            |
-| `Protobuf: Export Buf Dependencies (for import resolution)`    | Export dependencies for import resolution |
+| Command                                                     | Description                               |
+| ----------------------------------------------------------- | ----------------------------------------- |
+| `Protobuf: Detect and Configure Tools`                      | Manually trigger tool detection           |
+| `Protobuf: Suggest Dependencies for Unresolved Imports`     | Check the active file for missing modules |
+| `Protobuf: Add Buf Dependency`                              | Interactively add a BSR module            |
+| `Protobuf: Export Buf Dependencies (for import resolution)` | Export dependencies for import resolution |
 
 ## Best Practices
 

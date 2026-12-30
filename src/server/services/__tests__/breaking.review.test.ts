@@ -49,7 +49,7 @@ describe('Manual schema comparisons', () => {
     git.mockReset();
     git.mockImplementation((_file, args) => {
       const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
-      const found = Array.isArray(args) && args[1] === 'HEAD:./parcel.proto';
+      const found = Array.isArray(args) && args[2] === 'HEAD:./parcel.proto';
       process.nextTick(() => {
         if (found) {
           child.stdout.write(Buffer.from(valid));
@@ -66,7 +66,7 @@ describe('Manual schema comparisons', () => {
     });
     expect(git).toHaveBeenCalledWith(
       'git',
-      ['show', 'HEAD:./parcel.proto', '--'],
+      ['cat-file', 'blob', 'HEAD:./parcel.proto'],
       expect.objectContaining({ shell: false, timeout: 15_000 })
     );
     const cwd = jest.mocked(git).mock.calls[0]?.[2]?.cwd;

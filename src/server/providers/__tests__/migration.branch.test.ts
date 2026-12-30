@@ -4,6 +4,7 @@
 
 import { MigrationProvider } from '../migration';
 import { ProtoParser } from '../../core/parser';
+import { TextDocument } from 'vscode-languageserver-textdocument';
 
 describe('MigrationProvider Branch Coverage', () => {
   let parser: ProtoParser;
@@ -34,8 +35,8 @@ message Test { optional string name = 1; }`;
       const edits = provider.convertToProto3(ast, content, 'test.proto');
 
       // Should replace proto2 with proto3
-      const syntaxEdit = edits.find(e => e.newText === 'syntax = "proto3";');
-      expect(syntaxEdit).toBeDefined();
+      const document = TextDocument.create('test.proto', 'proto', 0, content);
+      expect(TextDocument.applyEdits(document, edits)).toBe(content.replace('proto2', 'proto3'));
     });
 
     it('should not modify proto3 files', () => {

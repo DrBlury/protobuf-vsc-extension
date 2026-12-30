@@ -10,6 +10,9 @@ import { URI } from 'vscode-uri';
 import type {
   ProtoFile,
   MessageDefinition,
+  MessageType,
+  MapFieldDefinition,
+  SymbolInfo,
   EnumDefinition,
   ExtendDefinition,
   ServiceDefinition,
@@ -22,29 +25,23 @@ import type {
 import {
   BUILTIN_TYPES,
   MAP_KEY_TYPES,
+  SymbolKind,
   MIN_FIELD_NUMBER,
   MAX_FIELD_NUMBER,
   RESERVED_RANGE_START,
   RESERVED_RANGE_END,
 } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
-import { ERROR_CODES, DIAGNOSTIC_SOURCE, FILE_EXTENSIONS } from '../utils/constants';
+import { ERROR_CODES, DIAGNOSTIC_SOURCE, isTextProtoUri } from '../utils/constants';
 import { logger } from '../utils/logger';
 import { bufConfigProvider } from '../services/bufConfig';
 import type { ProviderRegistry } from '../utils';
 import type { DiagnosticsSettings, TextDiagnostic } from './diagnostics/index';
 import { DEFAULT_DIAGNOSTICS_SETTINGS, isExternalDependencyFile, Severity } from './diagnostics/index';
 import { isPascalCase, isSnakeCase, isScreamingSnakeCase } from './diagnostics/index';
+import { checkNumberRanges } from './diagnostics/numberRanges';
+import { collectTypeReferences } from '../core/typeReferences';
 import { missingSemicolonEdits } from './semicolons';
-
-const TEXT_FORMAT_EXTENSIONS = [
-  FILE_EXTENSIONS.TEXTPROTO,
-  FILE_EXTENSIONS.PBTXT,
-  FILE_EXTENSIONS.PROTOTXT,
-  FILE_EXTENSIONS.TXTPB,
-  FILE_EXTENSIONS.TEXTPB,
-  FILE_EXTENSIONS.PB_TXT,
-];
 
 // Re-export for external consumers
 export type { DiagnosticsSettings } from './diagnostics/index';
@@ -55,6 +52,8 @@ export class DiagnosticsProvider {
   private settings: DiagnosticsSettings = DEFAULT_DIAGNOSTICS_SETTINGS;
   private currentDocumentText?: string;
   private currentFile?: ProtoFile;
+  private readonly extensionNumbers = new Map<MessageType, Set<number>>();
+  private candidateTypes: Map<string, SymbolInfo[]> | undefined;
   private currentFileHasUnresolvedBufImports = false;
 
   constructor(analyzer: SemanticAnalyzer) {
@@ -99,15 +98,6 @@ export class DiagnosticsProvider {
     return normalized;
   }
 
-  private shouldSkipDiagnostics(uri: string): boolean {
-    if (!uri) {
-      return false;
-    }
-
-    const normalized = uri.toLowerCase();
-    return TEXT_FORMAT_EXTENSIONS.some(ext => normalized.endsWith(ext));
-  }
-
   /**
    * Check if the current file is proto3 syntax
    */
@@ -127,7 +117,7 @@ export class DiagnosticsProvider {
       return [];
     }
 
-    if (this.shouldSkipDiagnostics(uri)) {
+    if (isTextProtoUri(uri)) {
       logger.verbose(`Skipping diagnostics for text-format proto file: ${uri}`);
       return [];
     }
@@ -135,6 +125,8 @@ export class DiagnosticsProvider {
     // Store document text and file for context-aware validation
     this.currentDocumentText = documentText;
     this.currentFile = file;
+    this.candidateTypes = undefined;
+    this.extensionNumbers.clear();
     const importsWithResolutions = this.analyzer.getImportsWithResolutions(uri);
     this.currentFileHasUnresolvedBufImports = importsWithResolutions.some(
       imp => !imp.resolvedUri && this.isBufRegistryImport(imp.importPath)
@@ -169,14 +161,13 @@ export class DiagnosticsProvider {
     // Validate messages
     for (const message of file.messages) {
       this.validateMessage(uri, message, packageName, diagnostics);
-      this.validateOptionTypes(message.options, diagnostics);
-      this.validateExtensions(uri, message, diagnostics);
     }
+
+    this.validateExtensionFields(uri, file.extends, packageName, diagnostics);
 
     // Validate enums
     for (const enumDef of file.enums) {
       this.validateEnum(uri, enumDef, packageName, diagnostics);
-      this.validateOptionTypes(enumDef.options, diagnostics);
     }
 
     // Validate services
@@ -184,6 +175,9 @@ export class DiagnosticsProvider {
       this.validateService(uri, service, packageName, diagnostics);
       this.validateOptionTypes(service.options, diagnostics);
     }
+
+    this.candidateTypes = undefined;
+    this.extensionNumbers.clear();
 
     // Validate imports
     if (this.settings.importChecks) {
@@ -298,40 +292,14 @@ export class DiagnosticsProvider {
     }
   }
 
-  /**
-   * Helper to create a field-like object for duplicate checking.
-   * Maps and groups use field numbers but aren't FieldDefinitions.
-   * Note: fieldTypeRange uses item.range since these items don't have
-   * a separate type location. This is acceptable for error reporting.
-   */
-  private asFieldForDuplicateCheck(
-    item: {
-      name: string;
-      nameRange: Range;
-      number: number;
-      range: Range;
-    },
-    typeName: string
-  ): FieldDefinition {
-    return {
-      type: 'field',
-      name: item.name,
-      nameRange: item.nameRange,
-      number: item.number,
-      range: item.range,
-      fieldType: typeName,
-      fieldTypeRange: item.range, // Use item.range as proxy for type range
-    } as FieldDefinition;
-  }
-
-  private validateMessage(uri: string, message: MessageDefinition, prefix: string, diagnostics: Diagnostic[]): void {
+  private validateMessage(uri: string, message: MessageType, prefix: string, diagnostics: Diagnostic[]): void {
     const fullName = prefix ? `${prefix}.${message.name}` : message.name;
     logger.verbose(
       `Validating message '${fullName}' with ${message.fields.length} fields, ${message.oneofs.length} oneofs`
     );
 
     // Check naming convention (PascalCase)
-    if (this.settings.namingConventions && !isPascalCase(message.name)) {
+    if (message.type === 'message' && this.settings.namingConventions && !isPascalCase(message.name)) {
       diagnostics.push({
         severity: Severity[this.settings.severity.namingConventions],
         range: this.toRange(message.nameRange),
@@ -341,78 +309,84 @@ export class DiagnosticsProvider {
       });
     }
 
-    // Collect all field numbers and names for duplicate checking
-    const fieldNumbers = new Map<number, FieldDefinition[]>();
-    const fieldNames = new Map<string, FieldDefinition[]>();
-    // Store reserved ranges as tuples [start, end] instead of expanding all numbers
-    // This avoids memory issues with large ranges like "reserved 1 to max;"
-    const reservedRanges: Array<[number, number]> = [];
-    const reservedNames = new Set<string>();
-
-    // Collect reserved numbers and names
-    for (const reserved of message.reserved) {
-      for (const range of reserved.ranges) {
+    this.validateOptionTypes(message.options, diagnostics);
+    this.validateExtensionFields(uri, message.extends, fullName, diagnostics);
+    const reserved = checkNumberRanges(message.reserved, 'Reserved', MIN_FIELD_NUMBER, MAX_FIELD_NUMBER, diagnostics);
+    const reservedNames = new Set(message.reserved.flatMap(statement => statement.names));
+    const extensions = checkNumberRanges(
+      message.extensions,
+      'Extension',
+      MIN_FIELD_NUMBER,
+      MAX_FIELD_NUMBER,
+      diagnostics
+    );
+    for (const extension of message.extensions) {
+      if (this.isProto3()) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Error,
+          range: extension.range,
+          message: 'Extension ranges are not allowed in proto3',
+          source: DIAGNOSTIC_SOURCE,
+        });
+      }
+      for (const range of extension.ranges) {
         const end = range.end === 'max' ? MAX_FIELD_NUMBER : range.end;
-        reservedRanges.push([range.start, end]);
-      }
-      for (const name of reserved.names) {
-        reservedNames.add(name);
+        const conflict = reserved(range.start, end);
+        if (conflict) {
+          diagnostics.push({
+            severity: DiagnosticSeverity.Warning,
+            range: extension.range,
+            message:
+              'Extension range ' +
+              range.start +
+              '-' +
+              end +
+              ' overlaps with reserved range ' +
+              conflict.start +
+              '-' +
+              conflict.end,
+            source: DIAGNOSTIC_SOURCE,
+          });
+        }
       }
     }
 
-    // Helper to check if a number is in any reserved range
-    const isNumberReserved = (num: number): boolean => {
-      return reservedRanges.some(([start, end]) => num >= start && num <= end);
-    };
-
-    // Validate fields
-    const allFields = [...message.fields, ...message.oneofs.flatMap(o => o.fields)];
-
+    // Ordinary fields, oneof members, maps and groups share the same tag and name space.
+    const allFields = [...message.fields, ...message.oneofs.flatMap(o => o.fields), ...message.maps, ...message.groups];
+    const fieldNumbers = new Map<number, typeof allFields>();
+    const fieldNames = new Map<string, typeof allFields>();
     for (const field of allFields) {
-      this.validateField(uri, field, fullName, diagnostics, isNumberReserved, reservedNames);
-
-      // Collect for duplicate checking
-      if (!fieldNumbers.has(field.number)) {
-        fieldNumbers.set(field.number, []);
+      const name = field.type === 'group' ? field.name.toLowerCase() : field.name;
+      if (field.type === 'map') {
+        this.validateMapField(uri, field, fullName, diagnostics);
+      } else if (field.type === 'group') {
+        this.validateGroup(uri, field, fullName, diagnostics);
+      } else {
+        this.validateField(uri, field, fullName, diagnostics);
       }
-      fieldNumbers.get(field.number)!.push(field);
-
-      if (!fieldNames.has(field.name)) {
-        fieldNames.set(field.name, []);
+      const conflict = extensions(field.number);
+      if (conflict) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Warning,
+          range: conflict.range,
+          message:
+            'Extension range ' + conflict.start + '-' + conflict.end + ' overlaps with field number ' + field.number,
+          source: DIAGNOSTIC_SOURCE,
+        });
       }
-      fieldNames.get(field.name)!.push(field);
-    }
-
-    // Validate map fields
-    for (const mapField of message.maps) {
-      this.validateMapField(uri, mapField, fullName, diagnostics, isNumberReserved, reservedNames);
-
-      // Add to duplicate detection
-      if (!fieldNumbers.has(mapField.number)) {
-        fieldNumbers.set(mapField.number, []);
+      if (this.settings.fieldTagChecks) {
+        this.validateFieldTag(field, name, !!reserved(field.number), reservedNames.has(name), diagnostics);
+        if (!fieldNumbers.has(field.number)) {
+          fieldNumbers.set(field.number, []);
+        }
+        fieldNumbers.get(field.number)!.push(field);
       }
-      fieldNumbers.get(mapField.number)!.push(this.asFieldForDuplicateCheck(mapField, 'map'));
-
-      if (!fieldNames.has(mapField.name)) {
-        fieldNames.set(mapField.name, []);
+      if (this.settings.duplicateFieldChecks) {
+        if (!fieldNames.has(name)) {
+          fieldNames.set(name, []);
+        }
+        fieldNames.get(name)!.push(field);
       }
-      fieldNames.get(mapField.name)!.push(this.asFieldForDuplicateCheck(mapField, 'map'));
-    }
-
-    // Validate groups (proto2)
-    for (const group of message.groups) {
-      this.validateGroup(uri, group, fullName, diagnostics, isNumberReserved, reservedNames);
-
-      // Add to duplicate detection
-      if (!fieldNumbers.has(group.number)) {
-        fieldNumbers.set(group.number, []);
-      }
-      fieldNumbers.get(group.number)!.push(this.asFieldForDuplicateCheck(group, 'group'));
-
-      if (!fieldNames.has(group.name)) {
-        fieldNames.set(group.name, []);
-      }
-      fieldNames.get(group.name)!.push(this.asFieldForDuplicateCheck(group, 'group'));
     }
 
     // Check for duplicate field numbers
@@ -455,11 +429,8 @@ export class DiagnosticsProvider {
 
     // Check numbering continuity (gaps/out-of-order) including oneof fields
     if (this.settings.discouragedConstructs) {
-      this.checkFieldNumberContinuity(message, diagnostics, isNumberReserved);
+      this.checkFieldNumberContinuity(message, diagnostics, number => !!reserved(number));
     }
-
-    // Check for overlapping reserved ranges
-    this.checkReservedOverlap(message, diagnostics);
 
     // Validate nested messages
     for (const nested of message.nestedMessages) {
@@ -485,14 +456,124 @@ export class DiagnosticsProvider {
     }
   }
 
-  private validateField(
+  /** Extension names and value types belong to the declaration's lexical scope.
+   * Tag eligibility and number uniqueness belong to the extended message. */
+  private validateExtensionFields(
     uri: string,
-    field: FieldDefinition,
-    containerName: string,
-    diagnostics: Diagnostic[],
-    isNumberReserved: (num: number) => boolean,
-    reservedNames: Set<string>
+    declarations: ExtendDefinition[] | undefined,
+    scope: string,
+    diagnostics: Diagnostic[]
   ): void {
+    for (const ext of declarations ?? []) {
+      const name = ext.extendType;
+      const symbol = this.analyzer.resolveType(name, uri, scope);
+      if (this.settings.referenceChecks) {
+        if (symbol?.kind === SymbolKind.Enum || BUILTIN_TYPES.includes(name)) {
+          diagnostics.push({
+            severity: Severity[this.settings.severity.referenceErrors],
+            range: ext.extendTypeRange,
+            source: DIAGNOSTIC_SOURCE,
+            message: "Extension target '" + name + "' is not a message",
+          });
+        } else if (!symbol) {
+          this.validateTypeReference(uri, name, scope, ext.extendTypeRange, diagnostics);
+        }
+      }
+      const target =
+        symbol?.kind === SymbolKind.Message
+          ? this.analyzer.getMessageDefinition(symbol.fullName, symbol.location.uri)
+          : undefined;
+      for (const field of [...ext.fields, ...ext.groups]) {
+        if (field.type === 'group') {
+          this.validateGroup(uri, field, scope, diagnostics);
+        } else {
+          this.validateField(uri, field, scope, diagnostics);
+        }
+        if (field.modifier === 'required') {
+          diagnostics.push({
+            severity: DiagnosticSeverity.Error,
+            range: field.range,
+            source: DIAGNOSTIC_SOURCE,
+            code: ERROR_CODES.INVALID_FIELD_MODIFIER,
+            message: "Extension '" + field.name + "' cannot be required",
+          });
+        }
+        if (!this.settings.fieldTagChecks) {
+          continue;
+        }
+        this.validateFieldTag(field, field.name, false, false, diagnostics);
+        if (!target) {
+          continue;
+        }
+        const { number } = field;
+        const allowed = target.extensions.some(statement =>
+          statement.ranges.some(span => span.start <= number && (span.end === 'max' || number <= span.end))
+        );
+        const used = this.extensionNumbers.get(target) ?? new Set<number>();
+        this.extensionNumbers.set(target, used);
+        if (!allowed || used.has(number)) {
+          diagnostics.push({
+            severity: Severity[this.settings.severity.fieldTagIssues],
+            range: field.range,
+            source: DIAGNOSTIC_SOURCE,
+            message: !allowed
+              ? "'" + name + "' does not declare " + number + ' as an extension number'
+              : 'Duplicate extension number ' + number + " for '" + name + "'",
+          });
+        }
+        used.add(number);
+      }
+    }
+  }
+
+  private validateFieldTag(
+    field: FieldDefinition | MapFieldDefinition | GroupFieldDefinition,
+    name: string,
+    reservedNumber: boolean,
+    reservedName: boolean,
+    diagnostics: Diagnostic[]
+  ): void {
+    if (field.number < MIN_FIELD_NUMBER || field.number > MAX_FIELD_NUMBER) {
+      diagnostics.push({
+        severity: Severity[this.settings.severity.fieldTagIssues],
+        range: this.toRange(field.range),
+        message: `Field number ${field.number} is out of valid range (${MIN_FIELD_NUMBER}-${MAX_FIELD_NUMBER})`,
+        source: DIAGNOSTIC_SOURCE,
+        code: ERROR_CODES.FIELD_NUMBER_OUT_OF_RANGE,
+      });
+    } else if (field.number >= RESERVED_RANGE_START && field.number <= RESERVED_RANGE_END) {
+      diagnostics.push({
+        severity: Severity[this.settings.severity.fieldTagIssues],
+        range: this.toRange(field.range),
+        message: `Field number ${field.number} is in reserved range (${RESERVED_RANGE_START}-${RESERVED_RANGE_END})`,
+        source: DIAGNOSTIC_SOURCE,
+        code: ERROR_CODES.FIELD_NUMBER_IN_RESERVED_RANGE,
+      });
+    }
+
+    // Check if using reserved number
+    if (reservedNumber) {
+      diagnostics.push({
+        severity: Severity[this.settings.severity.fieldTagIssues],
+        range: this.toRange(field.range),
+        message: `Field number ${field.number} is reserved`,
+        source: DIAGNOSTIC_SOURCE,
+        code: ERROR_CODES.FIELD_NUMBER_RESERVED,
+      });
+    }
+
+    // Check if using reserved name
+    if (reservedName) {
+      diagnostics.push({
+        severity: Severity[this.settings.severity.fieldTagIssues],
+        range: this.toRange(field.nameRange),
+        message: `Field name '${name}' is reserved`,
+        source: DIAGNOSTIC_SOURCE,
+      });
+    }
+  }
+
+  private validateField(uri: string, field: FieldDefinition, containerName: string, diagnostics: Diagnostic[]): void {
     // Check naming convention (snake_case)
     if (this.settings.namingConventions && !isSnakeCase(field.name)) {
       diagnostics.push({
@@ -504,91 +585,7 @@ export class DiagnosticsProvider {
       });
     }
 
-    // Check field number range
-    if (this.settings.fieldTagChecks) {
-      if (field.number < MIN_FIELD_NUMBER || field.number > MAX_FIELD_NUMBER) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(field.range),
-          message: `Field number ${field.number} is out of valid range (${MIN_FIELD_NUMBER}-${MAX_FIELD_NUMBER})`,
-          source: DIAGNOSTIC_SOURCE,
-          code: ERROR_CODES.FIELD_NUMBER_OUT_OF_RANGE,
-        });
-      } else if (field.number >= RESERVED_RANGE_START && field.number <= RESERVED_RANGE_END) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(field.range),
-          message: `Field number ${field.number} is in reserved range (${RESERVED_RANGE_START}-${RESERVED_RANGE_END})`,
-          source: DIAGNOSTIC_SOURCE,
-          code: ERROR_CODES.FIELD_NUMBER_IN_RESERVED_RANGE,
-        });
-      }
-
-      // Check if using reserved number
-      if (isNumberReserved(field.number)) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(field.range),
-          message: `Field number ${field.number} is reserved`,
-          source: DIAGNOSTIC_SOURCE,
-          code: ERROR_CODES.FIELD_NUMBER_RESERVED,
-        });
-      }
-
-      // Check if using reserved name
-      if (reservedNames.has(field.name)) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(field.nameRange),
-          message: `Field name '${field.name}' is reserved`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-    }
-
-    // Check type reference
-    if (this.settings.referenceChecks && !BUILTIN_TYPES.includes(field.fieldType)) {
-      const symbol = this.analyzer.resolveType(field.fieldType, uri, containerName);
-      if (!symbol) {
-        // Type not resolved via imports - check if it exists anywhere in the workspace
-        const workspaceMatch = this.findTypeInWorkspace(field.fieldType, uri);
-        if (workspaceMatch && field.fieldType.includes('.')) {
-          this.ensureImported(
-            uri,
-            field.fieldType,
-            workspaceMatch.location.uri,
-            this.toRange(field.fieldTypeRange),
-            diagnostics
-          );
-        } else if (workspaceMatch) {
-          // Type exists in workspace but not imported - show unqualified type error
-          diagnostics.push({
-            severity: Severity[this.settings.severity.referenceErrors],
-            range: this.toRange(field.fieldTypeRange),
-            message: `Type '${field.fieldType}' must be fully qualified as '${workspaceMatch.fullName}' and requires import`,
-            source: DIAGNOSTIC_SOURCE,
-            code: ERROR_CODES.UNQUALIFIED_TYPE,
-            data: {
-              typeName: field.fieldType,
-              fullName: workspaceMatch.fullName,
-              symbolUri: workspaceMatch.location.uri,
-            },
-          });
-        } else if (!this.currentFileHasUnresolvedBufImports) {
-          diagnostics.push({
-            severity: Severity[this.settings.severity.referenceErrors],
-            range: this.toRange(field.fieldTypeRange),
-            message: `Unknown type '${field.fieldType}'`,
-            source: DIAGNOSTIC_SOURCE,
-            code: ERROR_CODES.UNDEFINED_TYPE,
-          });
-        }
-      } else {
-        this.ensureImported(uri, field.fieldType, symbol.location.uri, this.toRange(field.fieldTypeRange), diagnostics);
-        // Check if an unqualified type name is used when it should be fully qualified
-        this.checkTypeQualification(uri, field.fieldType, symbol, field.fieldTypeRange, diagnostics);
-      }
-    }
+    this.validateTypeReference(uri, field.fieldType, containerName, field.fieldTypeRange, diagnostics);
 
     // Check for discouraged constructs
     if (this.settings.discouragedConstructs) {
@@ -626,19 +623,9 @@ export class DiagnosticsProvider {
 
   private validateMapField(
     uri: string,
-    mapField: {
-      keyType: string;
-      valueType: string;
-      name: string;
-      number: number;
-      range: Range;
-      nameRange: Range;
-      valueTypeRange: Range;
-    },
+    mapField: MapFieldDefinition,
     containerName: string,
-    diagnostics: Diagnostic[],
-    isNumberReserved: (num: number) => boolean,
-    reservedNames: Set<string>
+    diagnostics: Diagnostic[]
   ): void {
     // Check key type
     if (!MAP_KEY_TYPES.includes(mapField.keyType)) {
@@ -650,54 +637,7 @@ export class DiagnosticsProvider {
       });
     }
 
-    // Check value type reference
-    if (this.settings.referenceChecks && !BUILTIN_TYPES.includes(mapField.valueType)) {
-      const symbol = this.analyzer.resolveType(mapField.valueType, uri, containerName);
-      if (!symbol) {
-        // Type not resolved via imports - check if it exists anywhere in the workspace
-        const workspaceMatch = this.findTypeInWorkspace(mapField.valueType, uri);
-        if (workspaceMatch && mapField.valueType.includes('.')) {
-          this.ensureImported(
-            uri,
-            mapField.valueType,
-            workspaceMatch.location.uri,
-            this.toRange(mapField.valueTypeRange),
-            diagnostics
-          );
-        } else if (workspaceMatch) {
-          // Type exists in workspace but not imported - show unqualified type error
-          diagnostics.push({
-            severity: Severity[this.settings.severity.referenceErrors],
-            range: this.toRange(mapField.valueTypeRange),
-            message: `Type '${mapField.valueType}' must be fully qualified as '${workspaceMatch.fullName}' and requires import`,
-            source: DIAGNOSTIC_SOURCE,
-            code: ERROR_CODES.UNQUALIFIED_TYPE,
-            data: {
-              typeName: mapField.valueType,
-              fullName: workspaceMatch.fullName,
-              symbolUri: workspaceMatch.location.uri,
-            },
-          });
-        } else if (!this.currentFileHasUnresolvedBufImports) {
-          diagnostics.push({
-            severity: Severity[this.settings.severity.referenceErrors],
-            range: this.toRange(mapField.valueTypeRange),
-            message: `Unknown type '${mapField.valueType}'`,
-            source: DIAGNOSTIC_SOURCE,
-          });
-        }
-      } else {
-        this.ensureImported(
-          uri,
-          mapField.valueType,
-          symbol.location.uri,
-          this.toRange(mapField.valueTypeRange),
-          diagnostics
-        );
-        // Check if an unqualified type name is used when it should be fully qualified
-        this.checkTypeQualification(uri, mapField.valueType, symbol, mapField.valueTypeRange, diagnostics);
-      }
-    }
+    this.validateTypeReference(uri, mapField.valueType, containerName, mapField.valueTypeRange, diagnostics);
 
     // Check naming convention
     if (this.settings.namingConventions && !isSnakeCase(mapField.name)) {
@@ -708,45 +648,13 @@ export class DiagnosticsProvider {
         source: DIAGNOSTIC_SOURCE,
       });
     }
-
-    // Check field number
-    if (this.settings.fieldTagChecks) {
-      if (mapField.number < MIN_FIELD_NUMBER || mapField.number > MAX_FIELD_NUMBER) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(mapField.range),
-          message: `Field number ${mapField.number} is out of valid range`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-
-      if (isNumberReserved(mapField.number)) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(mapField.range),
-          message: `Field number ${mapField.number} is reserved`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-
-      if (reservedNames.has(mapField.name)) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(mapField.nameRange),
-          message: `Field name '${mapField.name}' is reserved`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-    }
   }
 
   private validateGroup(
     uri: string,
     group: GroupFieldDefinition,
     containerName: string,
-    diagnostics: Diagnostic[],
-    isNumberReserved: (num: number) => boolean,
-    reservedNames: Set<string>
+    diagnostics: Diagnostic[]
   ): void {
     // Check naming convention (PascalCase for group names)
     if (this.settings.namingConventions && !isPascalCase(group.name)) {
@@ -756,36 +664,6 @@ export class DiagnosticsProvider {
         message: `Group name '${group.name}' should be PascalCase`,
         source: DIAGNOSTIC_SOURCE,
       });
-    }
-
-    // Check field number
-    if (this.settings.fieldTagChecks) {
-      if (group.number < MIN_FIELD_NUMBER || group.number > MAX_FIELD_NUMBER) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(group.range),
-          message: `Group number ${group.number} is out of valid range`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-
-      if (isNumberReserved(group.number)) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(group.range),
-          message: `Group number ${group.number} is reserved`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-
-      if (reservedNames.has(group.name)) {
-        diagnostics.push({
-          severity: Severity[this.settings.severity.fieldTagIssues],
-          range: this.toRange(group.nameRange),
-          message: `Group name '${group.name}' is reserved`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
     }
 
     // Groups are invalid in proto3/editions and deprecated in proto2.
@@ -811,42 +689,7 @@ export class DiagnosticsProvider {
       });
     }
 
-    // Validate fields within the group recursively
-    // Groups are like messages, so we can validate them similarly
-    const fullName = containerName ? `${containerName}.${group.name}` : group.name;
-
-    // Collect reserved numbers and names from group - use ranges instead of expanding
-    const groupReservedRanges: Array<[number, number]> = [];
-    const groupReservedNames = new Set<string>();
-    for (const reserved of group.reserved) {
-      for (const range of reserved.ranges) {
-        const end = range.end === 'max' ? MAX_FIELD_NUMBER : range.end;
-        groupReservedRanges.push([range.start, end]);
-      }
-      for (const name of reserved.names) {
-        groupReservedNames.add(name);
-      }
-    }
-
-    // Helper to check if a number is in any group reserved range
-    const isGroupNumberReserved = (num: number): boolean => {
-      return groupReservedRanges.some(([start, end]) => num >= start && num <= end);
-    };
-
-    // Validate fields in group
-    for (const field of group.fields) {
-      this.validateField(uri, field, fullName, diagnostics, isGroupNumberReserved, groupReservedNames);
-    }
-
-    // Validate nested messages
-    for (const nestedMessage of group.nestedMessages) {
-      this.validateMessage(uri, nestedMessage, fullName, diagnostics);
-    }
-
-    // Validate nested enums
-    for (const nestedEnum of group.nestedEnums) {
-      this.validateEnum(uri, nestedEnum, fullName, diagnostics);
-    }
+    this.validateMessage(uri, group, containerName, diagnostics);
   }
 
   private validateEnum(_uri: string, enumDef: EnumDefinition, _prefix: string, diagnostics: Diagnostic[]): void {
@@ -860,11 +703,51 @@ export class DiagnosticsProvider {
       });
     }
 
-    // Check enum values
+    this.validateOptionTypes(enumDef.options, diagnostics);
+    const min = -2147483648;
+    const max = 2147483647;
+    const reserved = checkNumberRanges(enumDef.reserved, 'Reserved', min, max, diagnostics);
+    const reservedNames = new Set(enumDef.reserved.flatMap(statement => statement.names));
+    const valueNames = new Set<string>();
     const valueNumbers = new Map<number, string[]>();
-    let hasZeroValue = false;
 
     for (const value of enumDef.values) {
+      // allow_alias relaxes number uniqueness only.
+      if (valueNames.has(value.name)) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Error,
+          range: value.nameRange,
+          message: "Duplicate enum value name '" + value.name + "'",
+          source: DIAGNOSTIC_SOURCE,
+          code: ERROR_CODES.DUPLICATE_ENUM_VALUE,
+        });
+      }
+      valueNames.add(value.name);
+      if (value.number < min || value.number > max) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Error,
+          range: value.range,
+          message: 'Enum value ' + value.number + ' is outside the signed 32-bit range',
+          source: DIAGNOSTIC_SOURCE,
+          code: ERROR_CODES.ENUM_VALUE_OUT_OF_RANGE,
+        });
+      }
+      if (reserved(value.number)) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Error,
+          range: value.range,
+          message: 'Enum value ' + value.number + ' is reserved',
+          source: DIAGNOSTIC_SOURCE,
+        });
+      }
+      if (reservedNames.has(value.name)) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Error,
+          range: value.nameRange,
+          message: "Enum value name '" + value.name + "' is reserved",
+          source: DIAGNOSTIC_SOURCE,
+        });
+      }
       // Check naming convention (SCREAMING_SNAKE_CASE)
       if (this.settings.namingConventions && !isScreamingSnakeCase(value.name)) {
         diagnostics.push({
@@ -880,14 +763,10 @@ export class DiagnosticsProvider {
         valueNumbers.set(value.number, []);
       }
       valueNumbers.get(value.number)!.push(value.name);
-
-      if (value.number === 0) {
-        hasZeroValue = true;
-      }
     }
 
     // Check for first value being 0 (required for proto3 only)
-    if (this.isProto3() && !hasZeroValue && enumDef.values.length > 0) {
+    if (this.isProto3() && enumDef.values.length > 0 && enumDef.values[0]!.number !== 0) {
       diagnostics.push({
         severity: DiagnosticSeverity.Error,
         range: this.toRange(enumDef.values[0]!.range),
@@ -905,6 +784,7 @@ export class DiagnosticsProvider {
           diagnostics.push({
             severity: DiagnosticSeverity.Error,
             range: this.toRange(enumDef.range),
+            code: ERROR_CODES.DUPLICATE_ENUM_VALUE_NUMBER,
             message: `Duplicate enum value ${number} for ${names.join(', ')}`,
             source: DIAGNOSTIC_SOURCE,
           });
@@ -977,8 +857,18 @@ export class DiagnosticsProvider {
       });
     }
 
-    // Validate RPCs
+    const methodNames = new Set<string>();
     for (const rpc of service.rpcs) {
+      if (methodNames.has(rpc.name)) {
+        diagnostics.push({
+          severity: DiagnosticSeverity.Error,
+          range: this.toRange(rpc.nameRange),
+          message: "Duplicate RPC name '" + rpc.name + "'",
+          code: ERROR_CODES.DUPLICATE_RPC_NAME,
+          source: DIAGNOSTIC_SOURCE,
+        });
+      }
+      methodNames.add(rpc.name);
       // Check naming convention (PascalCase)
       if (this.settings.namingConventions && !isPascalCase(rpc.name)) {
         diagnostics.push({
@@ -989,101 +879,19 @@ export class DiagnosticsProvider {
         });
       }
 
-      if (!rpc.inputType) {
-        diagnostics.push({
-          severity: DiagnosticSeverity.Error,
-          range: this.toRange(rpc.range),
-          message: `RPC '${rpc.name}' is missing request type`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-
-      if (!rpc.outputType) {
-        diagnostics.push({
-          severity: DiagnosticSeverity.Error,
-          range: this.toRange(rpc.range),
-          message: `RPC '${rpc.name}' is missing response type`,
-          source: DIAGNOSTIC_SOURCE,
-        });
-      }
-
-      // Check input type reference
-      if (this.settings.referenceChecks) {
-        const inputType = rpc.requestType ?? rpc.inputType;
-        const inputTypeRange = rpc.requestTypeRange ?? rpc.inputTypeRange;
-
-        if (inputType && inputTypeRange) {
-          const inputSymbol = this.analyzer.resolveType(inputType, uri, prefix);
-          if (!inputSymbol) {
-            // Type not resolved via imports - check if it exists anywhere in the workspace
-            const workspaceMatch = this.findTypeInWorkspace(inputType, uri);
-            if (workspaceMatch && inputType.includes('.')) {
-              this.ensureImported(uri, inputType, workspaceMatch.location.uri, inputTypeRange, diagnostics);
-            } else if (workspaceMatch) {
-              diagnostics.push({
-                severity: Severity[this.settings.severity.referenceErrors],
-                range: this.toRange(inputTypeRange),
-                message: `Type '${inputType}' must be fully qualified as '${workspaceMatch.fullName}' and requires import`,
-                source: DIAGNOSTIC_SOURCE,
-                code: ERROR_CODES.UNQUALIFIED_TYPE,
-                data: {
-                  typeName: inputType,
-                  fullName: workspaceMatch.fullName,
-                  symbolUri: workspaceMatch.location.uri,
-                },
-              });
-            } else if (!this.currentFileHasUnresolvedBufImports) {
-              diagnostics.push({
-                severity: Severity[this.settings.severity.referenceErrors],
-                range: this.toRange(inputTypeRange),
-                message: `Unknown type '${inputType}'`,
-                source: DIAGNOSTIC_SOURCE,
-              });
-            }
-          } else {
-            this.ensureImported(uri, inputType, inputSymbol.location.uri, this.toRange(inputTypeRange), diagnostics);
-            // Check if an unqualified type name is used when it should be fully qualified
-            this.checkTypeQualification(uri, inputType, inputSymbol, inputTypeRange, diagnostics);
-          }
-        }
-
-        // Check output type reference
-        const outputType = rpc.responseType ?? rpc.outputType;
-        const outputTypeRange = rpc.responseTypeRange ?? rpc.outputTypeRange;
-
-        if (outputType && outputTypeRange) {
-          const outputSymbol = this.analyzer.resolveType(outputType, uri, prefix);
-          if (!outputSymbol) {
-            // Type not resolved via imports - check if it exists anywhere in the workspace
-            const workspaceMatch = this.findTypeInWorkspace(outputType, uri);
-            if (workspaceMatch && outputType.includes('.')) {
-              this.ensureImported(uri, outputType, workspaceMatch.location.uri, outputTypeRange, diagnostics);
-            } else if (workspaceMatch) {
-              diagnostics.push({
-                severity: Severity[this.settings.severity.referenceErrors],
-                range: this.toRange(outputTypeRange),
-                message: `Type '${outputType}' must be fully qualified as '${workspaceMatch.fullName}' and requires import`,
-                source: DIAGNOSTIC_SOURCE,
-                code: ERROR_CODES.UNQUALIFIED_TYPE,
-                data: {
-                  typeName: outputType,
-                  fullName: workspaceMatch.fullName,
-                  symbolUri: workspaceMatch.location.uri,
-                },
-              });
-            } else if (!this.currentFileHasUnresolvedBufImports) {
-              diagnostics.push({
-                severity: Severity[this.settings.severity.referenceErrors],
-                range: this.toRange(outputTypeRange),
-                message: `Unknown type '${outputType}'`,
-                source: DIAGNOSTIC_SOURCE,
-              });
-            }
-          } else {
-            this.ensureImported(uri, outputType, outputSymbol.location.uri, this.toRange(outputTypeRange), diagnostics);
-            // Check if an unqualified type name is used when it should be fully qualified
-            this.checkTypeQualification(uri, outputType, outputSymbol, outputTypeRange, diagnostics);
-          }
+      for (const [role, name, range] of [
+        ['request', rpc.requestType || rpc.inputType, rpc.requestTypeRange ?? rpc.inputTypeRange],
+        ['response', rpc.responseType || rpc.outputType, rpc.responseTypeRange ?? rpc.outputTypeRange],
+      ] as const) {
+        if (!name) {
+          diagnostics.push({
+            severity: DiagnosticSeverity.Error,
+            range: this.toRange(rpc.range),
+            message: "RPC '" + rpc.name + "' is missing " + role + ' type',
+            source: DIAGNOSTIC_SOURCE,
+          });
+        } else {
+          this.validateTypeReference(uri, name, prefix, range ?? rpc.range, diagnostics, role);
         }
       }
     }
@@ -1182,8 +990,6 @@ export class DiagnosticsProvider {
   }
 
   private validateOneof(oneof: OneofDefinition, diagnostics: Diagnostic[]): void {
-    const numbers = new Map<number, FieldDefinition[]>();
-
     for (const field of oneof.fields) {
       if (field.modifier) {
         diagnostics.push({
@@ -1192,24 +998,6 @@ export class DiagnosticsProvider {
           message: `Field '${field.name}' in oneof '${oneof.name}' cannot use modifier '${field.modifier}'`,
           source: DIAGNOSTIC_SOURCE,
         });
-      }
-
-      if (!numbers.has(field.number)) {
-        numbers.set(field.number, []);
-      }
-      numbers.get(field.number)!.push(field);
-    }
-
-    for (const [num, fields] of numbers) {
-      if (fields.length > 1) {
-        for (const f of fields) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Error,
-            range: this.toRange(f.range),
-            message: `Oneof '${oneof.name}' has duplicate field number ${num}`,
-            source: DIAGNOSTIC_SOURCE,
-          });
-        }
       }
     }
   }
@@ -1221,6 +1009,9 @@ export class DiagnosticsProvider {
     range: Range,
     diagnostics: Diagnostic[]
   ): void {
+    if (definitionUri === currentUri) {
+      return;
+    }
     const imported = new Set(this.analyzer.getVisibleFileUris(currentUri));
     imported.add(currentUri);
 
@@ -1260,7 +1051,8 @@ export class DiagnosticsProvider {
     }
 
     diagnostics.push({
-      severity: DiagnosticSeverity.Error,
+      severity: Severity[this.settings.severity.referenceErrors],
+      code: ERROR_CODES.MISSING_IMPORT,
       range,
       message: `Type '${typeName}' is not imported`,
       source: 'protobuf',
@@ -1271,369 +1063,124 @@ export class DiagnosticsProvider {
     });
   }
 
-  /**
-   * Find a type by simple name anywhere in the workspace (not just imported files).
-   * Used to provide better diagnostics when a type exists but isn't imported.
-   *
-   * @param typeName The simple type name to search for
-   * @param currentUri The URI of the current file (to exclude from results)
-   * @returns The first matching symbol, or undefined if not found
-   */
-  private findTypeInWorkspace(
-    typeName: string,
-    currentUri: string
-  ): { fullName: string; location: { uri: string } } | undefined {
-    const normalized = typeName.replace(/^\./, '');
-    const visible = new Set(this.analyzer.getVisibleFileUris(currentUri));
-    const allSymbols = this.analyzer.getAllSymbols();
-
-    // Find symbols that match the type name (message or enum)
-    for (const symbol of allSymbols) {
-      // Skip symbols from the current file
-      if (symbol.location.uri === currentUri) {
-        continue;
-      }
-
-      // Match by simple name or ending with .TypeName
-      if (
-        typeName.includes('.')
-          ? symbol.fullName === normalized && !visible.has(symbol.location.uri)
-          : symbol.name === typeName || symbol.fullName.endsWith(`.${typeName}`)
-      ) {
-        // Only return message or enum types
-        if (symbol.kind === 'message' || symbol.kind === 'enum') {
-          return symbol;
+  /** Share the lookup across all unresolved fields, map values and RPC types
+   * in this validation. An already resolved schema never builds the index. */
+  private candidatesFor(uri: string, name: string): SymbolInfo[] {
+    if (!this.candidateTypes) {
+      this.candidateTypes = new Map();
+      for (const symbol of this.analyzer.getTypeCompletions(uri)) {
+        const candidates = this.candidateTypes.get(symbol.name);
+        if (candidates) {
+          candidates.push(symbol);
+        } else {
+          this.candidateTypes.set(symbol.name, [symbol]);
         }
       }
     }
-
-    return undefined;
+    const short = name.split('.').at(-1)!;
+    const matches = this.candidateTypes.get(short) ?? [];
+    if (name.startsWith('.')) {
+      return matches.filter(symbol => symbol.fullName === name.slice(1));
+    }
+    if (name === short) {
+      return matches;
+    }
+    return matches.filter(symbol => symbol.fullName === name || symbol.fullName.endsWith('.' + name));
   }
 
-  /**
-   * Check if a type reference uses proper qualification based on package context.
-   * Types from different packages must be fully qualified.
-   */
-  private checkTypeQualification(
-    currentUri: string,
-    typeName: string,
-    symbol: { fullName: string; location: { uri: string } },
+  private validateTypeReference(
+    uri: string,
+    name: string,
+    scope: string,
     range: Range,
-    diagnostics: Diagnostic[]
+    diagnostics: Diagnostic[],
+    rpcRole?: 'request' | 'response'
   ): void {
-    // If the type name is already fully qualified (contains a dot), it's fine
-    if (typeName.includes('.')) {
+    if (!name || !this.settings.referenceChecks) {
+      return;
+    }
+    const builtin = BUILTIN_TYPES.includes(name);
+    if (builtin && !rpcRole) {
+      return;
+    }
+    const symbol = this.analyzer.resolveType(name, uri, scope);
+    const severity = Severity[this.settings.severity.referenceErrors];
+    if (rpcRole && (builtin || symbol?.kind === SymbolKind.Enum)) {
+      diagnostics.push({
+        severity,
+        range: this.toRange(range),
+        message: 'RPC ' + rpcRole + " type '" + name + "' must be a message",
+        code: ERROR_CODES.INVALID_RPC_TYPE,
+        source: DIAGNOSTIC_SOURCE,
+      });
+      return;
+    }
+    if (symbol) {
+      // Resolution already verifies visibility. Only an enabled path-style
+      // rule needs to compute an import path for a visible declaration.
+      if (this.settings.severity.nonCanonicalImportPath !== 'none') {
+        this.ensureImported(uri, name, symbol.location.uri, this.toRange(range), diagnostics);
+      }
       return;
     }
 
-    // Get the current file and its package
-    const currentFile = this.analyzer.getFile(currentUri);
-    const currentPackage = currentFile?.package?.name || '';
+    const candidates = this.candidatesFor(uri, name);
+    if (candidates.length) {
+      const visible = new Set(this.analyzer.getVisibleFileUris(uri));
+      const binds = (candidate: SymbolInfo, spelling: string): boolean => {
+        const match = this.analyzer.resolveType(spelling, uri, scope, candidate.location.uri);
+        return match?.fullName === candidate.fullName && match.location.uri === candidate.location.uri;
+      };
+      // A missing import alone can be sufficient for a relative reference.
+      const direct = candidates.find(c => !visible.has(c.location.uri) && binds(c, name));
+      if (direct) {
+        this.ensureImported(uri, name, direct.location.uri, this.toRange(range), diagnostics);
+        return;
+      }
 
-    // Get the package of the file where the symbol is defined
-    const symbolFile = this.analyzer.getFile(symbol.location.uri);
-    const symbolPackage = symbolFile?.package?.name || '';
-
-    // If both are in the same package, short name is acceptable
-    if (symbolPackage === currentPackage) {
-      return;
+      // Prefer a visible type. Avoid choosing an arbitrary qualification when
+      // several unrelated declarations have the same short name.
+      const imported = candidates.filter(c => visible.has(c.location.uri));
+      const choices = imported.length ? imported : candidates;
+      if (choices.length === 1) {
+        const candidate = choices[0]!;
+        const qualified = binds(candidate, candidate.fullName) ? candidate.fullName : '.' + candidate.fullName;
+        const suffix = imported.length ? '' : ' and requires import';
+        diagnostics.push({
+          severity,
+          range: this.toRange(range),
+          source: DIAGNOSTIC_SOURCE,
+          code: ERROR_CODES.UNQUALIFIED_TYPE,
+          message: "Type '" + name + "' must be fully qualified as '" + qualified + "'" + suffix,
+          data: { typeName: name, fullName: qualified, symbolUri: candidate.location.uri },
+        });
+        return;
+      }
     }
 
-    // Types declared in the default (empty) package behave like globals, so using
-    // the short name is acceptable regardless of the referencing package.
-    if (symbolPackage === '') {
-      return;
+    if (!this.currentFileHasUnresolvedBufImports) {
+      diagnostics.push({
+        severity,
+        range: this.toRange(range),
+        message: "Unknown type '" + name + "'",
+        source: DIAGNOSTIC_SOURCE,
+        code: ERROR_CODES.UNDEFINED_TYPE,
+      });
     }
-
-    // Check if the current package is a nested/child package of the symbol's package.
-    // In protobuf, type resolution searches up the package hierarchy, so if we're
-    // in package "foo.bar" and the symbol is in package "foo", we can use the short name.
-    // This is because protobuf resolves types by walking up the scope chain.
-    if (currentPackage.startsWith(symbolPackage + '.')) {
-      return;
-    }
-
-    // If they're in different packages (not in parent-child relationship), the type must be fully qualified
-    diagnostics.push({
-      severity: DiagnosticSeverity.Error,
-      range: this.toRange(range),
-      message: `Type '${typeName}' must be fully qualified as '${symbol.fullName}' because it is from package '${symbolPackage}'`,
-      source: DIAGNOSTIC_SOURCE,
-      code: ERROR_CODES.UNQUALIFIED_TYPE,
-    });
   }
 
   private collectUsedTypeUris(file: ProtoFile, uri: string): Set<string> {
     const used = new Set<string>();
-    const packageName = file.package?.name || '';
-
-    const visitMessage = (message: MessageDefinition, container: string) => {
-      const containerName = container ? `${container}.${message.name}` : message.name;
-
-      for (const field of message.fields) {
-        this.addResolvedTypeUri(field.fieldType, uri, containerName, used);
-      }
-
-      for (const mapField of message.maps) {
-        this.addResolvedTypeUri(mapField.valueType, uri, containerName, used);
-      }
-
-      for (const oneof of message.oneofs) {
-        for (const field of oneof.fields) {
-          this.addResolvedTypeUri(field.fieldType, uri, containerName, used);
-        }
-      }
-
-      for (const nested of message.nestedMessages) {
-        visitMessage(nested, containerName);
-      }
-
-      for (const nestedEnum of message.nestedEnums) {
-        // enums themselves do not introduce type usages here
-        void nestedEnum;
-      }
-
-      for (const group of message.groups) {
-        visitGroup(group, containerName);
-      }
-
-      visitExtends(message.extends ?? [], containerName);
-    };
-
-    const visitGroup = (group: GroupFieldDefinition, container: string) => {
-      const groupName = container ? `${container}.${group.name}` : group.name;
-
-      for (const field of group.fields) {
-        this.addResolvedTypeUri(field.fieldType, uri, groupName, used);
-      }
-
-      for (const mapField of group.maps) {
-        this.addResolvedTypeUri(mapField.valueType, uri, groupName, used);
-      }
-
-      for (const oneof of group.oneofs) {
-        for (const field of oneof.fields) {
-          this.addResolvedTypeUri(field.fieldType, uri, groupName, used);
-        }
-      }
-
-      for (const nested of group.nestedMessages) {
-        visitMessage(nested, groupName);
-      }
-
-      for (const nestedEnum of group.nestedEnums) {
-        void nestedEnum;
-      }
-
-      for (const nestedGroup of group.groups) {
-        visitGroup(nestedGroup, groupName);
-      }
-
-      visitExtends(group.extends ?? [], groupName);
-    };
-
-    // Extend statements count as type usage (extendee and field types)
-    const visitExtends = (extensions: ExtendDefinition[], scope: string) => {
-      for (const extend of extensions) {
-        const extendType = extend.extendType ?? extend.messageName;
-        if (extendType) {
-          this.addResolvedTypeUri(extendType, uri, scope, used);
-        }
-        for (const field of extend.fields) {
-          this.addResolvedTypeUri(field.fieldType, uri, scope, used);
-        }
-        for (const group of extend.groups) {
-          visitGroup(group, scope);
-        }
-      }
-    };
-
-    for (const message of file.messages) {
-      visitMessage(message, file.package?.name || '');
+    for (const reference of collectTypeReferences(file)) {
+      this.addResolvedTypeUri(reference.name, uri, reference.scope, used);
     }
 
-    for (const service of file.services) {
-      const prefix = file.package?.name || '';
-      for (const rpc of service.rpcs) {
-        const inputType = rpc.requestType ?? rpc.inputType;
-        const outputType = rpc.responseType ?? rpc.outputType;
-        if (inputType) {
-          this.addResolvedTypeUri(inputType, uri, prefix, used);
-        }
-        if (outputType) {
-          this.addResolvedTypeUri(outputType, uri, prefix, used);
-        }
+    for (const { symbol } of this.analyzer.getOptionReferences(uri, file)) {
+      if (symbol.isExtension) {
+        used.add(symbol.location.uri);
       }
     }
-
-    for (const enumDef of file.enums) {
-      void enumDef;
-    }
-
-    visitExtends(file.extends, packageName);
-
-    // Option references to extensions should count as usage
-    this.collectOptionExtensionUris(file, uri, used);
-
     return used;
-  }
-
-  private collectOptionExtensionUris(file: ProtoFile, uri: string, bucket: Set<string>): void {
-    const packageName = file.package?.name || '';
-    const extensionIndex = this.buildExtensionIndex(this.analyzer.getVisibleFileUris(uri));
-
-    const markOption = (name: string): void => {
-      const extensionName = this.getExtensionNameFromOption(name, packageName);
-      if (!extensionName) {
-        return;
-      }
-      const resolvedUri = extensionIndex.get(extensionName);
-      if (resolvedUri) {
-        bucket.add(resolvedUri);
-      }
-    };
-
-    const visitFieldOptions = (options?: FieldOption[]): void => {
-      if (!options) {
-        return;
-      }
-      for (const opt of options) {
-        markOption(opt.name);
-      }
-    };
-
-    const visitOptions = (options: OptionStatement[]): void => {
-      for (const opt of options) {
-        markOption(opt.name);
-      }
-    };
-
-    const visitMessageOptions = (message: MessageDefinition): void => {
-      visitOptions(message.options);
-      for (const field of [...message.fields, ...message.maps]) {
-        visitFieldOptions(field.options);
-      }
-      for (const oneof of message.oneofs) {
-        visitOptions(oneof.options ?? []);
-        for (const field of oneof.fields) {
-          visitFieldOptions(field.options);
-        }
-      }
-      for (const nested of message.nestedMessages) {
-        visitMessageOptions(nested);
-      }
-      for (const nestedEnum of message.nestedEnums) {
-        visitEnumOptions(nestedEnum);
-      }
-      for (const group of message.groups) {
-        visitGroupOptions(group);
-      }
-      visitExtendOptions(message.extends ?? []);
-    };
-
-    const visitGroupOptions = (group: GroupFieldDefinition): void => {
-      visitFieldOptions(group.fieldOptions);
-      visitOptions(group.options);
-      for (const field of [...group.fields, ...group.maps]) {
-        visitFieldOptions(field.options);
-      }
-      for (const oneof of group.oneofs) {
-        visitOptions(oneof.options ?? []);
-        for (const field of oneof.fields) {
-          visitFieldOptions(field.options);
-        }
-      }
-      for (const nested of group.nestedMessages) {
-        visitMessageOptions(nested);
-      }
-      for (const nestedEnum of group.nestedEnums) {
-        visitEnumOptions(nestedEnum);
-      }
-      for (const nestedGroup of group.groups) {
-        visitGroupOptions(nestedGroup);
-      }
-      visitExtendOptions(group.extends ?? []);
-    };
-
-    const visitExtendOptions = (extensions: ExtendDefinition[]): void => {
-      for (const extend of extensions) {
-        for (const field of extend.fields) {
-          visitFieldOptions(field.options);
-        }
-        for (const group of extend.groups) {
-          visitGroupOptions(group);
-        }
-      }
-    };
-
-    const visitEnumOptions = (enumDef: EnumDefinition): void => {
-      visitOptions(enumDef.options);
-      for (const value of enumDef.values) {
-        visitFieldOptions(value.options);
-      }
-    };
-
-    visitOptions(file.options);
-
-    for (const message of file.messages) {
-      visitMessageOptions(message);
-    }
-
-    for (const enumDef of file.enums) {
-      visitEnumOptions(enumDef);
-    }
-
-    for (const service of file.services) {
-      visitOptions(service.options);
-      for (const rpc of service.rpcs) {
-        visitOptions(rpc.options);
-      }
-    }
-
-    visitExtendOptions(file.extends);
-  }
-
-  private buildExtensionIndex(uris: string[]): Map<string, string> {
-    const index = new Map<string, string>();
-
-    for (const uri of uris) {
-      const file = this.analyzer.getFile(uri);
-      if (!file) {
-        continue;
-      }
-      const pkg = file.package?.name || '';
-      for (const extend of file.extends) {
-        for (const field of extend.fields) {
-          if (!field.name) {
-            continue;
-          }
-          const fullName = pkg ? `${pkg}.${field.name}` : field.name;
-          if (fullName && !index.has(fullName)) {
-            index.set(fullName, uri);
-          }
-        }
-      }
-    }
-
-    return index;
-  }
-
-  private getExtensionNameFromOption(optionName: string, packageName: string): string | null {
-    const match = optionName.match(/^\(([^)]+)\)/);
-    if (!match) {
-      return null;
-    }
-
-    let name = match[1]!;
-    if (name.startsWith('.')) {
-      name = name.slice(1);
-    }
-
-    if (!name.includes('.') && packageName) {
-      return `${packageName}.${name}`;
-    }
-
-    return name;
   }
 
   private addResolvedTypeUri(typeName: string, uri: string, containerName: string, bucket: Set<string>): void {
@@ -1647,11 +1194,11 @@ export class DiagnosticsProvider {
   }
 
   private checkFieldNumberContinuity(
-    message: MessageDefinition,
+    message: MessageType,
     diagnostics: Diagnostic[],
     isNumberReserved: (num: number) => boolean
   ): void {
-    const fields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)];
+    const fields = [...message.fields, ...message.maps, ...message.groups, ...message.oneofs.flatMap(o => o.fields)];
 
     if (fields.length === 0) {
       return;
@@ -1695,27 +1242,6 @@ export class DiagnosticsProvider {
       }
 
       prev = current;
-    }
-  }
-
-  private checkReservedOverlap(message: MessageDefinition, diagnostics: Diagnostic[]): void {
-    const ranges = message.reserved.map(r => r.ranges).flat();
-    for (let i = 0; i < ranges.length; i++) {
-      for (let j = i + 1; j < ranges.length; j++) {
-        const a = ranges[i]!;
-        const b = ranges[j]!;
-        const aEnd = a.end === 'max' ? MAX_FIELD_NUMBER : a.end;
-        const bEnd = b.end === 'max' ? MAX_FIELD_NUMBER : b.end;
-        const overlap = Math.max(a.start, b.start) <= Math.min(aEnd, bEnd);
-        if (overlap) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Warning,
-            range: this.toRange(message.range),
-            message: `Reserved ranges overlap (${a.start}-${aEnd} overlaps ${b.start}-${bEnd})`,
-            source: DIAGNOSTIC_SOURCE,
-          });
-        }
-      }
     }
   }
 
@@ -1803,78 +1329,18 @@ export class DiagnosticsProvider {
    * Check for usage of deprecated fields and enum values
    */
   private validateDeprecatedUsage(uri: string, file: ProtoFile, diagnostics: Diagnostic[]): void {
-    const packageName = file.package?.name || '';
-
-    // Check message fields
-    for (const message of file.messages) {
-      this.checkDeprecatedFields(uri, message, packageName, diagnostics);
-    }
-
-    // Check enum values
-    for (const enumDef of file.enums) {
-      this.checkDeprecatedEnumValues(uri, enumDef, packageName, diagnostics);
-    }
-  }
-
-  private checkDeprecatedFields(
-    uri: string,
-    message: MessageDefinition,
-    prefix: string,
-    diagnostics: Diagnostic[]
-  ): void {
-    const fullName = prefix ? `${prefix}.${message.name}` : message.name;
-
-    // Check all fields in this message
-    for (const field of message.fields) {
-      if (field.options?.some(opt => opt.name === 'deprecated' && opt.value === true)) {
-        // Find all usages of this deprecated field
-        const references = this.analyzer.findReferences(`${fullName}.${field.name}`);
-        for (const ref of references) {
-          if (ref.uri !== uri) {
-            // Only warn in files that use the deprecated field
-            continue;
-          }
-          diagnostics.push({
-            severity: DiagnosticSeverity.Warning,
-            range: this.toRange(ref.range),
-            message: `Field '${field.name}' is deprecated`,
-            source: DIAGNOSTIC_SOURCE,
-            code: 'deprecated-field',
-          });
-        }
+    for (const { symbol, range } of this.analyzer.getOptionReferences(uri, file)) {
+      if (!symbol.deprecated) {
+        continue;
       }
-    }
-
-    // Check nested messages
-    for (const nested of message.nestedMessages) {
-      this.checkDeprecatedFields(uri, nested, fullName, diagnostics);
-    }
-  }
-
-  private checkDeprecatedEnumValues(
-    uri: string,
-    enumDef: EnumDefinition,
-    prefix: string,
-    diagnostics: Diagnostic[]
-  ): void {
-    const fullName = prefix ? `${prefix}.${enumDef.name}` : enumDef.name;
-
-    for (const value of enumDef.values) {
-      if (value.options?.some(opt => opt.name === 'deprecated' && opt.value === true)) {
-        const references = this.analyzer.findReferences(`${fullName}.${value.name}`);
-        for (const ref of references) {
-          if (ref.uri !== uri) {
-            continue;
-          }
-          diagnostics.push({
-            severity: DiagnosticSeverity.Warning,
-            range: this.toRange(ref.range),
-            message: `Enum value '${value.name}' is deprecated`,
-            source: DIAGNOSTIC_SOURCE,
-            code: 'deprecated-enum-value',
-          });
-        }
-      }
+      const field = symbol.kind === SymbolKind.Field;
+      diagnostics.push({
+        severity: DiagnosticSeverity.Warning,
+        range,
+        message: (field ? "Field '" : "Enum value '") + symbol.name + "' is deprecated",
+        source: DIAGNOSTIC_SOURCE,
+        code: field ? 'deprecated-field' : 'deprecated-enum-value',
+      });
     }
   }
 
@@ -1882,162 +1348,18 @@ export class DiagnosticsProvider {
    * Check for unused messages, enums, and services
    */
   private validateUnusedSymbols(uri: string, file: ProtoFile, diagnostics: Diagnostic[]): void {
-    const packageName = file.package?.name || '';
-
-    // Collect all referenced symbols
-    const referencedSymbols = new Set<string>();
-
-    // Check messages
-    for (const message of file.messages) {
-      this.collectReferencedSymbols(message, packageName, referencedSymbols);
-    }
-
-    // Check services
-    for (const service of file.services) {
-      const serviceFullName = packageName ? `${packageName}.${service.name}` : service.name;
-      referencedSymbols.add(serviceFullName);
-      for (const rpc of service.rpcs) {
-        if (rpc.inputType) {
-          referencedSymbols.add(rpc.inputType);
-        }
-        if (rpc.outputType) {
-          referencedSymbols.add(rpc.outputType);
-        }
-      }
-    }
-
-    // Check if messages are used
-    for (const message of file.messages) {
-      const fullName = packageName ? `${packageName}.${message.name}` : message.name;
-      if (!referencedSymbols.has(fullName) && !referencedSymbols.has(message.name)) {
-        // Check if it's referenced from other files
-        const references = this.analyzer.findReferences(fullName);
-        const externalRefs = references.filter(r => r.uri !== uri);
-        if (externalRefs.length === 0) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Hint,
-            range: this.toRange(message.nameRange),
-            message: `Message '${message.name}' is defined but never used`,
-            source: DIAGNOSTIC_SOURCE,
-            code: 'unused-symbol',
-          });
-        }
-      }
-    }
-
-    // Check if enums are used
-    for (const enumDef of file.enums) {
-      const fullName = packageName ? `${packageName}.${enumDef.name}` : enumDef.name;
-      if (!referencedSymbols.has(fullName) && !referencedSymbols.has(enumDef.name)) {
-        const references = this.analyzer.findReferences(fullName);
-        const externalRefs = references.filter(r => r.uri !== uri);
-        if (externalRefs.length === 0) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Hint,
-            range: this.toRange(enumDef.nameRange),
-            message: `Enum '${enumDef.name}' is defined but never used`,
-            source: DIAGNOSTIC_SOURCE,
-            code: 'unused-symbol',
-          });
-        }
-      }
-    }
-  }
-
-  private collectReferencedSymbols(message: MessageDefinition, prefix: string, referenced: Set<string>): void {
-    const fullName = prefix ? `${prefix}.${message.name}` : message.name;
-    referenced.add(fullName);
-
-    for (const field of message.fields) {
-      if (!BUILTIN_TYPES.includes(field.fieldType)) {
-        referenced.add(field.fieldType);
-      }
-    }
-
-    for (const mapField of message.maps) {
-      if (!BUILTIN_TYPES.includes(mapField.valueType)) {
-        referenced.add(mapField.valueType);
-      }
-    }
-
-    for (const oneof of message.oneofs) {
-      for (const field of oneof.fields) {
-        if (!BUILTIN_TYPES.includes(field.fieldType)) {
-          referenced.add(field.fieldType);
-        }
-      }
-    }
-
-    for (const nested of message.nestedMessages) {
-      this.collectReferencedSymbols(nested, fullName, referenced);
-    }
-  }
-
-  /**
-   * Validate extension ranges
-   */
-  private validateExtensions(_uri: string, message: MessageDefinition, diagnostics: Diagnostic[]): void {
-    for (const ext of message.extensions) {
-      for (const range of ext.ranges) {
-        const end = range.end === 'max' ? MAX_FIELD_NUMBER : range.end;
-
-        // Check range validity
-        if (range.start < MIN_FIELD_NUMBER || range.start > MAX_FIELD_NUMBER) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Error,
-            range: this.toRange(ext.range),
-            message: `Extension range start ${range.start} is out of valid range (${MIN_FIELD_NUMBER}-${MAX_FIELD_NUMBER})`,
-            source: DIAGNOSTIC_SOURCE,
-          });
-        }
-
-        if (end < MIN_FIELD_NUMBER || end > MAX_FIELD_NUMBER) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Error,
-            range: this.toRange(ext.range),
-            message: `Extension range end ${end} is out of valid range (${MIN_FIELD_NUMBER}-${MAX_FIELD_NUMBER})`,
-            source: DIAGNOSTIC_SOURCE,
-          });
-        }
-
-        if (range.start > end) {
-          diagnostics.push({
-            severity: DiagnosticSeverity.Error,
-            range: this.toRange(ext.range),
-            message: `Extension range start ${range.start} is greater than end ${end}`,
-            source: DIAGNOSTIC_SOURCE,
-          });
-        }
-
-        // Check for overlap with reserved ranges
-        for (const reserved of message.reserved) {
-          for (const reservedRange of reserved.ranges) {
-            const reservedEnd = reservedRange.end === 'max' ? MAX_FIELD_NUMBER : reservedRange.end;
-            const overlap = Math.max(range.start, reservedRange.start) <= Math.min(end, reservedEnd);
-            if (overlap) {
-              diagnostics.push({
-                severity: DiagnosticSeverity.Warning,
-                range: this.toRange(ext.range),
-                message: `Extension range ${range.start}-${end} overlaps with reserved range ${reservedRange.start}-${reservedEnd}`,
-                source: DIAGNOSTIC_SOURCE,
-              });
-            }
-          }
-        }
-
-        // Check for overlap with field numbers
-        const allFields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)];
-
-        for (const field of allFields) {
-          if (field.number >= range.start && field.number <= end) {
-            diagnostics.push({
-              severity: DiagnosticSeverity.Warning,
-              range: this.toRange(ext.range),
-              message: `Extension range ${range.start}-${end} overlaps with field number ${field.number}`,
-              source: DIAGNOSTIC_SOURCE,
-            });
-          }
-        }
+    const referenced = this.analyzer.getReferencedTypeNames(uri);
+    const prefix = file.package?.name ? file.package.name + '.' : '';
+    for (const type of [...file.messages, ...file.enums]) {
+      if (type.name && !referenced.has(prefix + type.name)) {
+        const label = type.type === 'enum' ? 'Enum' : 'Message';
+        diagnostics.push({
+          severity: DiagnosticSeverity.Hint,
+          range: this.toRange(type.nameRange),
+          message: label + " '" + type.name + "' is defined but never used",
+          source: DIAGNOSTIC_SOURCE,
+          code: 'unused-symbol',
+        });
       }
     }
   }

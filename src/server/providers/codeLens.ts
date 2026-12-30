@@ -4,7 +4,8 @@
  */
 
 import type { CodeLens } from 'vscode-languageserver/node';
-import type { ProtoFile, MessageDefinition, EnumDefinition, ServiceDefinition, FieldOption } from '../core/ast';
+import type { ProtoFile, MessageType, EnumDefinition, ServiceDefinition, FieldOption } from '../core/ast';
+import { messageTypesIn } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
 
 /**
@@ -68,7 +69,7 @@ export class CodeLensProvider {
     );
 
     // Add code lenses for messages
-    for (const message of file.messages) {
+    for (const message of messageTypesIn(file)) {
       lenses.push(...this.getMessageCodeLenses(uri, message, file.package?.name || '', hasProtovalidateImport));
     }
 
@@ -87,7 +88,7 @@ export class CodeLensProvider {
 
   private getMessageCodeLenses(
     uri: string,
-    message: MessageDefinition,
+    message: MessageType,
     prefix: string,
     hasProtovalidateImport: boolean = false
   ): CodeLens[] {
@@ -95,18 +96,23 @@ export class CodeLensProvider {
     const fullName = prefix ? `${prefix}.${message.name}` : message.name;
 
     // Count references
-    const references = this.analyzer.findReferences(fullName);
+    const references = this.analyzer.findReferences(message.name, fullName, uri);
     const externalRefs = references.filter(r => r.uri !== uri);
     const internalRefs = references.filter(r => r.uri === uri);
 
-    if (references.length > 0 || message.fields.length > 0) {
+    const fieldCount =
+      message.fields.length +
+      message.maps.length +
+      message.groups.length +
+      message.oneofs.reduce((count, oneof) => count + oneof.fields.length, 0);
+    if (references.length > 0 || fieldCount > 0) {
       lenses.push({
         range: {
           start: { line: message.nameRange.start.line, character: 0 },
           end: { line: message.nameRange.start.line, character: 0 },
         },
         command: {
-          title: `${references.length} reference${references.length !== 1 ? 's' : ''} (${externalRefs.length} external, ${internalRefs.length} internal) | ${message.fields.length} field${message.fields.length !== 1 ? 's' : ''}`,
+          title: `${references.length} reference${references.length !== 1 ? 's' : ''} (${externalRefs.length} external, ${internalRefs.length} internal) | ${fieldCount} field${fieldCount !== 1 ? 's' : ''}`,
           command: 'protobuf.findReferences',
           arguments: [
             {
@@ -127,8 +133,11 @@ export class CodeLensProvider {
     }
 
     // Add lenses for nested messages
-    for (const nested of message.nestedMessages) {
+    for (const nested of messageTypesIn(message)) {
       lenses.push(...this.getMessageCodeLenses(uri, nested, fullName, hasProtovalidateImport));
+    }
+    for (const nested of message.nestedEnums) {
+      lenses.push(...this.getEnumCodeLenses(uri, nested, fullName));
     }
 
     return lenses;
@@ -137,10 +146,11 @@ export class CodeLensProvider {
   /**
    * Get code lenses for protovalidate rules on fields
    */
-  private getProtovalidateCodeLenses(uri: string, message: MessageDefinition, messageName: string): CodeLens[] {
+  private getProtovalidateCodeLenses(uri: string, message: MessageType, messageName: string): CodeLens[] {
     const lenses: CodeLens[] = [];
 
-    for (const field of message.fields) {
+    const fields = [...message.fields, ...message.maps, ...message.oneofs.flatMap(oneof => oneof.fields)];
+    for (const field of fields) {
       if (field.options && field.options.length > 0) {
         const hasValidateOption = field.options.some(isProtovalidateOption);
         if (hasValidateOption) {
@@ -171,40 +181,6 @@ export class CodeLensProvider {
       }
     }
 
-    // Check oneof fields too
-    for (const oneof of message.oneofs) {
-      for (const field of oneof.fields) {
-        if (field.options && field.options.length > 0) {
-          const hasValidateOption = field.options.some(isProtovalidateOption);
-          if (hasValidateOption) {
-            const ruleText = getProtovalidateRuleText(field.options);
-            const ruleType = getProtovalidateRuleType(field.options);
-
-            lenses.push({
-              range: {
-                start: { line: field.range.start.line, character: 0 },
-                end: { line: field.range.start.line, character: 0 },
-              },
-              command: {
-                title: '$(beaker) Test in Protovalidate Playground',
-                command: 'protobuf.openProtovalidatePlayground',
-                arguments: [
-                  {
-                    fieldName: field.name,
-                    messageName: messageName,
-                    ruleType: ruleType,
-                    ruleText: ruleText,
-                    lineNumber: field.range.start.line,
-                    filePath: uri,
-                  },
-                ],
-              },
-            });
-          }
-        }
-      }
-    }
-
     return lenses;
   }
 
@@ -212,7 +188,7 @@ export class CodeLensProvider {
     const lenses: CodeLens[] = [];
     const fullName = prefix ? `${prefix}.${enumDef.name}` : enumDef.name;
 
-    const references = this.analyzer.findReferences(fullName);
+    const references = this.analyzer.findReferences(enumDef.name, fullName, uri);
     const externalRefs = references.filter(r => r.uri !== uri);
     const internalRefs = references.filter(r => r.uri === uri);
 
@@ -245,7 +221,7 @@ export class CodeLensProvider {
     const lenses: CodeLens[] = [];
     const fullName = prefix ? `${prefix}.${service.name}` : service.name;
 
-    const references = this.analyzer.findReferences(fullName);
+    const references = this.analyzer.findReferences(service.name, fullName, uri);
     const externalRefs = references.filter(r => r.uri !== uri);
     const internalRefs = references.filter(r => r.uri === uri);
 

@@ -90,11 +90,11 @@ deps:
 
 ### Buf Path
 
-Configure the `buf` command path:
+Set `protobuf.buf.path` to choose the Buf executable. Without an explicit value, registry commands use `protobuf.externalLinter.bufPath` when configured, then `buf` on your PATH.
 
 ```json
 {
-  "protobuf.externalLinter.bufPath": "buf"
+  "protobuf.buf.path": "buf"
 }
 ```
 
@@ -102,16 +102,15 @@ Or use a full path:
 
 ```json
 {
-  "protobuf.externalLinter.bufPath": "/usr/local/bin/buf"
+  "protobuf.buf.path": "/usr/local/bin/buf"
 }
 ```
 
 ### Workspace Settings
 
-The feature uses your workspace root to find `buf.yaml`:
+The command looks for the nearest `buf.yaml` or `buf.yml` from the active document up to its workspace folder. When the document is outside the workspace or there are several folders and no active editor, choose the destination folder first. Cancelling leaves the workspace unchanged. If no configuration exists, the command offers to initialize one in the workspace folder.
 
-- Looks in the first workspace folder
-- Creates `buf.yaml` in the workspace root if needed
+Save any pending edits to the configuration before adding dependencies. An existing version pin satisfies a suggestion for the same module. If Buf reports that it found no dependencies after you edited a `buf.yml` file, check the module root and use the standard filename `buf.yaml`.
 
 ## Integration
 

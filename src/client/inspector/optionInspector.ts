@@ -9,21 +9,36 @@ export class OptionInspectorProvider implements vscode.TreeDataProvider<OptionIt
   readonly onDidChangeTreeData: vscode.Event<OptionItem | undefined | null | void> = this._onDidChangeTreeData.event;
 
   private client: LanguageClient;
+  private refreshTimer?: ReturnType<typeof setTimeout>;
+  private requestVersion = 0;
 
   constructor(client: LanguageClient) {
     this.client = client;
     this.disposables.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.refresh()),
-      vscode.workspace.onDidSaveTextDocument(() => this.refresh())
+      vscode.workspace.onDidSaveTextDocument(() => this.refresh()),
+      vscode.workspace.onDidChangeTextDocument(({ document }) => {
+        if (document.languageId === 'proto' && document === vscode.window.activeTextEditor?.document) {
+          this.cancelPending();
+          this.refreshTimer = setTimeout(() => this.refresh(), 200);
+        }
+      })
     );
   }
 
+  private cancelPending(): void {
+    ++this.requestVersion;
+    clearTimeout(this.refreshTimer);
+  }
+
   dispose(): void {
+    this.cancelPending();
     this.disposables.forEach(disposable => disposable.dispose());
     this._onDidChangeTreeData.dispose();
   }
 
   refresh(): void {
+    this.cancelPending();
     this._onDidChangeTreeData.fire();
   }
 
@@ -41,6 +56,10 @@ export class OptionInspectorProvider implements vscode.TreeDataProvider<OptionIt
       return [];
     }
 
+    const revision = ++this.requestVersion;
+    const version = editor.document.version;
+    const isCurrent = () =>
+      revision === this.requestVersion && !editor.document.isClosed && version === editor.document.version;
     try {
       interface OptionInfo {
         name: string;
@@ -52,6 +71,9 @@ export class OptionInspectorProvider implements vscode.TreeDataProvider<OptionIt
         uri: editor.document.uri.toString(),
       });
 
+      if (!isCurrent()) {
+        return [];
+      }
       if (!options || options.length === 0) {
         return [new OptionItem('No options found', '', vscode.TreeItemCollapsibleState.None)];
       }
@@ -67,6 +89,9 @@ export class OptionInspectorProvider implements vscode.TreeDataProvider<OptionIt
           )
       );
     } catch (e) {
+      if (!isCurrent()) {
+        return [];
+      }
       return [new OptionItem('Error loading options', String(e), vscode.TreeItemCollapsibleState.None)];
     }
   }

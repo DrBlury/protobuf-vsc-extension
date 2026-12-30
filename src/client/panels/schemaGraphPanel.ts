@@ -53,6 +53,12 @@ export class SchemaGraphPanel {
           this.scheduleRefresh();
         }
       }),
+      vscode.workspace.onDidCloseTextDocument(document => {
+        if (document.languageId === 'proto') {
+          this.scheduleRefresh();
+        }
+      }),
+      vscode.workspace.onDidChangeWorkspaceFolders(changed),
       panel.webview.onDidReceiveMessage(async message => {
         if (this.isDisposed) {
           return;
@@ -97,6 +103,8 @@ export class SchemaGraphPanel {
   }
 
   private scheduleRefresh(): void {
+    // Supersede an in-flight response as soon as the edit arrives.
+    this.loadVersion++;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => void this.loadGraph(), 350);
   }
@@ -119,6 +127,8 @@ export class SchemaGraphPanel {
       return;
     }
     clearTimeout(this.timer);
+    this.timer = undefined;
+    this.declarations.clear();
     const loadVersion = ++this.loadVersion;
     try {
       const graph = await this.client.sendRequest<SchemaGraph>('protobuf/getSchemaGraph', {
@@ -128,35 +138,32 @@ export class SchemaGraphPanel {
       if (this.isDisposed || this.loadVersion !== loadVersion) {
         return;
       }
-      this.declarations = new Map(graph.nodes.map(node => [node.id, node]));
-      if (!this.initialized) {
-        this.panel.webview.html = this.renderHtml(graph);
-        this.initialized = true;
-      } else {
-        void this.panel.webview.postMessage({ type: 'graph-data', payload: graph });
-      }
+      this.displayGraph(graph);
     } catch (error) {
       if (this.isDisposed || this.loadVersion !== loadVersion) {
         return;
       }
-      if (!this.initialized) {
-        this.panel.webview.html = this.renderHtml({
-          nodes: [],
-          edges: [],
-          scope: this.currentScope,
-          sourceUri: this.sourceUri,
-        });
-        this.initialized = true;
-      }
+      this.displayGraph({ nodes: [], edges: [], scope: this.currentScope, sourceUri: this.sourceUri });
       this.notify('Unable to load the graph. Refresh to try again.', true);
       const message = error instanceof Error ? error.message : String(error);
       void vscode.window.showErrorMessage('Failed to load protobuf schema graph: ' + message);
     }
   }
 
+  private displayGraph(graph: SchemaGraph): void {
+    this.declarations = new Map(graph.nodes.map(node => [node.id, node]));
+    if (!this.initialized) {
+      this.panel.webview.html = this.renderHtml(graph);
+      this.initialized = true;
+    } else {
+      void this.panel.webview.postMessage({ type: 'graph-data', payload: graph });
+    }
+  }
+
   private async handleNavigate(node: SchemaGraphNode, index?: number): Promise<void> {
     const field = index === undefined ? undefined : node.fields?.[index];
-    if (!node.uri || (index !== undefined && (!Number.isInteger(index) || !field))) {
+    const uri = field?.uri ?? node.uri;
+    if (!uri || (index !== undefined && (!Number.isInteger(index) || !field))) {
       return;
     }
     const bounds = field?.nameRange ?? node.nameRange;
@@ -164,12 +171,12 @@ export class SchemaGraphPanel {
       return;
     }
     try {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(node.uri));
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(uri));
       const range = new vscode.Range(bounds.start.line, bounds.start.character, bounds.end.line, bounds.end.character);
-      if (this.isDisposed) {
+      if (this.isDisposed || this.declarations.get(node.id) !== node) {
         return;
       }
-      const name = field ? field.name.split('.').pop() : node.label;
+      const name = field ? (field.sourceName ?? field.name.split('.').pop()) : node.label;
       if (doc.getText(range) !== name) {
         this.notify('This declaration moved. Refreshing its location…');
         await this.loadGraph();
@@ -185,6 +192,11 @@ export class SchemaGraphPanel {
     if (this.saving || (format !== 'svg' && format !== 'png' && format !== 'pdf') || typeof data !== 'string') {
       return;
     }
+    if (this.timer || !this.declarations.size) {
+      this.notify('Wait for the graph to refresh before exporting.', true);
+      return;
+    }
+    const version = this.loadVersion;
     if (!data || data.length > maxExportBytes * 1.34) {
       this.notify('Export exceeds 32 MiB. Narrow the graph and retry.', true);
       return;
@@ -207,6 +219,10 @@ export class SchemaGraphPanel {
       });
       if (!uri || this.isDisposed) {
         this.notify('Export canceled.');
+        return;
+      }
+      if (version !== this.loadVersion) {
+        this.notify('The schema changed. Export again to save the current graph.', true);
         return;
       }
       if (!uri.fsPath.toLowerCase().endsWith('.' + format)) {

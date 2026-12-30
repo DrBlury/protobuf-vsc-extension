@@ -79,7 +79,13 @@ message Container {
 
       // Click on "TestMessage" type reference should work
       const lineText = '  TestMessage msg = 1;';
-      const position = { line: 11, character: 4 };
+      const lines = content.split('\n');
+      const position = { line: lines.indexOf(lineText), character: 4 };
+      for (const keyword of ['option', 'import']) {
+        const line = lines.findIndex(text => text.includes('string ' + keyword));
+        const start = { line, character: lines[line]!.indexOf(keyword) };
+        expect(provider.getDefinition('file:///test.proto', start, lines[line]!)).toMatchObject({ range: { start } });
+      }
 
       const def = provider.getDefinition('file:///test.proto', position, lineText) as Location;
 
@@ -464,7 +470,7 @@ message ExampleMeta {
 
       // Position on "Date"
       const lineText = '  Date desired_start_date = 2;';
-      const position = { line: 5, character: 3 };
+      const position = { line: exampleContent.split('\n').indexOf(lineText), character: 3 };
 
       const def = provider.getDefinition(
         'file:///workspace/buf/domain/v1/example.proto',

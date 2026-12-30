@@ -2,13 +2,29 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as os from 'os';
 import { spawn } from 'child_process';
+import { expandWorkspaceVariables, workspaceSourceRoot } from '../../shared/workspaceFileDiscovery';
+import { parsePathMapping, splitProtoPathOptions } from '../../server/utils/protoPaths';
 import { fileExists } from '../utils/fsUtils';
+
+// grpcurl may return a successful listing with the text "(No services)".
+function parseServices(output: string, reflection = false): string[] {
+  return output
+    .split('\n')
+    .map(line => line.trim())
+    .filter(
+      name =>
+        /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(name) &&
+        !(reflection && /^grpc\.reflection\.v1(?:alpha)?\.ServerReflection$/.test(name))
+    );
+}
 
 export class PlaygroundManager {
   private panel: vscode.WebviewPanel | undefined;
   private readonly viewType = 'protobufPlayground';
   private outputChannel: vscode.OutputChannel;
   private grpcurlPath: string | undefined;
+  private target: vscode.Uri | undefined;
+  private panelReady = false;
   private serviceVersion = 0;
   private requestVersion = 0;
 
@@ -35,9 +51,8 @@ export class PlaygroundManager {
     const configuredPath = config.get<string>('path');
     if (configuredPath && configuredPath !== 'grpcurl') {
       const root = resource && vscode.workspace.getWorkspaceFolder(resource)?.uri.fsPath;
-      return configuredPath
-        .replace(/\$\{workspaceFolder\}/g, root || '')
-        .replace(/\$\{env(?::|\.)([^}]+)\}/g, (_match, name: string) => process.env[name] || '');
+      const expanded = expandWorkspaceVariables(configuredPath, root || '');
+      return root && /[\\/]/.test(expanded) ? path.resolve(root, expanded) : expanded;
     }
     // Return cached path if available
     if (this.grpcurlPath) {
@@ -99,8 +114,17 @@ export class PlaygroundManager {
   }
 
   public openPlayground() {
+    // Creating or revealing the panel can transfer focus away from the editor.
+    const document = vscode.window.activeTextEditor?.document;
+    const target = document?.languageId === 'proto' ? document.uri : undefined;
+    if (target) {
+      this.target = target;
+    }
     if (this.panel) {
       this.panel.reveal(vscode.ViewColumn.Two);
+      if (target && this.panelReady) {
+        void this.loadTarget();
+      }
       return;
     }
 
@@ -112,10 +136,11 @@ export class PlaygroundManager {
 
     this.panel.webview.html = this.getHtmlContent();
     this.context.subscriptions.push(this.panel);
-    const activeEditor = vscode.window.activeTextEditor;
 
     this.panel.onDidDispose(() => {
       this.panel = undefined;
+      this.target = undefined;
+      this.panelReady = false;
       this.serviceVersion++;
       this.requestVersion++;
     });
@@ -126,10 +151,8 @@ export class PlaygroundManager {
       }
       switch (message.command) {
         case 'ready':
-          if (activeEditor?.document.languageId === 'proto') {
-            this.panel?.webview.postMessage({ command: 'setFile', file: activeEditor.document.uri.fsPath });
-            await this.listServices(activeEditor.document.uri.fsPath);
-          }
+          this.panelReady = true;
+          await this.loadTarget();
           break;
         case 'runRequest':
           if (this.validateRequest(message.data, true)) {
@@ -151,14 +174,33 @@ export class PlaygroundManager {
     });
   }
 
+  private async loadTarget(): Promise<void> {
+    if (!this.target) {
+      return;
+    }
+    const file = this.target.fsPath;
+    this.requestVersion++;
+    this.panel?.webview.postMessage({ command: 'setFile', file });
+    await this.listServices(file);
+  }
+
   private getImportArgs(filePath: string): string[] {
     const uri = vscode.Uri.file(filePath);
     const root = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath || path.dirname(filePath);
-    const includes = vscode.workspace.getConfiguration('protobuf', uri).get<string[]>('includes', []) || [];
-    const paths = new Set([path.dirname(filePath), root]);
-    for (const include of includes) {
-      paths.add(path.resolve(root, include.replace(/\$\{workspaceFolder\}/g, root)));
+    const config = vscode.workspace.getConfiguration('protobuf', uri);
+    const includes = config.get<string[]>('includes') ?? [];
+    const sourceRoot = workspaceSourceRoot(root, config.get<string>('protoSrcsDir') ?? '');
+    const protoPaths = splitProtoPathOptions(config.get<string[]>('protoc.options')).paths;
+    const paths = new Set<string>();
+    for (const include of [...protoPaths, ...includes]) {
+      const expanded = expandWorkspaceVariables(include, root);
+      if (expanded) {
+        paths.add(path.resolve(root, parsePathMapping(expanded)?.actual ?? expanded));
+      }
     }
+    paths.add(sourceRoot);
+    paths.add(path.dirname(filePath));
+    paths.add(root);
     return [...paths].flatMap(include => ['-import-path', include]);
   }
 
@@ -182,61 +224,15 @@ export class PlaygroundManager {
       JSON.parse(request.jsonBody);
       return true;
     } catch (error) {
+      // A late successful request cannot supersede a newer invalid submission.
+      this.requestVersion++;
       this.panel?.webview.postMessage({ command: 'responseError', error: String(error) });
-      return false;
-    }
-  }
-
-  /**
-   * Check if a proto file uses editions syntax (not supported by grpcurl)
-   */
-  private async usesEditions(filePath: string): Promise<boolean> {
-    try {
-      const fs = await import('fs/promises');
-      const content = await fs.readFile(filePath, 'utf-8');
-      // Check for edition declaration (e.g., edition = "2023";)
-      return /^\s*edition\s*=\s*["'][^"']+["']\s*;/m.test(content);
-    } catch {
       return false;
     }
   }
 
   private async listServices(filePath: string) {
     const reply = this.createReply('services');
-    // Use grpcurl to list services if possible, or parse locally
-    // For now, let's assume we can use grpcurl on the proto file
-    // NOTE: This requires the proto file to be valid and imports resolvable by grpcurl
-    // Often better to use the language server's knowledge, but that requires more plumbing.
-    // Let's try running grpcurl describe with import paths.
-
-    // Check if file uses editions syntax (not supported by grpcurl)
-    if (await this.usesEditions(filePath)) {
-      const errorMsg =
-        'This proto file uses Protobuf Editions syntax (edition = "..."), which is not yet supported by grpcurl. ' +
-        'Consider using server reflection instead, or convert to proto3 syntax for playground testing.';
-      this.outputChannel.appendLine(`Editions not supported: ${filePath}`);
-
-      const action = await vscode.window.showWarningMessage(
-        'grpcurl does not support Protobuf Editions yet. Use server reflection or convert to proto3.',
-        'Use Server Reflection',
-        'Learn More'
-      );
-
-      if (action === 'Use Server Reflection') {
-        // Update the webview to indicate server reflection mode
-        reply({
-          command: 'editionsWarning',
-          message: 'Enter server address and use reflection to discover services',
-          useReflection: true,
-        });
-      } else if (action === 'Learn More') {
-        vscode.env.openExternal(vscode.Uri.parse('https://github.com/fullstorydev/grpcurl/issues'));
-      }
-
-      reply({ command: 'error', message: errorMsg });
-      return;
-    }
-
     const cwd = path.dirname(filePath);
 
     const args = this.getImportArgs(filePath);
@@ -246,14 +242,14 @@ export class PlaygroundManager {
     try {
       const grpcurlCmd = await this.getGrpcurlPath(vscode.Uri.file(filePath));
       const output = await this.runGrpcurl(grpcurlCmd, args, cwd);
-      const services = output.split('\n').filter(s => s.trim().length > 0);
+      const services = parseServices(output);
       reply({ command: 'servicesLoaded', services });
     } catch (e) {
       const errorMsg = e instanceof Error ? e.message : String(e);
       this.outputChannel.appendLine(`Failed to list services: ${errorMsg}`);
 
       // Check if this is an editions-related error from grpcurl
-      if (errorMsg.includes('editions are not yet supported') || errorMsg.includes('edition')) {
+      if (/editions? (?:are |is )?not (?:yet )?supported/i.test(errorMsg)) {
         const editionsErrorMsg =
           'grpcurl does not support Protobuf Editions syntax. ' +
           'Use server reflection by connecting to a running gRPC server, or convert to proto3 syntax.';
@@ -308,7 +304,7 @@ export class PlaygroundManager {
 
     const args = this.getImportArgs(data.filePath);
     args.push('-proto', data.filePath);
-    args.push('-d', data.jsonBody);
+    args.push('-d', '@');
     args.push('-plaintext'); // Assume plaintext for local dev, make configurable later
     args.push(data.address);
     args.push(`${data.service}/${data.method}`);
@@ -316,7 +312,7 @@ export class PlaygroundManager {
     try {
       const grpcurlCmd = await this.getGrpcurlPath(vscode.Uri.file(data.filePath));
       this.outputChannel.appendLine(`Running: ${grpcurlCmd} ${args.join(' ')}`);
-      const output = await this.runGrpcurl(grpcurlCmd, args, cwd);
+      const output = await this.runGrpcurl(grpcurlCmd, args, cwd, data.jsonBody);
       reply({ command: 'response', output });
     } catch (e) {
       const errorMsg = e instanceof Error ? e.message : String(e);
@@ -345,10 +341,10 @@ export class PlaygroundManager {
     const args = ['-plaintext', address, 'list'];
 
     try {
-      const grpcurlCmd = await this.getGrpcurlPath();
+      const grpcurlCmd = await this.getGrpcurlPath(this.target);
       this.outputChannel.appendLine(`Listing services via reflection: ${grpcurlCmd} ${args.join(' ')}`);
       const output = await this.runGrpcurl(grpcurlCmd, args, process.cwd());
-      const services = output.split('\n').filter(s => s.trim().length > 0 && !s.startsWith('grpc.'));
+      const services = parseServices(output, true);
       reply({ command: 'servicesLoaded', services });
     } catch (e) {
       const errorMsg = e instanceof Error ? e.message : String(e);
@@ -376,12 +372,12 @@ export class PlaygroundManager {
    */
   private async runRequestViaReflection(data: { service: string; method: string; address: string; jsonBody: string }) {
     const reply = this.createReply('request');
-    const args = ['-plaintext', '-d', data.jsonBody, data.address, `${data.service}/${data.method}`];
+    const args = ['-plaintext', '-d', '@', data.address, `${data.service}/${data.method}`];
 
     try {
-      const grpcurlCmd = await this.getGrpcurlPath();
+      const grpcurlCmd = await this.getGrpcurlPath(this.target);
       this.outputChannel.appendLine(`Running via reflection: ${grpcurlCmd} ${args.join(' ')}`);
-      const output = await this.runGrpcurl(grpcurlCmd, args, process.cwd());
+      const output = await this.runGrpcurl(grpcurlCmd, args, process.cwd(), data.jsonBody);
       reply({ command: 'response', output });
     } catch (e) {
       const errorMsg = e instanceof Error ? e.message : String(e);
@@ -400,21 +396,20 @@ export class PlaygroundManager {
     };
   }
 
-  private runGrpcurl(grpcurlCmd: string, args: string[], cwd: string): Promise<string> {
+  private runGrpcurl(grpcurlCmd: string, args: string[], cwd: string, body?: string): Promise<string> {
     return new Promise((resolve, reject) => {
       // Don't use shell: true as it breaks paths with spaces
       const proc = spawn(grpcurlCmd, args, { cwd });
-      let stdout = '';
-      let stderr = '';
-
-      proc.stdout.on('data', d => (stdout += d.toString()));
-      proc.stderr.on('data', d => (stderr += d.toString()));
+      const stdout: Buffer[] = [];
+      const stderr: Buffer[] = [];
+      proc.stdout.on('data', d => stdout.push(d));
+      proc.stderr.on('data', d => stderr.push(d));
 
       proc.on('close', code => {
         if (code === 0) {
-          resolve(stdout);
+          resolve(Buffer.concat(stdout).toString('utf8'));
         } else {
-          reject(new Error(stderr || `Exited with code ${code}`));
+          reject(new Error(Buffer.concat(stderr).toString('utf8') || `Exited with code ${code}`));
         }
       });
 
@@ -426,6 +421,14 @@ export class PlaygroundManager {
           reject(err);
         }
       });
+      // Keep arbitrary JSON bodies out of the command line and extension log.
+      // An early CLI exit may close stdin before the entire body is consumed.
+      proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
+        if (err.code !== 'EPIPE') {
+          reject(err);
+        }
+      });
+      proc.stdin.end(body);
     });
   }
 
@@ -440,7 +443,8 @@ export class PlaygroundManager {
             body { font-family: sans-serif; padding: 20px; color: var(--vscode-editor-foreground); background-color: var(--vscode-editor-background); }
             input, select, textarea, button { background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border); padding: 5px; margin-bottom: 10px; width: 100%; box-sizing: border-box; }
             button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); cursor: pointer; width: auto; }
-            button:hover { background: var(--vscode-button-hoverBackground); }
+            button:enabled:hover { background: var(--vscode-button-hoverBackground); }
+            button:disabled { opacity: 0.6; cursor: default; }
             pre { background: var(--vscode-editor-inactiveSelectionBackground); padding: 10px; overflow: auto; }
             .row { display: flex; gap: 10px; }
             .col { flex: 1; }
@@ -480,7 +484,7 @@ export class PlaygroundManager {
         <div class="row">
             <div class="col">
                 <label>Service</label>
-                <select id="serviceSelect"><option>Loading...</option></select>
+                <select id="serviceSelect" disabled></select>
             </div>
              <div class="col">
                 <label>Method</label>
@@ -491,7 +495,7 @@ export class PlaygroundManager {
         <label>Request Body (JSON)</label>
         <textarea id="jsonBody" rows="10">{}</textarea>
 
-        <button id="sendBtn">Send Request</button>
+        <button id="sendBtn" disabled>Send Request</button>
 
         <h3>Response</h3>
         <pre id="responseOutput">Waiting...</pre>
@@ -511,6 +515,16 @@ export class PlaygroundManager {
             const refreshServicesBtn = document.getElementById('refreshServicesBtn');
 
             let useReflection = false;
+            const noFile = 'Open a .proto file or use server reflection';
+
+            function showServiceStatus(text) {
+                const placeholder = document.createElement('option');
+                placeholder.value = '';
+                placeholder.textContent = text;
+                serviceSelect.replaceChildren(placeholder);
+                serviceSelect.disabled = true;
+                sendBtn.disabled = true;
+            }
 
             function setReflectionMode(enabled) {
                 useReflection = enabled;
@@ -523,7 +537,7 @@ export class PlaygroundManager {
             }
 
             function refreshServices() {
-                serviceSelect.innerHTML = '<option>Loading...</option>';
+                showServiceStatus(useReflection || filePathInput.value ? 'Loading...' : noFile);
                 if (useReflection) {
                     vscode.postMessage({ command: 'listServicesViaReflection', address: addressInput.value });
                 } else if (filePathInput.value) {
@@ -533,7 +547,7 @@ export class PlaygroundManager {
 
             reflectionMode.addEventListener('change', (e) => {
                 setReflectionMode(e.target.checked);
-                if (e.target.checked) {
+                if (!e.target.checked) {
                     editionsWarning.classList.remove('show');
                 }
                 refreshServices();
@@ -545,22 +559,26 @@ export class PlaygroundManager {
                 const message = event.data;
                 switch (message.command) {
                     case 'setFile':
+                        setReflectionMode(false);
+                        editionsWarning.classList.remove('show');
+                        responseOutput.innerText = 'Waiting...';
                         filePathInput.value = message.file;
+                        showServiceStatus('Loading...');
                         break;
                     case 'servicesLoaded':
-                        serviceSelect.innerHTML = '';
+                        if (!useReflection && !filePathInput.value) break;
                         if (message.services.length === 0) {
-                            const opt = document.createElement('option');
-                            opt.disabled = true;
-                            opt.innerText = 'No services found';
-                            serviceSelect.appendChild(opt);
+                            showServiceStatus('No services found');
                         } else {
+                            serviceSelect.replaceChildren();
                             message.services.forEach(s => {
                                 const opt = document.createElement('option');
                                 opt.value = s;
                                 opt.innerText = s;
                                 serviceSelect.appendChild(opt);
                             });
+                            serviceSelect.disabled = false;
+                            sendBtn.disabled = false;
                         }
                         break;
                     case 'response':
@@ -570,7 +588,7 @@ export class PlaygroundManager {
                         responseOutput.innerText = 'Error: ' + message.error;
                         break;
                     case 'error':
-                        serviceSelect.innerHTML = '<option disabled>Error loading services</option>';
+                        showServiceStatus('Error loading services');
                         responseOutput.innerText = 'Error: ' + message.message;
                         break;
                     case 'editionsWarning':
@@ -607,6 +625,7 @@ export class PlaygroundManager {
                     });
                 }
             });
+            showServiceStatus(noFile);
             vscode.postMessage({ command: 'ready' });
         </script>
     </body>

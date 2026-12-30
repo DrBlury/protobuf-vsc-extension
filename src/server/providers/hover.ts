@@ -6,7 +6,8 @@ import type { Hover, MarkupContent, Position } from 'vscode-languageserver/node'
 import { MarkupKind } from 'vscode-languageserver/node';
 import type {
   SymbolInfo,
-  MessageDefinition,
+  MessageType,
+  GroupFieldDefinition,
   EnumDefinition,
   FieldDefinition,
   MapFieldDefinition,
@@ -16,7 +17,8 @@ import type {
   ServiceDefinition,
   Range,
 } from '../core/ast';
-import { BUILTIN_TYPES, SymbolKind } from '../core/ast';
+import { defaultSettings, type Settings } from '../utils/types';
+import { BUILTIN_TYPES, SymbolKind, messageTypesIn } from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
 import { getBuiltinTypeHover, getKeywordHover } from './hover/builtinHover';
 import { getCelHover } from './hover/celHover';
@@ -28,6 +30,11 @@ const GOOGLE_WKT_BASE_URL = 'https://protobuf.dev/reference/protobuf/google.prot
 
 export class HoverProvider {
   private analyzer: SemanticAnalyzer;
+  private settings = defaultSettings.protobuf.hover;
+
+  updateSettings(settings: Settings['protobuf']['hover']): void {
+    this.settings = settings;
+  }
 
   constructor(analyzer: SemanticAnalyzer) {
     this.analyzer = analyzer;
@@ -40,12 +47,17 @@ export class HoverProvider {
       return null;
     }
 
+    const symbol = this.analyzer.getSymbolAt(uri, position);
+    if (symbol) {
+      return this.getSymbolHover(symbol);
+    }
+
     // Check for built-in types
     if (BUILTIN_TYPES.includes(word)) {
       return getBuiltinTypeHover(word);
     }
 
-    // Check for edition features - do this early before symbol resolution
+    // Check for edition features
     // This handles features.field_presence, EXPLICIT, etc.
     if (lineText.includes('features') || lineText.includes('edition')) {
       const editionFeaturesHover = getEditionFeaturesHover(word, lineText);
@@ -76,19 +88,6 @@ export class HoverProvider {
     const protovalidateHover = getProtovalidateHover(word, lineText);
     if (protovalidateHover) {
       return protovalidateHover;
-    }
-
-    // Check for symbols
-    const file = this.analyzer.getFile(uri);
-    const packageName = file?.package?.name || '';
-
-    // Find the containing message scope at the cursor position
-    // This is crucial for resolving nested types correctly (e.g., B.Flags vs A.Flags)
-    const containingScope = file ? this.findContainingMessageScope(file, position, packageName) : packageName;
-    const symbol = this.analyzer.resolveType(word, uri, containingScope);
-
-    if (symbol) {
-      return this.getSymbolHover(symbol);
     }
 
     // Check for keywords
@@ -166,7 +165,7 @@ export class HoverProvider {
       }
     }
 
-    if (comments) {
+    if (this.settings.showDocumentation && comments) {
       lines.push('', '---', '', comments);
     }
 
@@ -198,7 +197,7 @@ export class HoverProvider {
   // Simplified node finder based on position
   private findNodeAt(file: ProtoFile, position: { line: number; character: number }): ProtoNode | undefined {
     // Traverse file to find node
-    for (const msg of file.messages) {
+    for (const msg of messageTypesIn(file)) {
       if (this.contains(msg.range, position)) {
         if (this.isNameRange(msg.nameRange, position)) {
           return msg;
@@ -222,16 +221,21 @@ export class HoverProvider {
         return this.findInService(svc, position);
       }
     }
-    return undefined;
+    return file.extends.flatMap(extension => extension.fields).find(field => this.contains(field.nameRange, position));
   }
 
-  private findInMessage(msg: MessageDefinition, position: { line: number; character: number }): ProtoNode | undefined {
-    for (const field of msg.fields) {
-      if (this.contains(field.range, position)) {
+  private findInMessage(msg: MessageType, position: { line: number; character: number }): ProtoNode | undefined {
+    for (const field of [
+      ...msg.fields,
+      ...msg.maps,
+      ...msg.oneofs.flatMap(oneof => [oneof, ...oneof.fields]),
+      ...(msg.extends ?? []).flatMap(extension => extension.fields),
+    ]) {
+      if (this.contains(field.nameRange, position)) {
         return field;
       }
     }
-    for (const nested of msg.nestedMessages) {
+    for (const nested of messageTypesIn(msg)) {
       if (this.contains(nested.range, position)) {
         if (this.isNameRange(nested.nameRange, position)) {
           return nested;
@@ -268,51 +272,6 @@ export class HoverProvider {
     return svc;
   }
 
-  /**
-   * Find the fully qualified scope for the containing message at a position.
-   * This is used to resolve nested types correctly.
-   * For example, if the cursor is inside message B, and B has a nested enum Flags,
-   * when resolving the type "Flags" we should first look in B.Flags before A.Flags.
-   *
-   * @param file The proto file
-   * @param position The cursor position
-   * @param packageName The package name
-   * @returns The fully qualified scope (e.g., "package.A.B" or just "package")
-   */
-  private findContainingMessageScope(
-    file: ProtoFile,
-    position: { line: number; character: number },
-    packageName: string
-  ): string {
-    // Try to find the containing message chain
-    const messageChain = this.findContainingMessageChain(file.messages, position);
-
-    if (messageChain.length > 0) {
-      const messageNames = messageChain.map(m => m.name).join('.');
-      return packageName ? `${packageName}.${messageNames}` : messageNames;
-    }
-
-    return packageName;
-  }
-
-  /**
-   * Find the chain of containing messages at a position (from outermost to innermost).
-   * For example, if the cursor is inside message A.B.C, returns [A, B, C].
-   */
-  private findContainingMessageChain(
-    messages: MessageDefinition[],
-    position: { line: number; character: number }
-  ): MessageDefinition[] {
-    for (const msg of messages) {
-      if (this.contains(msg.range, position)) {
-        // Found a containing message, now check for nested messages
-        const nestedChain = this.findContainingMessageChain(msg.nestedMessages, position);
-        return [msg, ...nestedChain];
-      }
-    }
-    return [];
-  }
-
   private contains(range: Range, pos: { line: number; character: number }): boolean {
     if (pos.line < range.start.line || pos.line > range.end.line) {
       return false;
@@ -330,7 +289,7 @@ export class HoverProvider {
     return this.contains(range, pos);
   }
 
-  private formatMessage(message: MessageDefinition): string[] {
+  private formatMessage(message: MessageType): string[] {
     const body: string[] = [];
 
     for (const field of message.fields) {
@@ -353,7 +312,17 @@ export class HoverProvider {
       body.push(`  enum ${nestedEnum.name} { ... }`);
     }
 
-    return [`message ${message.name} {`, ...body, '}'];
+    for (const group of message.groups) {
+      body.push('  ' + this.formatGroup(group) + ' { ... }');
+    }
+    const header = message.type === 'group' ? this.formatGroup(message) : 'message ' + message.name;
+    return [header + ' {', ...body, '}'];
+  }
+
+  private formatGroup(group: GroupFieldDefinition): string {
+    const modifier = group.modifier ? group.modifier + ' ' : '';
+    const number = this.settings.showFieldNumbers ? ' = ' + group.number : '';
+    return modifier + 'group ' + group.name + number;
   }
 
   private formatEnum(enumDef: EnumDefinition): string[] {
@@ -363,11 +332,11 @@ export class HoverProvider {
 
   private formatField(field: FieldDefinition): string {
     const modifier = field.modifier ? `${field.modifier} ` : '';
-    return `  ${modifier}${field.fieldType} ${field.name} = ${field.number};`;
+    return `  ${modifier}${field.fieldType} ${field.name}${this.settings.showFieldNumbers ? ` = ${field.number}` : ''};`;
   }
 
   private formatMapField(field: MapFieldDefinition): string {
-    return `  map<${field.keyType}, ${field.valueType}> ${field.name} = ${field.number};`;
+    return `  map<${field.keyType}, ${field.valueType}> ${field.name}${this.settings.showFieldNumbers ? ` = ${field.number}` : ''};`;
   }
 
   private formatOneof(oneof: OneofDefinition): string[] {

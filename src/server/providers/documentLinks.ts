@@ -54,7 +54,7 @@ export class DocumentLinksProvider {
     const normalizedImport = importPath.replace(/\\/g, '/');
 
     // Strategy 1: Check configured import paths first
-    const importPaths = this.analyzer.getImportPaths();
+    const importPaths = this.analyzer.getImportPaths(currentUri);
     for (const importRoot of importPaths) {
       try {
         const candidatePath = path.join(importRoot, normalizedImport);
@@ -67,7 +67,7 @@ export class DocumentLinksProvider {
     }
 
     // Strategy 2: Check proto roots (includes protoSrcsDir)
-    const protoRoots = this.analyzer.getProtoRoots();
+    const protoRoots = this.analyzer.getProtoRoots(currentUri);
     for (const protoRoot of protoRoots) {
       try {
         const candidatePath = path.join(protoRoot, normalizedImport);

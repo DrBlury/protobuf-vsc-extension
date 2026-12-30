@@ -1,11 +1,14 @@
-/* eslint-disable no-useless-escape */
-// Note: Regex escapes in template literals are intentional - they're for embedded JavaScript
 import * as vscode from 'vscode';
 import { spawn } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import { pipeline } from 'stream';
-import { discoverWorkspaceFiles } from '../../shared/workspaceFileDiscovery';
+import {
+  discoverWorkspaceFiles,
+  expandWorkspaceVariables,
+  workspaceSourceRoot,
+} from '../../shared/workspaceFileDiscovery';
+import { parsePathMapping, splitProtoPathOptions } from '../../server/utils/protoPaths';
 import { ProtoParser } from '../../server/core/parser';
 import type { MessageDefinition, GroupFieldDefinition } from '../../server/core/ast';
 
@@ -69,7 +72,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
   async resolveCustomEditor(
     document: vscode.CustomDocument,
     webviewPanel: vscode.WebviewPanel,
-    _token: vscode.CancellationToken
+    token: vscode.CancellationToken
   ): Promise<void> {
     webviewPanel.webview.options = {
       enableScripts: true,
@@ -102,13 +105,21 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
       schemaLookup
     );
 
+    // The loading view already accepts manual decodes. Only publish the latest
+    // request for this panel, even if the initial detection finishes last.
+    let latestDecode = 0;
     webviewPanel.webview.onDidReceiveMessage(async message => {
       switch (message.command) {
         case 'decode':
+        case 'autoDetect': {
+          const request = ++latestDecode;
           try {
-            const data = await this.decodeBinary(document.uri, message.messageType);
-            if (message.messageType && data.isNamed && !data.decodedAs) {
-              data.decodedAs = message.messageType;
+            const data =
+              message.command === 'autoDetect'
+                ? await this.decodeBinaryWithAutoDetect(document.uri, messageTypes)
+                : await this.decodeBinary(document.uri, message.messageType);
+            if (request !== latestDecode || token.isCancellationRequested) {
+              return;
             }
             webviewPanel.webview.postMessage({
               command: 'updateContent',
@@ -117,24 +128,14 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
               schemaMap: schemaLookup,
             });
           } catch (e) {
+            if (request !== latestDecode || token.isCancellationRequested) {
+              return;
+            }
             const errorMessage = e instanceof Error ? e.message : String(e);
             webviewPanel.webview.postMessage({ command: 'error', message: errorMessage });
           }
           break;
-        case 'autoDetect':
-          try {
-            const data = await this.decodeBinaryWithAutoDetect(document.uri, messageTypes);
-            webviewPanel.webview.postMessage({
-              command: 'updateContent',
-              data,
-              schemaPath: this.getSchemaPath(data.decodedAs),
-              schemaMap: schemaLookup,
-            });
-          } catch (e) {
-            const errorMessage = e instanceof Error ? e.message : String(e);
-            webviewPanel.webview.postMessage({ command: 'error', message: errorMessage });
-          }
-          break;
+        }
         case 'refreshTypes':
           messageTypeInfos = await this.getMessageTypes();
           messageTypes = messageTypeInfos.map(info => info.name);
@@ -151,25 +152,20 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
       }
     });
 
-    // Initial decode - try auto-detection first
+    let initial: DecodeResult;
     try {
-      const data = await this.decodeBinaryWithAutoDetect(document.uri, messageTypes);
-      webviewPanel.webview.html = this.getHtmlForWebview(
-        webviewPanel.webview,
-        data,
-        document.uri.fsPath,
-        messageTypes,
-        data.decodedAs || suggestedType,
-        schemaLookup
-      );
+      initial = await this.decodeBinaryWithAutoDetect(document.uri, messageTypes);
     } catch (e) {
       const errorMessage = e instanceof Error ? e.message : String(e);
+      initial = { rawDecode: 'Error decoding file:\n' + errorMessage, hexDump: '', isNamed: false };
+    }
+    if (latestDecode === 0 && !token.isCancellationRequested) {
       webviewPanel.webview.html = this.getHtmlForWebview(
         webviewPanel.webview,
-        { rawDecode: `Error decoding file:\n${errorMessage}`, hexDump: '', isNamed: false },
+        initial,
         document.uri.fsPath,
         messageTypes,
-        suggestedType,
+        initial.decodedAs || suggestedType,
         schemaLookup
       );
     }
@@ -180,27 +176,29 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
    */
   private autoDetectMessageType(uri: vscode.Uri, messageTypes: string[]): string | undefined {
     const fileName = path.basename(uri.fsPath, path.extname(uri.fsPath));
-    const normalizedFileName = fileName.toLowerCase().replace(/[-_]/g, '');
-
-    // Try exact match on simple name
-    for (const type of messageTypes) {
-      const simpleName = type.split('.').pop() || type;
-      if (simpleName.toLowerCase() === normalizedFileName) {
-        this.outputChannel.appendLine(`Binary Inspector: Auto-detected type '${type}' based on filename match`);
-        return type;
-      }
+    const normalize = (name: string) => name.toLowerCase().replace(/[-_]/g, '');
+    const normalizedFileName = normalize(fileName);
+    if (!normalizedFileName) {
+      return undefined;
     }
 
-    // Try fuzzy match
+    // Wire-compatible schemas can both decode successfully. Leave ambiguous
+    // matches in raw mode instead of picking an arbitrary package or version.
+    const exact: string[] = [];
+    const fuzzy: string[] = [];
     for (const type of messageTypes) {
-      const simpleName = type.split('.').pop() || type;
-      const normalizedType = simpleName.toLowerCase();
-      if (normalizedFileName.includes(normalizedType) || normalizedType.includes(normalizedFileName)) {
-        this.outputChannel.appendLine(`Binary Inspector: Auto-detected type '${type}' based on fuzzy name match`);
-        return type;
+      const name = normalize(type.split('.').pop() || type);
+      if (name === normalizedFileName) {
+        exact.push(type);
+      } else if (name && (normalizedFileName.includes(name) || name.includes(normalizedFileName))) {
+        fuzzy.push(type);
       }
     }
-
+    const matches = exact.length ? exact : fuzzy;
+    if (matches.length === 1) {
+      this.outputChannel.appendLine(`Binary Inspector: Auto-detected type '${matches[0]}' based on filename match`);
+      return matches[0];
+    }
     return undefined;
   }
 
@@ -210,31 +208,9 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
   private async decodeBinaryWithAutoDetect(uri: vscode.Uri, messageTypes: string[]): Promise<DecodeResult> {
     const suggestedType = this.autoDetectMessageType(uri, messageTypes);
 
-    // If we have a suggested type, try it first
-    if (suggestedType) {
-      try {
-        const result = await this.decodeBinary(uri, suggestedType);
-        if (result.isNamed) {
-          return {
-            ...result,
-            decodedAs: suggestedType,
-            suggestedTypes: [suggestedType],
-          };
-        }
-      } catch (e) {
-        this.outputChannel.appendLine(`Binary Inspector: Auto-detected type '${suggestedType}' failed: ${e}`);
-      }
-    }
-
-    // Fall back to raw decode
-    const rawResult = await this.decodeBinary(uri);
-    return {
-      ...rawResult,
-      suggestedTypes: suggestedType ? [suggestedType] : undefined,
-      error: suggestedType
-        ? `Auto-detection tried '${suggestedType}' but decode failed. Showing raw field data.\nTry selecting a message type manually from the dropdown.`
-        : undefined,
-    };
+    // decodeBinary already runs --decode_raw if the named decode fails.
+    const result = await this.decodeBinary(uri, suggestedType);
+    return suggestedType ? { ...result, suggestedTypes: [suggestedType] } : result;
   }
 
   private async getMessageTypes(): Promise<MessageTypeInfo[]> {
@@ -245,21 +221,11 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
         const rootDir = folder.uri.fsPath;
         const config = vscode.workspace.getConfiguration('protobuf', folder.uri);
         const protoSrcsDirValue = config.get<unknown>('protoSrcsDir', '');
-        const protoSrcsDir =
-          typeof protoSrcsDirValue === 'string'
-            ? protoSrcsDirValue.trim().replace(/\$\{workspaceFolder\}/g, rootDir)
-            : '';
-        const candidate = protoSrcsDir
-          ? path.resolve(path.isAbsolute(protoSrcsDir) ? protoSrcsDir : path.join(rootDir, protoSrcsDir))
-          : rootDir;
-        const relative = path.relative(path.resolve(rootDir), candidate);
-        const isInsideWorkspace =
-          relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
-        const scanRoot = isInsideWorkspace ? candidate : rootDir;
+        const scanRoot = workspaceSourceRoot(rootDir, typeof protoSrcsDirValue === 'string' ? protoSrcsDirValue : '');
         const ignorePatternsValue = config.get<unknown>('workspace.ignorePatterns', []);
         const ignorePatterns = (Array.isArray(ignorePatternsValue) ? ignorePatternsValue : [])
           .filter((pattern): pattern is string => typeof pattern === 'string')
-          .map(pattern => pattern.replace(/\$\{workspaceFolder\}/g, rootDir).trim())
+          .map(pattern => expandWorkspaceVariables(pattern, rootDir).trim())
           .filter(Boolean);
 
         const discovered = await discoverWorkspaceFiles(scanRoot, {
@@ -358,14 +324,15 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
       );
     }
 
-    const selectedType = messageType?.trim();
+    const selectedType = messageType?.trim().replace(/^\./, '');
     const schemaUri = selectedType ? this.messageTypeIndex.get(selectedType) : undefined;
     const configurationUri = schemaUri ?? uri;
     const config = vscode.workspace.getConfiguration('protobuf', configurationUri);
-    const protocPath = config.get<string>('protoc.path') || 'protoc';
-    const includes = config.get<string[]>('includes') || [];
     const cwd = path.dirname(uri.fsPath);
     const workspaceRoot = vscode.workspace.getWorkspaceFolder(configurationUri)?.uri.fsPath;
+    const base = workspaceRoot || cwd;
+    const executable = expandWorkspaceVariables(config.get<string>('protoc.path')?.trim() || 'protoc', base);
+    const protocPath = /[\\/]/.test(executable) ? path.resolve(base, executable) : executable || 'protoc';
 
     let hexDump = '';
     try {
@@ -381,8 +348,8 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
         const proc = spawn(protocPath, args, { cwd });
         const fileStream = fs.createReadStream(uri.fsPath);
 
-        let stdout = '';
-        let stderr = '';
+        const stdout: Buffer[] = [];
+        const stderr: Buffer[] = [];
         let stdoutBytes = 0;
         let stderrBytes = 0;
         let settled = false;
@@ -414,7 +381,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
             finish(new Error(`protoc output exceeded ${MAX_PROTOC_OUTPUT_BYTES / (1024 * 1024)} MiB`));
             return;
           }
-          stdout += chunk.toString();
+          stdout.push(chunk);
         });
         proc.stderr.on('data', d => {
           const chunk = Buffer.isBuffer(d) ? d : Buffer.from(d);
@@ -423,14 +390,14 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
             finish(new Error(`protoc error output exceeded ${MAX_PROTOC_OUTPUT_BYTES / (1024 * 1024)} MiB`));
             return;
           }
-          stderr += chunk.toString();
+          stderr.push(chunk);
         });
 
         proc.on('close', code => {
           if (code === 0) {
-            finish(undefined, stdout);
+            finish(undefined, Buffer.concat(stdout).toString('utf8'));
           } else {
-            finish(new Error(stderr || `Exit code ${code}`));
+            finish(new Error(Buffer.concat(stderr).toString('utf8') || `Exit code ${code}`));
           }
         });
 
@@ -449,19 +416,30 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
     };
 
     if (selectedType) {
-      const importPaths = new Set([cwd]);
+      // Respect the compiler's import precedence, but never run its output
+      // options or plugins when inspecting a binary.
+      const importPaths = new Set<string>();
+      const { paths } = splitProtoPathOptions(config.get<string[]>('protoc.options'));
+      for (const raw of [...paths, ...(config.get<string[]>('includes') || [])]) {
+        const expanded = expandWorkspaceVariables(raw.trim(), base);
+        if (!expanded) {
+          continue;
+        }
+        const mapping = parsePathMapping(expanded);
+        const actual = path.resolve(base, mapping?.actual || expanded);
+        importPaths.add(mapping ? `${mapping.virtual}=${actual}` : actual);
+      }
       if (workspaceRoot) {
+        const source = config.get<string>('protoSrcsDir');
+        if (source) {
+          importPaths.add(workspaceSourceRoot(workspaceRoot, source));
+        }
         importPaths.add(workspaceRoot);
       }
-      includes.forEach(inc => {
-        const resolved = inc.replace(/\$\{workspaceFolder\}/g, workspaceRoot || cwd);
-        if (resolved) {
-          importPaths.add(path.resolve(workspaceRoot || cwd, resolved));
-        }
-      });
       if (schemaUri) {
         importPaths.add(path.dirname(schemaUri.fsPath));
       }
+      importPaths.add(cwd);
       const args = [...importPaths].map(importPath => `-I${importPath}`);
 
       args.push(`--decode=${selectedType}`);
@@ -471,7 +449,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
       } else {
         try {
           const protoFiles = fs.readdirSync(cwd).filter(f => f.endsWith('.proto'));
-          args.push(...protoFiles);
+          args.push(...protoFiles.map(file => path.join(cwd, file)));
         } catch {
           /* ignore directory read errors */
         }
@@ -561,7 +539,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
     const messageTypesJson = JSON.stringify(messageTypes).replace(/</g, '\\u003c');
     const suggestedTypesJson = JSON.stringify(dataSuggestedTypes).replace(/</g, '\\u003c');
 
-    return `<!DOCTYPE html>
+    return String.raw`<!DOCTYPE html>
         <html lang="en">
         <head>
             <meta charset="UTF-8">
@@ -890,7 +868,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                     </div>
                     <div class="view-selector">
                         <div class="view-option active" data-view="tree">Tree</div>
-                        <div class="view-option ${data.isNamed ? '' : 'disabled'}" data-view="json" title="${data.isNamed ? 'View as JSON' : 'Requires schema decode for proper JSON'}">JSON</div>
+                        <div class="view-option ${data.isNamed ? '' : 'disabled'}" data-view="json" title="${data.isNamed ? 'Preview JSON inferred from decoded text' : 'Choose a message type to preview JSON'}">JSON</div>
                         <div class="view-option" data-view="hex">Hex</div>
                     </div>
                 </div>
@@ -938,6 +916,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                     const decodedAsLabel = document.getElementById('decodedAsLabel');
                     const typeInput = document.getElementById('typeInput');
                     const decodeBtn = document.getElementById('decodeBtn');
+                    const copyBtn = document.getElementById('copyBtn');
                     const autoDetectBtn = document.getElementById('autoDetectBtn');
                     const refreshTypesBtn = document.getElementById('refreshTypesBtn');
                     const openSchemaLink = document.getElementById('openSchemaLink');
@@ -983,7 +962,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                     const describeRawValue = (rawValue = '') => {
                         const trimmed = rawValue.trim();
                         if (/^".*"$/.test(trimmed)) return { className: 'syntax-string', label: 'string', display: trimmed };
-                        if (/^(true|false)$/i.test(trimmed)) return { className: 'syntax-key', label: 'bool', display: trimmed.toLowerCase() };
+                        if (/^(true|false)$/.test(trimmed)) return { className: 'syntax-key', label: 'bool', display: trimmed };
                         if (/^0x[0-9a-f]+$/i.test(trimmed)) return { className: 'syntax-number', label: 'bytes', display: trimmed };
                         const num = Number(trimmed);
                         if (!Number.isNaN(num)) return { className: 'syntax-number', label: Number.isInteger(num) ? 'int' : 'float', display: trimmed };
@@ -995,9 +974,9 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                         .replace(/ /g, '&nbsp;');
 
                     function highlightTree(text, keyHoverText = '') {
-                        const lines = text.split('\\n');
+                        const lines = text.split('\n');
                         let html = '';
-                        const scopeStack = [{}];
+                        const scopeStack = [Object.create(null)];
                         const keyClass = keyHoverText ? 'syntax-key schema-hint' : 'syntax-key';
                         const keyTitle = keyHoverText ? ' title="' + escapeHtml(keyHoverText) + '"' : '';
 
@@ -1012,7 +991,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                                 continue;
                             }
 
-                            const valueMatch = line.match(/^(\s*)([\w\d_]+):\s*(.*)$/);
+                            const valueMatch = line.match(/^(\s*)(\w+|\[[\w./-]+\]):\s*(.*)$/);
                             if (valueMatch) {
                                 const leading = valueMatch[1];
                                 const rawKey = valueMatch[2];
@@ -1029,7 +1008,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                                 continue;
                             }
 
-                            const blockStart = line.match(/^(\s*)([\w\d_]+)\s*\{\s*$/);
+                            const blockStart = line.match(/^(\s*)(\w+|\[[\w./-]+\])\s*\{\s*$/);
                             if (blockStart) {
                                 const leading = blockStart[1];
                                 const rawKey = blockStart[2];
@@ -1039,7 +1018,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                                 const indexHtml = currentIndex > 0 ? '<span class="array-index">[' + currentIndex + ']</span>' : '';
                                 const keyHtml = '<span class="' + keyClass + '"' + keyTitle + '>' + escapeHtml(rawKey) + '</span>' + indexHtml;
                                 html += '<div class="tree-line">' + indentToHtml(leading) + keyHtml + ' <span class="type-hint">message</span> <span class="syntax-punct">{</span></div>';
-                                scopeStack.push({});
+                                scopeStack.push(Object.create(null));
                                 continue;
                             }
 
@@ -1049,7 +1028,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                     }
 
                     function highlightHex(text) {
-                         const lines = text.split('\\n');
+                         const lines = text.split('\n');
                          let html = '';
                          for (const line of lines) {
                              if (line.trim() === '') continue;
@@ -1071,17 +1050,33 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
 
                     function coerceValue(valueStr) {
                         const trimmed = valueStr.trim();
-                        if (trimmed.startsWith('"') && trimmed.endsWith('"')) return trimmed.slice(1, -1);
-                        if (/^(true|false)$/i.test(trimmed)) return trimmed.toLowerCase() === 'true';
+                        if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+                            // protoc quotes UTF-8 bytes as octal sequences. Preserve escaped
+                            // binary data verbatim if a byte sequence isn't valid UTF-8.
+                            try {
+                                const quoted = trimmed.replace(/\\\\|\\'|(?:\\[0-7]{3})+/g, escape => {
+                                    if (escape === '\\\\') return escape;
+                                    if (escape === "\\'") return "'";
+                                    const bytes = escape.slice(1).split('\\').map(octal => parseInt(octal, 8));
+                                    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(bytes));
+                                    return JSON.stringify(decoded).slice(1, -1);
+                                });
+                                return JSON.parse(quoted);
+                            } catch {
+                                return trimmed.slice(1, -1);
+                            }
+                        }
+                        if (/^(true|false)$/.test(trimmed)) return trimmed === 'true';
                         if (/^0x[0-9a-f]+$/i.test(trimmed)) return trimmed;
                         const num = Number(trimmed);
-                        if (!Number.isNaN(num)) return num;
+                        if (/^-?\d+$/.test(trimmed) && !Number.isSafeInteger(num)) return trimmed;
+                        if (Number.isFinite(num)) return num;
                         return trimmed;
                     }
 
                     function parseRawToJson(text) {
-                        const lines = text.split('\\n');
-                        const root = {};
+                        const lines = text.split('\n');
+                        const root = Object.create(null);
                         const stack = [root];
 
                         for (const line of lines) {
@@ -1089,7 +1084,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                             if (!trimmed) continue;
                             if (trimmed === '}' && stack.length > 1) { stack.pop(); continue; }
 
-                            let match = trimmed.match(/^([\w\d_]+):\s*(.*)$/);
+                            let match = trimmed.match(/^(\w+|\[[\w./-]+\]):\s*(.*)$/);
                             if (match) {
                                 const key = match[1];
                                 const valueStr = match[2];
@@ -1103,10 +1098,10 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                                 continue;
                             }
 
-                            match = trimmed.match(/^([\w\d_]+)\s*\{$/);
+                            match = trimmed.match(/^(\w+|\[[\w./-]+\])\s*\{$/);
                             if (match) {
                                 const key = match[1];
-                                const newObj = {};
+                                const newObj = Object.create(null);
                                 const current = stack[stack.length - 1];
                                 if (current[key] === undefined) current[key] = newObj;
                                 else {
@@ -1120,7 +1115,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                     }
 
                     function describePrimitive(value) {
-                        if (typeof value === 'string') return { className: 'syntax-string', label: 'string', display: '"' + value + '"' };
+                        if (typeof value === 'string') return { className: 'syntax-string', label: 'string', display: JSON.stringify(value) };
                         if (typeof value === 'number') return { className: 'syntax-number', label: Number.isInteger(value) ? 'int' : 'float', display: String(value) };
                         if (typeof value === 'boolean') return { className: 'syntax-key', label: 'bool', display: value ? 'true' : 'false' };
                         if (value === null) return { className: 'syntax-comment', label: 'null', display: 'null' };
@@ -1164,8 +1159,8 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                     let currentHex = rawHexEl.textContent || '';
                     let lastJsonString = '';
                     let activeSchemaType = '';
-                    let hoverSchemaType = '${safeDecodedAs}';
-                    let hoverSchemaPath = '${safeSchemaPath}';
+                    let hoverSchemaType = '';
+                    let hoverSchemaPath = '';
                     let lastIsNamed = ${data.isNamed};
 
                     const getKeyHoverText = () => {
@@ -1233,21 +1228,27 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                         updateInfoBanner(decodedAs, resolvedPath, lastIsNamed);
                     }
 
+                    function resetDecode(status = '') {
+                        currentContent = currentHex = lastJsonString = '';
+                        updateSchemaContext('', '', false);
+                        for (const element of [outputEl, jsonEl, hexEl]) {
+                            element.innerHTML = status ? '<span class="syntax-comment">' + escapeHtml(status) + '</span>' : '';
+                        }
+                        if (copyBtn) copyBtn.disabled = true;
+                        errorBanner?.classList.remove('visible');
+                    }
+
                     function triggerDecode() {
+                        resetDecode('Decoding...');
                         vscode.postMessage({
                             command: 'decode',
                             messageType: typeInput.value
                         });
-                        outputEl.innerHTML = '<span class="syntax-comment">Decoding...</span>';
-                        errorBanner && errorBanner.classList.remove('visible');
-                        infoBanner.classList.remove('visible');
                     }
 
                     function triggerAutoDetect() {
+                        resetDecode('Auto-detecting message type...');
                         vscode.postMessage({ command: 'autoDetect' });
-                        outputEl.innerHTML = '<span class="syntax-comment">Auto-detecting message type...</span>';
-                        errorBanner && errorBanner.classList.remove('visible');
-                        infoBanner.classList.remove('visible');
                     }
 
                     function triggerRefreshTypes() {
@@ -1284,7 +1285,7 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
 
                     function renderSuggestions() {
                         if (!typeSuggestions || !typeInput) return;
-                        const query = (typeInput.value || '').trim().toLowerCase();
+                        const query = (typeInput.value || '').trim().replace(/^\./, '').toLowerCase();
                         const items = getOrderedTypes().filter(t => !query || t.toLowerCase().includes(query));
 
                         if (items.length === 0) {
@@ -1332,7 +1333,8 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                         switch (message.command) {
                             case 'updateContent':
                                 currentContent = message.data.rawDecode;
-                                currentHex = message.data.hexDump || currentHex;
+                                currentHex = message.data.hexDump ?? '';
+                                if (copyBtn) copyBtn.disabled = false;
                                 if (message.schemaMap) {
                                     schemaMap = message.schemaMap;
                                 }
@@ -1350,10 +1352,10 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                                 if (jsonTab) {
                                     if (message.data.isNamed) {
                                         jsonTab.classList.remove('disabled');
-                                        jsonTab.title = 'View as JSON';
+                                        jsonTab.title = 'Preview JSON inferred from decoded text';
                                     } else {
                                         jsonTab.classList.add('disabled');
-                                        jsonTab.title = 'Requires schema decode for proper JSON';
+                                        jsonTab.title = 'Choose a message type to preview JSON';
                                         if (document.getElementById('jsonView')?.classList.contains('active')) {
                                             document.querySelector('.view-option[data-view="tree"]')?.dispatchEvent(new Event('click'));
                                         }
@@ -1390,11 +1392,11 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                                 }
                                 break;
                             case 'error':
+                                resetDecode();
                                 if (errorBanner) {
                                     errorBanner.textContent = message.message;
                                     errorBanner.classList.add('visible');
                                 }
-                                outputEl.innerHTML = '';
                                 break;
                         }
                     });
@@ -1446,9 +1448,10 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                         }
                     });
 
-                    const copyBtn = document.getElementById('copyBtn');
                     if (copyBtn) {
+                        copyBtn.disabled = currentContent === 'Loading...';
                         copyBtn.addEventListener('click', () => {
+                            if (copyBtn.disabled) return;
                             let content;
                             if (currentView === 'tree') content = currentContent;
                             else if (currentView === 'json') {
@@ -1463,8 +1466,8 @@ export class BinaryDecoderProvider implements vscode.CustomReadonlyEditorProvide
                         });
                     }
 
+                    updateSchemaContext(decodedAsLabel.textContent, undefined, lastIsNamed);
                     render();
-                    updateSchemaContext(typeInput.value || '${safeDecodedAs}', '${safeSchemaPath}', ${data.isNamed});
                 })();
             </script>
         </body>

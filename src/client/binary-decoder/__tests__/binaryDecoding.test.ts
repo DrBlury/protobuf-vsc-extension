@@ -76,11 +76,11 @@ describe('BinaryDecoderProvider decoding', () => {
     expect(spawn).toHaveBeenCalledWith(
       'protoc',
       [
-        '-I/workspace/data',
-        '-I/workspace',
         `-I${path.resolve('/workspace', 'imports')}`,
         `-I${path.resolve('/workspace', 'relative-includes')}`,
+        '-I/workspace',
         '-I/workspace/protos',
+        '-I/workspace/data',
         '--decode=example.Request',
         schema.fsPath,
       ],
@@ -88,6 +88,35 @@ describe('BinaryDecoderProvider decoding', () => {
     );
     expect(vscode.workspace.getConfiguration).toHaveBeenCalledWith('protobuf', schema);
     expect(fs.readdirSync).not.toHaveBeenCalled();
+  });
+
+  it('uses the owning workspace executable, source root and mapped import flags without invoking code generators', async () => {
+    const schema = vscode.Uri.file('/workspace/schemas/api/request.proto');
+    provider['messageTypeIndex'].set('pkg.Request', schema);
+    const values: Record<string, unknown> = {
+      'protoc.path': 'tools with spaces/protoc',
+      protoSrcsDir: '${workspaceRoot}/schemas',
+      'protoc.options': ['-I', 'external=vendor', '--proto_path=${workspaceFolder}/shared', '--python_out=generated'],
+      includes: ['${workspaceFolderBasename}/lib', '${workspaceFolder}/shared'],
+    };
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: (key: string) => values[key] });
+    const result = await decode('.pkg.Request');
+    expect(result.decodedAs).toBe('pkg.Request');
+    expect(spawn).toHaveBeenCalledWith(
+      path.resolve('/workspace', 'tools with spaces/protoc'),
+      [
+        `-Iexternal=${path.resolve('/workspace', 'vendor')}`,
+        `-I${path.resolve('/workspace', 'shared')}`,
+        `-I${path.resolve('/workspace', 'workspace/lib')}`,
+        `-I${path.resolve('/workspace', 'schemas')}`,
+        '-I/workspace',
+        '-I/workspace/schemas/api',
+        '-I/workspace/data',
+        '--decode=pkg.Request',
+        schema.fsPath,
+      ],
+      { cwd: '/workspace/data' }
+    );
   });
 
   it('uses the selected schema workspace for include expansion in multi-root projects', async () => {
@@ -126,6 +155,26 @@ describe('BinaryDecoderProvider decoding', () => {
     expect(result.rawDecode).toContain('binary no longer exists');
     expect(result.isNamed).toBe(false);
     expect(process.kill).toHaveBeenCalled();
+  });
+
+  it('preserves UTF-8 bytes split between subprocess writes', async () => {
+    const text = 'label: "你好"';
+    const bytes = Buffer.from(text);
+    (spawn as jest.Mock).mockImplementation(() => {
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        kill: jest.fn(),
+      });
+      child.stdin.on('finish', () => {
+        child.stdout.emit('data', bytes.subarray(0, 9));
+        child.stdout.emit('data', bytes.subarray(9));
+        child.emit('close', 0);
+      });
+      return child;
+    });
+    expect((await decode()).rawDecode).toBe(text);
   });
 
   it('reports a closed protoc input pipe without an unhandled stream error', async () => {

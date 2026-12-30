@@ -18,6 +18,19 @@ describe('ReferencesProvider', () => {
   });
 
   describe('findReferences', () => {
+    it('does not resolve a field declaration or comment as a type with the same spelling', () => {
+      const uri = 'file:///test.proto';
+      const content = `syntax = "proto3";
+message Value {}
+message Holder { Value Value = 1; }
+// Value`;
+      analyzer.updateFile(uri, parser.parse(content, uri));
+      const line = content.split('\n')[2]!;
+      expect(provider.findReferences(uri, { line: 2, character: line.indexOf('Value') }, line, true)).toHaveLength(2);
+      expect(provider.findReferences(uri, { line: 2, character: line.lastIndexOf('Value') }, line, true)).toEqual([]);
+      expect(provider.findReferences(uri, { line: 3, character: 4 }, '// Value', true)).toEqual([]);
+    });
+
     it('should find references to a message type', () => {
       const content = `syntax = "proto3";
 package test.v1;

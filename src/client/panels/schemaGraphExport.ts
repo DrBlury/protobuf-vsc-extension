@@ -52,6 +52,7 @@ function standaloneGraph() {
 
 async function exportGraph(format) {
   if (!bounds || $('export').disabled) return;
+  const version = renderVersion;
   $('export').disabled = true;
   setStatus('Preparing ' + format.toUpperCase() + '…');
   try {
@@ -68,6 +69,8 @@ async function exportGraph(format) {
     const image = new Image();
     image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data);
     await image.decode();
+    // The user can change filters, layout or scope during rasterization.
+    if (version !== renderVersion || $('refresh').disabled) return;
     canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
     let output = canvas.toDataURL('image/png');
     if (format === 'pdf') {
@@ -86,9 +89,9 @@ async function exportGraph(format) {
     if (!bytes) throw Error('Image conversion failed.');
     vscode.postMessage({ type: 'export', format, data: bytes });
   } catch {
-    setStatus('Could not export. Try a smaller graph or switch to SVG.', true);
+    if (version === renderVersion) setStatus('Could not export. Try a smaller graph or switch to SVG.', true);
   } finally {
-    $('export').disabled = !bounds;
+    if (version === renderVersion) $('export').disabled = !bounds || $('refresh').disabled;
   }
 }
 `;

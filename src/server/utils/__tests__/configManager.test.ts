@@ -4,7 +4,7 @@
 
 import * as path from 'path';
 import * as fs from 'fs';
-import { updateProvidersWithSettings } from '../configManager';
+import { resolveSettings, updateProvidersWithSettings } from '../configManager';
 import { Settings } from '../types';
 import { DiagnosticsProvider } from '../../providers/diagnostics';
 import { ProtoFormatter } from '../../providers/formatter';
@@ -14,7 +14,7 @@ import { ProtocCompiler } from '../../services/protoc';
 import { BreakingChangeDetector } from '../../services/breaking';
 import { ExternalLinterProvider } from '../../services/externalLinter';
 import { ClangFormatProvider } from '../../services/clangFormat';
-import { logger } from '../logger';
+import { logger, LogLevel } from '../logger';
 import { defaultSettings } from '../types';
 
 jest.mock('fs', () => ({
@@ -208,7 +208,7 @@ describe('ConfigManager', () => {
       undefined
     );
 
-    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/path1', '/path2']);
+    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/path1', '/path2'], new Map());
   });
 
   it('should extract --proto_path options from protoc.options and add to import paths', () => {
@@ -320,7 +320,7 @@ describe('ConfigManager', () => {
       undefined
     );
 
-    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/well-known']);
+    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/well-known'], new Map());
   });
 
   it('should add well-known cache dir to analyzer', () => {
@@ -339,7 +339,7 @@ describe('ConfigManager', () => {
       '/cache-dir'
     );
 
-    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/cache-dir']);
+    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/cache-dir'], new Map());
   });
 
   it('should combine includes with well-known paths', () => {
@@ -365,7 +365,7 @@ describe('ConfigManager', () => {
       '/cache-dir'
     );
 
-    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/path1', '/well-known', '/cache-dir']);
+    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/path1', '/well-known', '/cache-dir'], new Map());
   });
 
   it('should not duplicate well-known paths', () => {
@@ -391,7 +391,7 @@ describe('ConfigManager', () => {
       undefined
     );
 
-    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/well-known']);
+    expect(analyzer.setImportPaths).toHaveBeenCalledWith(['/well-known'], new Map());
   });
 
   it('passes explicit includes to protoc after its own options, excluding internal stubs (#132, #82)', () => {
@@ -507,8 +507,28 @@ describe('ConfigManager', () => {
       protolintConfigPath: settings.protobuf.externalLinter.protolintConfigPath,
       apiLinterConfigPath: settings.protobuf.externalLinter.apiLinterConfigPath,
       includePaths: [],
+      protoSrcsDir: '',
+      ignorePatterns: [],
       runOnSave: settings.protobuf.externalLinter.runOnSave,
     });
+  });
+
+  it('enables the clang-format process for the Google preset without requiring a second setting', () => {
+    const settings = resolveSettings({ formatter: { preset: 'google' } });
+    updateProvidersWithSettings(
+      settings,
+      diagnosticsProvider,
+      formatter,
+      renumberProvider,
+      analyzer,
+      protocCompiler,
+      breakingChangeDetector,
+      externalLinter,
+      clangFormat,
+      undefined,
+      undefined
+    );
+    expect(clangFormat.updateSettings).toHaveBeenCalledWith(expect.objectContaining({ enabled: true }));
   });
 
   it('should update clang-format settings', () => {
@@ -608,7 +628,10 @@ describe('ConfigManager', () => {
       })
     );
 
-    expect(formatter.setBufPath).toHaveBeenCalledWith('/workspaces/project/custom/buf');
+    expect(formatter.setBufPath).toHaveBeenCalledWith(
+      '/workspaces/project/custom/buf',
+      new Map([['/workspaces/project', '/workspaces/project/custom/buf']])
+    );
 
     expect(clangFormat.updateSettings).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -619,14 +642,17 @@ describe('ConfigManager', () => {
     );
   });
 
-  it('should update logger settings when debug settings present', () => {
+  it.each([
+    ['error', LogLevel.ERROR],
+    ['debug', LogLevel.DEBUG],
+  ] as const)('sets the %s log level', (logLevel, expected) => {
     const settings: Settings = {
       ...defaultSettings,
       protobuf: {
         ...defaultSettings.protobuf,
         debug: {
           verboseLogging: true,
-          logLevel: 'debug',
+          logLevel,
         },
       },
     };
@@ -646,7 +672,7 @@ describe('ConfigManager', () => {
     );
 
     expect(logger.setVerboseLogging).toHaveBeenCalledWith(true);
-    expect(logger.setLevel).toHaveBeenCalled();
+    expect(logger.setLevel).toHaveBeenCalledWith(expected);
     expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('Verbose logging enabled'));
   });
 
@@ -1155,8 +1181,8 @@ describe('ConfigManager', () => {
       );
 
       const importPaths = (analyzer.setImportPaths as jest.Mock).mock.calls[0][0];
-      // Should replace with empty string
-      expect(importPaths).toContain('/protos');
+      // An absent variable must not turn a relative search into a filesystem-root scan.
+      expect(importPaths).toEqual([]);
     });
 
     it('should handle empty workspace folders', () => {
@@ -1184,8 +1210,8 @@ describe('ConfigManager', () => {
       );
 
       const importPaths = (analyzer.setImportPaths as jest.Mock).mock.calls[0][0];
-      // Should replace with empty string
-      expect(importPaths).toContain('/protos');
+      // An absent variable must not turn a relative search into a filesystem-root scan.
+      expect(importPaths).toEqual([]);
     });
 
     it('should handle whitespace-only path setting', () => {

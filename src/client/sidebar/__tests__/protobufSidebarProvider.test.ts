@@ -73,7 +73,42 @@ describe('ProtobufSidebarProvider workspace scans', () => {
     expect(mockedDiscoverWorkspaceFiles).toHaveBeenCalledTimes(1);
     expect(mockedVscode.workspace.findFiles).not.toHaveBeenCalled();
     const workspaceSection = provider.getChildren().find(item => 'sectionId' in item && item.sectionId === 'workspace');
-    expect(workspaceSection?.description).toBe('1 files');
+    expect(workspaceSection?.description).toBe('1 file');
+  });
+
+  it('does not open user documents for workspace counts, including projects with over 50 files', async () => {
+    const paths = Array.from({ length: 80 }, (_, i) => '/workspace/p' + i + '.proto');
+    mockedDiscoverWorkspaceFiles.mockResolvedValue([...paths, paths[0]!, '/workspace/buf.yml']);
+    const provider = new ProtobufSidebarProvider(extensionContext as vscode.ExtensionContext, false);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(mockedVscode.workspace.openTextDocument).not.toHaveBeenCalled();
+    provider.setServiceCounts([
+      [vscode.Uri.file(paths[79]!).toString(), 3],
+      ['file:///other/vendor.proto', 12],
+    ]);
+    const section = provider.getChildren().find(item => 'sectionId' in item && item.sectionId === 'workspace');
+    expect(section?.description).toBe('80 files');
+    expect(provider.getChildren(section).map(item => item.label)).toEqual([
+      '80 Proto Files',
+      '3 gRPC Services',
+      'Buf Project',
+    ]);
+    provider.setServiceCounts([]);
+    expect(provider.getChildren(section).map(item => item.label)).not.toContain('3 gRPC Services');
+  });
+
+  it('uses the same workspace variables as the language server when filtering sidebar files', async () => {
+    const settings: Record<string, string | string[]> = {
+      protoSrcsDir: '${workspaceRoot}/proto',
+      'workspace.ignorePatterns': ['${workspaceRoot}/generated'],
+    };
+    (mockedVscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get: (key: string) => settings[key] });
+    new ProtobufSidebarProvider(extensionContext as vscode.ExtensionContext, false);
+    await jest.advanceTimersByTimeAsync(0);
+    const [root, options] = mockedDiscoverWorkspaceFiles.mock.calls[0]!;
+    expect(root.replace(/\\/g, '/')).toMatch(/\/workspace\/proto$/);
+    expect(options?.ignorePatterns).toEqual(['/workspace/generated']);
+    expect(mockedDiscoverWorkspaceFiles.mock.calls[1]?.[1]?.fileNames).toContain('buf.yml');
   });
 
   it('debounces watcher bursts into one scan', async () => {

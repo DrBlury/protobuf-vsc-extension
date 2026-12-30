@@ -24,11 +24,13 @@ import type {
   ExtensionsStatement,
   ReservedRange,
   Range,
+  TypeNameRange,
   FieldOption,
   ProtoNode,
 } from '../core/ast';
 
 import { logger } from '../utils/logger';
+import { recordOptionReferences } from './optionReferences';
 
 /**
  * Parse a number string that may be in decimal, hexadecimal (0x), or octal (0) format.
@@ -156,6 +158,7 @@ export class ProtoParser {
       }
     }
 
+    recordOptionReferences(file, text);
     return file;
   }
 
@@ -420,7 +423,7 @@ export class ProtoParser {
    * as per protobuf spec: messageType = [ "." ] { ident "." } messageName
    * Returns both the combined value and the range covering all parts.
    */
-  private parseQualifiedIdentifier(): { value: string; range: Range } {
+  private parseQualifiedIdentifier(): { value: string; range: TypeNameRange } {
     let value = '';
     let startRange: Range | null = null;
     let endRange: Range;
@@ -433,6 +436,7 @@ export class ProtoParser {
     }
 
     const firstToken = this.expect('identifier');
+    const identifiers = [firstToken.range];
     value += firstToken.value;
     if (!startRange) {
       startRange = firstToken.range;
@@ -442,14 +446,16 @@ export class ProtoParser {
     while (this.match('punctuation', '.')) {
       this.advance(); // consume the dot
       const nextToken = this.expect('identifier');
+      identifiers.push(nextToken.range);
       value += '.' + nextToken.value;
       endRange = nextToken.range;
     }
 
-    return {
-      value,
-      range: { start: startRange.start, end: endRange.end },
-    };
+    const range: TypeNameRange = { start: startRange.start, end: endRange.end };
+    if (range.start.line !== range.end.line || range.end.character - range.start.character !== value.length) {
+      range.identifiers = identifiers;
+    }
+    return { value, range };
   }
 
   private match(type: string, value?: string): boolean {
@@ -1020,7 +1026,9 @@ export class ProtoParser {
   private parseEnumValue(): EnumValue {
     const nameToken = this.expect('identifier');
     this.expect('punctuation', '=');
-    const numberToken = this.advance()!;
+    // Whitespace or a comment can separate the minus sign from the literal.
+    const sign = this.match('punctuation', '-') ? this.advance()!.value : '';
+    const numberToken = this.expect('number');
     const options = this.parseFieldOptions();
     const semicolon = this.expect('punctuation', ';');
 
@@ -1028,7 +1036,7 @@ export class ProtoParser {
       type: 'enum_value',
       name: nameToken.value,
       nameRange: nameToken.range,
-      number: parseIntegerLiteral(numberToken.value),
+      number: parseIntegerLiteral(sign + numberToken.value),
       options,
       range: { start: nameToken.range.start, end: numberToken.range.end },
     };

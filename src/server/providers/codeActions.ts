@@ -4,7 +4,12 @@
  */
 
 import type { CodeAction, Diagnostic, Range, TextEdit, Position } from 'vscode-languageserver/node';
-import { sourceTokens } from './sourceTokens';
+import { sourceTokens, type SourceToken } from './sourceTokens';
+import { TextDocument } from 'vscode-languageserver-textdocument';
+import { fieldOptionsAt } from './codeActions/fieldOptions';
+import { ImportEdits } from './codeActions/imports';
+import { SymbolKind, messageTypesIn, type MessageType, type EnumDefinition } from '../core/ast';
+import { editionFields, type EditionField } from '../../shared/editionFields';
 import { missingSemicolonEdits } from './semicolons';
 import { MigrationProvider } from './migration';
 import { CodeActionKind } from 'vscode-languageserver/node';
@@ -58,40 +63,65 @@ export class CodeActionsProvider {
     const wants = (kind: CodeActionKind): boolean =>
       !context.only || context.only.some(parent => !parent || kind === parent || kind.startsWith(parent + '.'));
 
+    let imports: ImportEdits | undefined;
+    const getImports = () => (imports ??= new ImportEdits(documentText));
+    let fields: EditionField[] | undefined;
+    const getEditionFields = () => (fields ??= editionFields(documentText));
     let semicolons: Map<number, TextEdit> | undefined;
     const getSemicolons = () => (semicolons ??= missingSemicolonEdits(documentText));
 
     // Generate quick fixes for diagnostics
     if (wants(CodeActionKind.QuickFix)) {
       for (const diagnostic of context.diagnostics) {
-        const fixes = this.getQuickFixes(uri, diagnostic, documentText, getSemicolons);
+        const fixes = this.getQuickFixes(uri, diagnostic, documentText, getSemicolons, getEditionFields, getImports);
         actions.push(...fixes);
       }
     }
 
     // Source-organize imports: add missing imports in one go so users can hook this to codeActionsOnSave
     if (wants(CodeActionKind.SourceOrganizeImports)) {
-      const missingImports = this.extractMissingImportPaths(context.diagnostics, documentText);
-      if (missingImports.length > 0) {
-        actions.push(this.createAddMissingImportsAction(uri, missingImports, documentText));
+      const edits = getImports();
+      const missingImports = this.extractMissingImportPaths(context.diagnostics, edits);
+      const add = missingImports.length ? edits.add(missingImports) : undefined;
+      if (add) {
+        actions.push({
+          title: 'Add missing imports',
+          kind: CodeActionKind.SourceOrganizeImports,
+          edit: { changes: { [uri]: [add] } },
+        });
       }
-      // The combined fix also removes unused imports. Keep it an interactive
-      // choice, separate from automatic sorting or fixing on save.
+      // Removing unused imports is an interactive choice, separate from sorting on save.
       if (!context.only) {
-        const fixImports = this.createFixImportsAction(uri, context.diagnostics, documentText, missingImports);
-        if (fixImports) {
-          actions.push(fixImports);
+        const changes = new Set<TextEdit>();
+        for (const diagnostic of context.diagnostics) {
+          const message = messageText(diagnostic);
+          if (/unused import/i.test(message)) {
+            const remove = edits.remove(message, diagnostic.range.start);
+            if (remove) {
+              changes.add(remove);
+            }
+          }
+        }
+        if (add) {
+          changes.add(add);
+        }
+        if (changes.size) {
+          actions.push({
+            title: 'Fix imports (add missing, remove unused)',
+            kind: CodeActionKind.SourceFixAll,
+            edit: { changes: { [uri]: Array.from(changes) } },
+          });
         }
       }
       // Add organize imports action (sort and remove duplicates)
-      const organizeImports = this.createOrganizeImportsAction(uri, documentText);
+      const organizeImports = this.createOrganizeImportsAction(uri, documentText, edits);
       if (organizeImports) {
         actions.push(organizeImports);
       }
     }
 
     if (wants(CodeActionKind.SourceFixAll)) {
-      const editionsFixAction = this.createFixEditionsModifiersAction(uri, documentText);
+      const editionsFixAction = this.createFixEditionsModifiersAction(uri, getEditionFields());
       if (editionsFixAction) {
         actions.push(editionsFixAction);
       }
@@ -254,65 +284,8 @@ export class CodeActionsProvider {
    * - Convert 'optional' to features.field_presence = EXPLICIT
    * - Convert 'required' to features.field_presence = LEGACY_REQUIRED
    */
-  private createFixEditionsModifiersAction(uri: string, documentText: string): CodeAction | null {
-    const lines = splitLines(documentText);
-    const edits: TextEdit[] = [];
-
-    // Check if this is an editions file
-    const isEditions = lines.some(line => line.trim().startsWith('edition'));
-    if (!isEditions) {
-      return null;
-    }
-
-    // Pattern to match fields with optional/required modifiers
-    const optionalFieldPattern = /^(\s*)optional\s+(\S+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;/;
-    const requiredFieldPattern = /^(\s*)required\s+(\S+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;/;
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-
-      // Check for 'optional' fields
-      const optionalMatch = line.match(optionalFieldPattern);
-      if (optionalMatch) {
-        const [, indent, type, name, number, existingOptions] = optionalMatch;
-        let newLine: string;
-        if (existingOptions) {
-          const optionsContent = existingOptions.slice(1, -1).trim();
-          newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [${optionsContent}, features.field_presence = EXPLICIT];`;
-        } else {
-          newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [features.field_presence = EXPLICIT];`;
-        }
-        edits.push({
-          range: {
-            start: { line: i, character: 0 },
-            end: { line: i, character: line.length },
-          },
-          newText: newLine,
-        });
-        continue;
-      }
-
-      // Check for 'required' fields
-      const requiredMatch = line.match(requiredFieldPattern);
-      if (requiredMatch) {
-        const [, indent, type, name, number, existingOptions] = requiredMatch;
-        let newLine: string;
-        if (existingOptions) {
-          const optionsContent = existingOptions.slice(1, -1).trim();
-          newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [${optionsContent}, features.field_presence = LEGACY_REQUIRED];`;
-        } else {
-          newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [features.field_presence = LEGACY_REQUIRED];`;
-        }
-        edits.push({
-          range: {
-            start: { line: i, character: 0 },
-            end: { line: i, character: line.length },
-          },
-          newText: newLine,
-        });
-      }
-    }
-
+  private createFixEditionsModifiersAction(uri: string, fields: EditionField[]): CodeAction | null {
+    const edits = fields.map(field => field.convert ?? field.remove);
     if (edits.length === 0) {
       return null;
     }
@@ -332,7 +305,9 @@ export class CodeActionsProvider {
     uri: string,
     diagnostic: Diagnostic,
     documentText: string,
-    getSemicolons: () => Map<number, TextEdit>
+    getSemicolons: () => Map<number, TextEdit>,
+    getEditionFields: () => EditionField[],
+    getImports: () => ImportEdits
   ): CodeAction[] {
     const fixes: CodeAction[] = [];
     const message = messageText(diagnostic).toLowerCase();
@@ -360,144 +335,122 @@ export class CodeActionsProvider {
       }
     }
 
-    if (message.includes('missing syntax or edition declaration')) {
-      const insertPos = { line: 0, character: 0 };
-      fixes.push({
-        title: 'Insert syntax = "proto3";',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: { start: insertPos, end: insertPos },
-                newText: 'syntax = "proto3";\n',
-              },
-            ],
-          },
-        },
-      });
-      fixes.push({
-        title: 'Insert edition = "2023";',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: { start: insertPos, end: insertPos },
-                newText: 'edition = "2023";\n',
-              },
-            ],
-          },
-        },
-      });
+    const missingHeader = message.includes('missing syntax or edition declaration');
+    const needsEdition = /^edition feature(?:s| '.+')? requires? an edition declaration/.test(message);
+    if (missingHeader || needsEdition) {
+      const tokens = sourceTokens(documentText).filter(token => token.kind !== 'comment');
+      if (!['syntax', 'edition'].includes(tokens[0]?.text ?? '')) {
+        const insertPos = { line: 0, character: documentText.startsWith('\uFEFF') ? 1 : 0 };
+        const eol = documentText.includes('\r\n') ? '\r\n' : '\n';
+        const add = (declaration: string) => {
+          fixes.push(
+            this.createQuickFix(
+              `Insert ${declaration}`,
+              uri,
+              { start: insertPos, end: insertPos },
+              declaration + eol,
+              diagnostic
+            )
+          );
+        };
+        // A missing header defaults to proto2. A declaration-only fix must
+        // not silently require other migration edits to keep the schema valid.
+        const file = this.analyzer.getFile(uri);
+        const plan =
+          file && !file.syntax && !file.edition && !file.syntaxErrors?.length
+            ? new MigrationProvider().prepareMigration(file, documentText, uri, this.analyzer)
+            : undefined;
+        const usesFeatures = tokens.some(
+          (token, index) =>
+            token.text === 'features' &&
+            tokens[index + 1]?.text === '.' &&
+            ['option', '[', ','].includes(tokens[index - 1]?.text ?? '')
+        );
+        if (needsEdition || usesFeatures) {
+          add('edition = "2023";');
+        } else if (plan?.warning || plan?.blockedReason) {
+          add('syntax = "proto2";');
+        } else {
+          add('syntax = "proto3";');
+          if (!tokens.some(token => token.text === 'optional' || token.text === 'required')) {
+            add('edition = "2023";');
+          }
+        }
+      }
     }
 
-    if (message.includes('edition features require an edition declaration')) {
-      const insertPos = { line: 0, character: 0 };
-      fixes.push({
-        title: 'Insert edition = "2023";',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: { start: insertPos, end: insertPos },
-                newText: 'edition = "2023";\n',
-              },
-            ],
-          },
-        },
-      });
-    }
-
-    if (message.includes('package') && message.includes('does not appear to match directory')) {
-      const lines = splitLines(documentText);
-      const pkgLine = diagnostic.range.start.line;
-      const pkgLineText = lines[pkgLine] || '';
-      const suggested = this.inferPackageFromUri(uri) || 'package.name';
-
-      fixes.push({
-        title: `Set package to '${suggested}'`,
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: pkgLine, character: 0 },
-                  end: { line: pkgLine, character: pkgLineText.length },
-                },
-                newText: `package ${suggested};`,
-              },
-            ],
-          },
-        },
-      });
-    }
-
-    if (message.includes('should not use modifier') && message.includes('oneof')) {
-      const lines = splitLines(documentText);
-      const lineIndex = diagnostic.range.start.line;
-      const line = lines[lineIndex] || '';
-      const newLine = line.replace(/\b(optional|required|repeated)\s+/, '');
-      fixes.push({
-        title: 'Remove modifier from oneof field',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: lineIndex, character: 0 },
-                  end: { line: lineIndex, character: line.length },
-                },
-                newText: newLine,
-              },
-            ],
-          },
-        },
-      });
+    const packageMismatch = message.includes('package') && message.includes('does not appear to match directory');
+    const oneof = message.includes('oneof') && /(?:cannot use|should not use) modifier/.test(message);
+    const required = /'required' (?:is deprecated|fields are deprecated)/.test(message);
+    const option = /expects (?:a boolean value|a string value|one of:)/.test(message);
+    if (packageMismatch || oneof || required || option) {
+      // Neither a diagnostic range nor a physical line necessarily describes a
+      // complete statement. Only edit the token(s) belonging to the diagnostic.
+      const doc = TextDocument.create(uri, 'proto', 0, documentText);
+      const offset = doc.offsetAt(diagnostic.range.start);
+      const tokens = sourceTokens(documentText).filter(t => t.kind !== 'comment');
+      const index = tokens.findIndex(t => t.start === offset);
+      const rangeOf = (token: SourceToken) => ({ start: doc.positionAt(token.start), end: doc.positionAt(token.end) });
+      const token = tokens[index];
+      if (token && packageMismatch && token.text === 'package') {
+        const name = [];
+        for (let i = index + 1; i < tokens.length && /^[\w.]+$/.test(tokens[i]!.text); i++) {
+          name.push(tokens[i]!);
+        }
+        const suggested = this.inferPackageFromUri(uri);
+        if (suggested && name.length && tokens[index + name.length + 1]?.text === ';') {
+          const edits = name.map((part, i) => ({ range: rangeOf(part), newText: i === 0 ? suggested : '' }));
+          fixes.push(
+            this.createQuickFix(`Set package to '${suggested}'`, uri, diagnostic.range, '', diagnostic, edits)
+          );
+        }
+      }
+      if (token && option && token.text === 'option' && tokens[index + 2]?.text === '=') {
+        const value = tokens[index + 3];
+        const expected = messageText(diagnostic).match(/expects one of: (\w+)/i)?.[1];
+        const replacement = expected ?? (message.includes('boolean') ? 'true' : '""');
+        if (value && tokens[index + 4]?.text === ';') {
+          fixes.push(
+            this.createQuickFix(`Set option value to ${replacement}`, uri, rangeOf(value), replacement, diagnostic)
+          );
+        }
+      }
+      if (token && (oneof || required)) {
+        const label = /^(optional|required|repeated)$/.test(token.text) ? token : tokens[index - 1];
+        if (label && /^(optional|required|repeated)$/.test(label.text)) {
+          const remove = rangeOf(label);
+          remove.end = doc.positionAt(label.end + (/^[ \t]*/.exec(documentText.slice(label.end))?.[0].length ?? 0));
+          if (oneof) {
+            fixes.push(this.createQuickFix('Remove modifier from oneof field', uri, remove, '', diagnostic));
+          } else if (label.text === 'required') {
+            fixes.push(
+              this.createQuickFix("Replace 'required' with 'optional'", uri, rangeOf(label), 'optional', diagnostic)
+            );
+            if (message.includes('proto3')) {
+              fixes.push(this.createQuickFix("Remove 'required' modifier (proto3 style)", uri, remove, '', diagnostic));
+            }
+          }
+        }
+      }
     }
 
     if (message.includes('rpc') && message.includes('missing request type')) {
-      const edit = this.fillRpcType(uri, diagnostic.range, documentText, 'request');
+      const edit = this.fillRpcType(uri, diagnostic.range, documentText, getImports(), 'request');
       if (edit) {
         fixes.push(edit);
       }
     }
 
     if (message.includes('rpc') && message.includes('missing response type')) {
-      const edit = this.fillRpcType(uri, diagnostic.range, documentText, 'response');
+      const edit = this.fillRpcType(uri, diagnostic.range, documentText, getImports(), 'response');
       if (edit) {
         fixes.push(edit);
       }
     }
 
-    if (message.includes('expects a boolean value')) {
-      fixes.push(this.replaceOptionValue(uri, diagnostic, documentText, 'true'));
-    }
-
-    if (message.includes('expects a string value')) {
-      fixes.push(this.replaceOptionValue(uri, diagnostic, documentText, '""'));
-    }
-
-    if (message.includes('expects one of:')) {
-      const match = messageText(diagnostic).match(/expects one of: (.*)$/i);
-      const first = match?.[1]?.split(',')[0]?.trim() ?? 'SPEED';
-      fixes.push(this.replaceOptionValue(uri, diagnostic, documentText, first));
-    }
-
     // Handle unresolved imports - use original message for regex extraction
-    if (message.includes('cannot be resolved') && message.includes('import')) {
-      const lines = splitLines(documentText);
-      const lineIndex = diagnostic.range.start.line;
-      const line = lines[lineIndex] || '';
-
+    const unresolved = message.includes('cannot be resolved') && message.includes('import');
+    if (unresolved) {
       // Extract the import path from the original diagnostic message (not lowercased)
       const importMatch = messageText(diagnostic).match(/Import '([^']+)' cannot be resolved/i);
       const importPath = importMatch?.[1] ?? '';
@@ -533,50 +486,18 @@ export class CodeActionsProvider {
           },
         });
       }
-
-      fixes.push({
-        title: 'Remove unresolved import',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: lineIndex, character: 0 },
-                  end: { line: lineIndex, character: line.length },
-                },
-                newText: '',
-              },
-            ],
-          },
-        },
-      });
     }
 
-    if (message.includes('unused import')) {
-      const lines = splitLines(documentText);
-      const lineIndex = diagnostic.range.start.line;
-      const line = lines[lineIndex] || '';
-
-      fixes.push({
-        title: 'Remove unused import',
-        kind: CodeActionKind.QuickFix,
-        diagnostics: [diagnostic],
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: lineIndex, character: 0 },
-                  end: { line: lineIndex, character: line.length },
-                },
-                newText: '',
-              },
-            ],
-          },
-        },
-      });
+    if (unresolved || message.includes('unused import')) {
+      const remove = getImports().remove(messageText(diagnostic), diagnostic.range.start);
+      if (remove) {
+        fixes.push({
+          title: unresolved ? 'Remove unresolved import' : 'Remove unused import',
+          kind: CodeActionKind.QuickFix,
+          diagnostics: [diagnostic],
+          edit: { changes: { [uri]: [remove] } },
+        });
+      }
     }
 
     // Handle unqualified type references
@@ -591,82 +512,34 @@ export class CodeActionsProvider {
         const diagnosticData = diagnostic.data as
           { typeName?: string; fullName?: string; symbolUri?: string } | undefined;
 
-        if (requiresImport && diagnosticData?.symbolUri) {
-          // Get the import path for the symbol's file
-          const importPath = this.analyzer.getImportPathForFile(uri, diagnosticData.symbolUri);
-          const insertPosition = this.findImportInsertPosition(documentText);
-
-          // Combined fix: qualify the type name AND add the import
+        const importPath =
+          requiresImport && diagnosticData?.symbolUri
+            ? this.analyzer.getImportPathForFile(uri, diagnosticData.symbolUri)
+            : undefined;
+        const qualify = { range: diagnostic.range, newText: fullyQualifiedName };
+        const add = importPath && !getImports().has(importPath) ? getImports().add([importPath]) : undefined;
+        if (add) {
           fixes.push({
             title: `Use '${fullyQualifiedName}' and add import`,
             kind: CodeActionKind.QuickFix,
             isPreferred: true,
             diagnostics: [diagnostic],
-            edit: {
-              changes: {
-                [uri]: [
-                  {
-                    range: diagnostic.range,
-                    newText: fullyQualifiedName,
-                  },
-                  {
-                    range: { start: insertPosition, end: insertPosition },
-                    newText: `import "${importPath}";\n`,
-                  },
-                ],
-              },
-            },
+            edit: { changes: { [uri]: [qualify, add] } },
           });
-
-          // Also offer separate actions
-          fixes.push({
-            title: `Use fully qualified name: ${fullyQualifiedName}`,
-            kind: CodeActionKind.QuickFix,
-            diagnostics: [diagnostic],
-            edit: {
-              changes: {
-                [uri]: [
-                  {
-                    range: diagnostic.range,
-                    newText: fullyQualifiedName,
-                  },
-                ],
-              },
-            },
-          });
-
+        }
+        fixes.push({
+          title: `Use fully qualified name: ${fullyQualifiedName}`,
+          kind: CodeActionKind.QuickFix,
+          isPreferred: !add,
+          diagnostics: [diagnostic],
+          edit: { changes: { [uri]: [qualify] } },
+        });
+        if (add) {
           fixes.push({
             title: `Add import "${importPath}"`,
             kind: CodeActionKind.QuickFix,
             diagnostics: [diagnostic],
-            edit: {
-              changes: {
-                [uri]: [
-                  {
-                    range: { start: insertPosition, end: insertPosition },
-                    newText: `import "${importPath}";\n`,
-                  },
-                ],
-              },
-            },
-          });
-        } else {
-          // Original behavior: just qualify the type name
-          fixes.push({
-            title: `Use fully qualified name: ${fullyQualifiedName}`,
-            kind: CodeActionKind.QuickFix,
-            isPreferred: true,
-            diagnostics: [diagnostic],
-            edit: {
-              changes: {
-                [uri]: [
-                  {
-                    range: diagnostic.range,
-                    newText: fullyQualifiedName,
-                  },
-                ],
-              },
-            },
+            edit: { changes: { [uri]: [add] } },
           });
         }
       }
@@ -713,7 +586,7 @@ export class CodeActionsProvider {
       }
     }
 
-    if (/snake_case/i.test(message)) {
+    if (/\bsnake_case/i.test(message)) {
       const word = getWordAtRange(documentText, diagnostic.range);
       // Avoid offering lowercase snake_case for identifiers that are already screaming snake case (enum values)
       if (word && !/^[A-Z][A-Z0-9_]*$/.test(word)) {
@@ -726,43 +599,25 @@ export class CodeActionsProvider {
 
     // Fix unknown type - suggest import
     if (message.includes('unknown type')) {
-      const typeMatch = message.match(/unknown type '([^']+)'/);
+      const typeMatch = messageText(diagnostic).match(/unknown type '\.?([^']+)'/i);
       if (typeMatch?.[1]) {
         const typeName = typeMatch[1];
-        const importActions = this.suggestImportsForType(uri, typeName, documentText);
+        const importActions = this.suggestImportsForType(uri, typeName, getImports());
         fixes.push(...importActions);
       }
     }
 
     // Missing import (detected by diagnostics provider)
     if (message.includes('not imported')) {
-      const importMatch = messageText(diagnostic).match(/import "([^"]+)"/i);
-      const dataImportPath =
-        typeof diagnostic.data === 'object' &&
-        diagnostic.data !== null &&
-        'importPath' in diagnostic.data &&
-        typeof diagnostic.data.importPath === 'string'
-          ? diagnostic.data.importPath
-          : undefined;
-      const importPath = dataImportPath ?? importMatch?.[1];
-
-      if (importPath && !documentText.includes(`"${importPath}"`)) {
-        const insertPosition = this.findImportInsertPosition(documentText);
+      const imports = getImports();
+      const [importPath] = this.extractMissingImportPaths([diagnostic], imports);
+      if (importPath) {
         fixes.push({
           title: `Add import "${importPath}"`,
           kind: CodeActionKind.QuickFix,
           isPreferred: true,
           diagnostics: [diagnostic],
-          edit: {
-            changes: {
-              [uri]: [
-                {
-                  range: { start: insertPosition, end: insertPosition },
-                  newText: `import "${importPath}";\n`,
-                },
-              ],
-            },
-          },
+          edit: { changes: { [uri]: [imports.add([importPath])] } },
         });
       }
     }
@@ -773,26 +628,8 @@ export class CodeActionsProvider {
       const expected = match?.[1];
       const found = match?.[2];
 
-      if (expected && found) {
-        const insertPosition = this.findImportInsertPosition(documentText);
-
-        // Remove the wrong import line if present; simple replace strategy
-        const lines = splitLines(documentText);
-        const edits: TextEdit[] = [];
-        lines.forEach((line, idx) => {
-          if (line.includes(`"${found}"`)) {
-            edits.push({
-              range: { start: { line: idx, character: 0 }, end: { line: idx, character: line.length } },
-              newText: '',
-            });
-          }
-        });
-
-        edits.push({
-          range: { start: insertPosition, end: insertPosition },
-          newText: `import "${expected}";\n`,
-        });
-
+      const edits = expected && found ? getImports().replace(found, expected) : [];
+      if (edits.length) {
         fixes.push({
           title: `Replace import "${found}" with "${expected}"`,
           kind: CodeActionKind.QuickFix,
@@ -803,56 +640,13 @@ export class CodeActionsProvider {
       }
     }
 
-    // Fix first enum value should be 0
-    if (message.includes('first enum value should be 0')) {
-      fixes.push(
-        this.createQuickFix(
-          'Add UNKNOWN = 0 as first enum value',
-          uri,
-          diagnostic.range,
-          '', // Will be handled specially
-          diagnostic,
-          this.getAddEnumZeroValueEdit(documentText, diagnostic.range)
-        )
-      );
-    }
-
-    // Fix required is deprecated
-    if (message.includes("'required' is deprecated")) {
-      const lines = splitLines(documentText);
-      const line = lines[diagnostic.range.start.line];
-      if (!line) {
-        return fixes;
+    if (/first enum value (?:must|should) be 0/.test(message)) {
+      const edit = this.getAddEnumZeroValueEdit(uri, documentText, diagnostic.range);
+      if (edit) {
+        fixes.push(
+          this.createQuickFix('Add UNKNOWN = 0 as first enum value', uri, edit.range, edit.newText, diagnostic)
+        );
       }
-      const newLine = line.replace(/\brequired\b/, 'optional');
-
-      fixes.push(
-        this.createQuickFix(
-          "Replace 'required' with 'optional'",
-          uri,
-          {
-            start: { line: diagnostic.range.start.line, character: 0 },
-            end: { line: diagnostic.range.start.line, character: line.length },
-          },
-          newLine,
-          diagnostic
-        )
-      );
-
-      // Also offer to remove the modifier entirely (proto3 style)
-      const noModifierLine = line.replace(/\brequired\s+/, '');
-      fixes.push(
-        this.createQuickFix(
-          "Remove 'required' modifier (proto3 style)",
-          uri,
-          {
-            start: { line: diagnostic.range.start.line, character: 0 },
-            end: { line: diagnostic.range.start.line, character: line.length },
-          },
-          noModifierLine,
-          diagnostic
-        )
-      );
     }
 
     const duplicate = this.settings.renumberOnFormat && message.includes('duplicate field number');
@@ -875,130 +669,36 @@ export class CodeActionsProvider {
       }
     }
 
-    // Fix 'optional' not allowed in editions - convert to field_presence feature
-    if (message.includes("'optional' label is not allowed in editions")) {
-      const lines = splitLines(documentText);
-      const lineIndex = diagnostic.range.start.line;
-      const line = lines[lineIndex];
-
-      if (line) {
-        // Remove 'optional' and add [features.field_presence = EXPLICIT] option
-        // Match: optional Type name = N; or optional Type name = N [options];
-        const fieldMatch = line.match(/^(\s*)optional\s+(\S+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;/);
-        if (fieldMatch) {
-          const [, indent, type, name, number, existingOptions] = fieldMatch;
-          let newLine: string;
-          if (existingOptions) {
-            // Append to existing options
-            const optionsContent = existingOptions.slice(1, -1).trim();
-            newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [${optionsContent}, features.field_presence = EXPLICIT];`;
-          } else {
-            newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [features.field_presence = EXPLICIT];`;
-          }
-
-          fixes.push({
-            title: "Convert 'optional' to 'features.field_presence = EXPLICIT'",
-            kind: CodeActionKind.QuickFix,
-            isPreferred: true,
-            diagnostics: [diagnostic],
-            edit: {
-              changes: {
-                [uri]: [
-                  {
-                    range: {
-                      start: { line: lineIndex, character: 0 },
-                      end: { line: lineIndex, character: line.length },
-                    },
-                    newText: newLine,
-                  },
-                ],
-              },
-            },
-          });
+    const label = message.match(/'(optional|required)' label is not allowed in editions/)?.[1];
+    if (label) {
+      // The parser may highlight the type rather than the label.
+      const position = diagnostic.range.start;
+      const field = getEditionFields().find(candidate => {
+        const { start, end } = candidate.remove.range;
+        return (
+          candidate.label === label &&
+          (position.line > start.line || (position.line === start.line && position.character >= start.character)) &&
+          (position.line < end.line || (position.line === end.line && position.character < end.character))
+        );
+      });
+      if (field) {
+        if (field.convert) {
+          fixes.push(
+            this.createQuickFix(
+              `Convert '${label}' to 'features.field_presence = ${field.presence}'`,
+              uri,
+              field.convert.range,
+              field.convert.newText,
+              diagnostic
+            )
+          );
         }
-
-        // Also offer option to just remove 'optional' (uses edition default)
-        const noOptionalLine = line.replace(/\boptional\s+/, '');
         fixes.push({
-          title: "Remove 'optional' modifier (uses edition default)",
+          title:
+            label === 'optional' ? "Remove 'optional' modifier (uses edition default)" : "Remove 'required' modifier",
           kind: CodeActionKind.QuickFix,
           diagnostics: [diagnostic],
-          edit: {
-            changes: {
-              [uri]: [
-                {
-                  range: {
-                    start: { line: lineIndex, character: 0 },
-                    end: { line: lineIndex, character: line.length },
-                  },
-                  newText: noOptionalLine,
-                },
-              ],
-            },
-          },
-        });
-      }
-    }
-
-    // Fix 'required' not allowed in editions - convert to field_presence feature
-    if (message.includes("'required' label is not allowed in editions")) {
-      const lines = splitLines(documentText);
-      const lineIndex = diagnostic.range.start.line;
-      const line = lines[lineIndex];
-
-      if (line) {
-        // Remove 'required' and add [features.field_presence = LEGACY_REQUIRED] option
-        const fieldMatch = line.match(/^(\s*)required\s+(\S+)\s+(\w+)\s*=\s*(\d+)\s*(\[[^\]]*\])?\s*;/);
-        if (fieldMatch) {
-          const [, indent, type, name, number, existingOptions] = fieldMatch;
-          let newLine: string;
-          if (existingOptions) {
-            const optionsContent = existingOptions.slice(1, -1).trim();
-            newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [${optionsContent}, features.field_presence = LEGACY_REQUIRED];`;
-          } else {
-            newLine = `${indent ?? ''}${type ?? ''} ${name ?? ''} = ${number ?? ''} [features.field_presence = LEGACY_REQUIRED];`;
-          }
-
-          fixes.push({
-            title: "Convert 'required' to 'features.field_presence = LEGACY_REQUIRED'",
-            kind: CodeActionKind.QuickFix,
-            isPreferred: true,
-            diagnostics: [diagnostic],
-            edit: {
-              changes: {
-                [uri]: [
-                  {
-                    range: {
-                      start: { line: lineIndex, character: 0 },
-                      end: { line: lineIndex, character: line.length },
-                    },
-                    newText: newLine,
-                  },
-                ],
-              },
-            },
-          });
-        }
-
-        // Also offer option to just remove 'required'
-        const noRequiredLine = line.replace(/\brequired\s+/, '');
-        fixes.push({
-          title: "Remove 'required' modifier",
-          kind: CodeActionKind.QuickFix,
-          diagnostics: [diagnostic],
-          edit: {
-            changes: {
-              [uri]: [
-                {
-                  range: {
-                    start: { line: lineIndex, character: 0 },
-                    end: { line: lineIndex, character: line.length },
-                  },
-                  newText: noRequiredLine,
-                },
-              ],
-            },
-          },
+          edit: { changes: { [uri]: [field.remove] } },
         });
       }
     }
@@ -1015,6 +715,7 @@ export class CodeActionsProvider {
       return actions;
     }
 
+    const file = this.analyzer.getFile(uri);
     // Extract message refactoring
     const messageMatch = line.match(/^\s*(message)\s+(\w+)/);
     if (messageMatch) {
@@ -1024,55 +725,29 @@ export class CodeActionsProvider {
         disabled: { reason: 'Not yet implemented' },
       });
 
-      // Add "Convert to proto3" if proto2
-      const file = this.analyzer.getFile(uri);
-      if (file && file.syntax?.version === 'proto2' && messageMatch[2]) {
-        actions.push({
-          title: 'Convert message to proto3 style',
-          kind: CodeActionKind.RefactorRewrite,
-          edit: this.createProto3ConversionEdit(uri, documentText, messageMatch[2], range.start.line),
-        });
+      if (file?.syntax?.version === 'proto2' && !file.syntaxErrors?.length && messageMatch[2]) {
+        const edit = this.createProto3ConversionEdit(uri, documentText, messageMatch[2], range.start.line);
+        if (edit) {
+          actions.push({
+            title: 'Convert message to proto3 style',
+            kind: CodeActionKind.RefactorRewrite,
+            edit,
+          });
+        }
       }
     }
 
-    // Add field option
-    const fieldMatch = line.match(/^\s*(\w+)\s+(\w+)\s*=\s*(\d+)\s*;/);
-    if (fieldMatch) {
-      actions.push({
-        title: 'Add deprecated option',
-        kind: CodeActionKind.RefactorRewrite,
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: range.start.line, character: line.indexOf(';') },
-                  end: { line: range.start.line, character: line.indexOf(';') + 1 },
-                },
-                newText: ' [deprecated = true];',
-              },
-            ],
-          },
-        },
-      });
-
-      actions.push({
-        title: 'Add json_name option',
-        kind: CodeActionKind.RefactorRewrite,
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: { line: range.start.line, character: line.indexOf(';') },
-                  end: { line: range.start.line, character: line.indexOf(';') + 1 },
-                },
-                newText: ` [json_name = "${this.toCamelCase(fieldMatch[2] ?? '')}"];`,
-              },
-            ],
-          },
-        },
-      });
+    if (file && !file.syntaxErrors?.length) {
+      const fieldOptions = fieldOptionsAt(file, documentText, range.start);
+      for (const [name, edit] of Object.entries(fieldOptions ?? {})) {
+        if (edit) {
+          actions.push({
+            title: `Add ${name} option`,
+            kind: CodeActionKind.RefactorRewrite,
+            edit: { changes: { [uri]: [edit] } },
+          });
+        }
+      }
     }
 
     // Sort fields by number
@@ -1087,42 +762,16 @@ export class CodeActionsProvider {
     return actions;
   }
 
-  private suggestImportsForType(uri: string, typeName: string, documentText: string): CodeAction[] {
-    const actions: CodeAction[] = [];
-    const allSymbols = this.analyzer.getAllSymbols();
-
-    // Find symbols that match the type name
-    const matchingSymbols = allSymbols.filter(s => s.name === typeName || s.fullName.endsWith(`.${typeName}`));
-
-    // Find the import insertion point
-    const insertPosition = this.findImportInsertPosition(documentText);
-
-    for (const symbol of matchingSymbols) {
-      // Get the file path for import
-      const symbolUri = symbol.location.uri;
-      if (symbolUri === uri) {
-        continue; // Don't suggest importing from same file
+  private suggestImportsForType(uri: string, typeName: string, imports: ImportEdits): CodeAction[] {
+    const paths = new Set<string>();
+    for (const symbol of this.analyzer.getAllSymbols()) {
+      if (
+        symbol.location.uri !== uri &&
+        (symbol.kind === SymbolKind.Message || symbol.kind === SymbolKind.Enum) &&
+        (symbol.name === typeName || symbol.fullName === typeName || symbol.fullName.endsWith(`.${typeName}`))
+      ) {
+        paths.add(this.analyzer.getImportPathForFile(uri, symbol.location.uri));
       }
-
-      const importPath = this.analyzer.getImportPathForFile(uri, symbolUri);
-
-      actions.push({
-        title: `Add import "${importPath}"`,
-        kind: CodeActionKind.QuickFix,
-        edit: {
-          changes: {
-            [uri]: [
-              {
-                range: {
-                  start: insertPosition,
-                  end: insertPosition,
-                },
-                newText: `import "${importPath}";\n`,
-              },
-            ],
-          },
-        },
-      });
     }
 
     // Also suggest Google well-known types if applicable
@@ -1177,70 +826,18 @@ export class CodeActionsProvider {
     // Check both with and without google.protobuf prefix
     const simpleTypeName = typeName.replace(/^google\.protobuf\./, '');
 
-    if (googleTypes[simpleTypeName]) {
-      const importPath = googleTypes[simpleTypeName];
-
-      // Check if already imported
-      if (!documentText.includes(`"${importPath}"`)) {
-        actions.push({
-          title: `Add import "${importPath}"`,
-          kind: CodeActionKind.QuickFix,
-          isPreferred: true,
-          edit: {
-            changes: {
-              [uri]: [
-                {
-                  range: {
-                    start: insertPosition,
-                    end: insertPosition,
-                  },
-                  newText: `import "${importPath}";\n`,
-                },
-              ],
-            },
-          },
-        });
-      }
+    const googlePath = Object.hasOwn(googleTypes, simpleTypeName) ? googleTypes[simpleTypeName] : undefined;
+    if (googlePath) {
+      paths.add(googlePath);
     }
-
-    return actions;
-  }
-
-  private findImportInsertPosition(documentText: string): Position {
-    const lines = splitLines(documentText);
-    let lastImportLine = -1;
-    let syntaxLine = -1;
-    let packageLine = -1;
-
-    for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i]!.trim();
-      if (trimmed.startsWith('syntax')) {
-        syntaxLine = i;
-      } else if (trimmed.startsWith('package')) {
-        packageLine = i;
-      } else if (trimmed.startsWith('import')) {
-        lastImportLine = i;
-      } else if (
-        trimmed.startsWith('message') ||
-        trimmed.startsWith('enum') ||
-        trimmed.startsWith('service') ||
-        trimmed.startsWith('option')
-      ) {
-        break;
-      }
-    }
-
-    // Insert after last import, or after package, or after syntax
-    let insertLine = 0;
-    if (lastImportLine >= 0) {
-      insertLine = lastImportLine + 1;
-    } else if (packageLine >= 0) {
-      insertLine = packageLine + 1;
-    } else if (syntaxLine >= 0) {
-      insertLine = syntaxLine + 1;
-    }
-
-    return { line: insertLine, character: 0 };
+    return Array.from(paths)
+      .filter(path => !imports.has(path))
+      .map(path => ({
+        title: `Add import "${path}"`,
+        kind: CodeActionKind.QuickFix,
+        isPreferred: path === googlePath,
+        edit: { changes: { [uri]: [imports.add([path])] } },
+      }));
   }
 
   private inferPackageFromUri(uri: string): string | null {
@@ -1254,90 +851,43 @@ export class CodeActionsProvider {
       if (!dir) {
         return null;
       }
-      return dir.replace(/[^a-zA-Z0-9_]/g, '_');
+      return dir.replace(/[^a-zA-Z0-9_]/g, '_').replace(/^(?=\d)/, '_');
     } catch {
       return null;
     }
-  }
-
-  private replaceOptionValue(uri: string, diagnostic: Diagnostic, documentText: string, valueText: string): CodeAction {
-    const lines = splitLines(documentText);
-    const lineIndex = diagnostic.range.start.line;
-    const line = lines[lineIndex] || '';
-
-    const newLine = line.replace(/=\s*[^;]+/, `= ${valueText}`);
-
-    return {
-      title: `Set option value to ${valueText}`,
-      kind: CodeActionKind.QuickFix,
-      diagnostics: [diagnostic],
-      edit: {
-        changes: {
-          [uri]: [
-            {
-              range: {
-                start: { line: lineIndex, character: 0 },
-                end: { line: lineIndex, character: line.length },
-              },
-              newText: newLine,
-            },
-          ],
-        },
-      },
-    };
   }
 
   private fillRpcType(
     uri: string,
     range: Range,
     documentText: string,
+    imports: ImportEdits,
     which: 'request' | 'response'
   ): CodeAction | null {
     const lines = splitLines(documentText);
     const lineIndex = range.start.line;
     const line = lines[lineIndex] || '';
-    let newLine = line;
-    if (which === 'request') {
-      newLine = line.replace(/rpc\s+(\w+)\s*\(\s*\)/, 'rpc $1 (google.protobuf.Empty)');
-    } else {
-      newLine = line.replace(/returns\s*\(\s*\)/, 'returns (google.protobuf.Empty)');
-    }
-
-    if (newLine === line) {
+    const pattern = which === 'request' ? /rpc\s+\w+\s*\(\s*\)/ : /returns\s*\(\s*\)/;
+    const match = pattern.exec(line);
+    if (!match) {
       return null;
     }
-
+    const position = { line: lineIndex, character: match.index + match[0].indexOf('(') + 1 };
+    const edits: TextEdit[] = [{ range: { start: position, end: position }, newText: 'google.protobuf.Empty' }];
+    const path = 'google/protobuf/empty.proto';
+    if (!imports.has(path)) {
+      edits.push(imports.add([path]));
+    }
     return {
       title:
         which === 'request' ? 'Fill request with google.protobuf.Empty' : 'Fill response with google.protobuf.Empty',
       kind: CodeActionKind.QuickFix,
       diagnostics: [],
-      edit: {
-        changes: {
-          [uri]: [
-            {
-              range: {
-                start: { line: lineIndex, character: 0 },
-                end: { line: lineIndex, character: line.length },
-              },
-              newText: newLine,
-            },
-            {
-              range: {
-                start: this.findImportInsertPosition(documentText),
-                end: this.findImportInsertPosition(documentText),
-              },
-              newText: documentText.includes('google/protobuf/empty.proto')
-                ? ''
-                : 'import "google/protobuf/empty.proto";\n',
-            },
-          ],
-        },
-      },
+      edit: { changes: { [uri]: edits } },
     };
   }
 
-  private extractMissingImportPaths(diagnostics: Diagnostic[], documentText: string): string[] {
+  private extractMissingImportPaths(diagnostics: Diagnostic[], existing: ImportEdits): string[] {
     const imports = new Set<string>();
     for (const diagnostic of diagnostics) {
       if (!messageText(diagnostic).toLowerCase().includes('not imported')) {
@@ -1352,77 +902,11 @@ export class CodeActionsProvider {
           ? diagnostic.data.importPath
           : undefined;
       const path = dataImportPath ?? match?.[1];
-      if (path) {
-        if (!documentText.includes(`"${path}"`)) {
-          imports.add(path);
-        }
+      if (path && !existing.has(path)) {
+        imports.add(path);
       }
     }
     return Array.from(imports);
-  }
-
-  private createFixImportsAction(
-    uri: string,
-    diagnostics: Diagnostic[],
-    documentText: string,
-    missingImports: string[]
-  ): CodeAction | null {
-    const lines = splitLines(documentText);
-
-    const unusedImportLines: TextEdit[] = [];
-    for (const diagnostic of diagnostics) {
-      const msg = messageText(diagnostic).toLowerCase();
-      if (!msg.includes('unused import')) {
-        continue;
-      }
-      const lineIndex = diagnostic.range.start.line;
-      const line = lines[lineIndex] || '';
-      unusedImportLines.push({
-        range: {
-          start: { line: lineIndex, character: 0 },
-          end: { line: lineIndex, character: line.length },
-        },
-        newText: '',
-      });
-    }
-
-    if (missingImports.length === 0 && unusedImportLines.length === 0) {
-      return null;
-    }
-
-    const insertPosition = this.findImportInsertPosition(documentText);
-    const addEdits: TextEdit[] = missingImports.map(p => ({
-      range: { start: insertPosition, end: insertPosition },
-      newText: `import "${p}";\n`,
-    }));
-
-    return {
-      title: 'Fix imports (add missing, remove unused)',
-      kind: CodeActionKind.SourceFixAll,
-      edit: {
-        changes: {
-          [uri]: [...unusedImportLines, ...addEdits],
-        },
-      },
-    };
-  }
-
-  private createAddMissingImportsAction(uri: string, importPaths: string[], documentText: string): CodeAction {
-    const insertPosition = this.findImportInsertPosition(documentText);
-    const edits: TextEdit[] = importPaths.map(p => ({
-      range: { start: insertPosition, end: insertPosition },
-      newText: `import "${p}";\n`,
-    }));
-
-    return {
-      title: 'Add missing imports',
-      kind: CodeActionKind.SourceOrganizeImports,
-      edit: {
-        changes: {
-          [uri]: edits,
-        },
-      },
-    };
   }
 
   private createQuickFix(
@@ -1451,45 +935,48 @@ export class CodeActionsProvider {
     };
   }
 
-  private getAddEnumZeroValueEdit(documentText: string, range: Range): TextEdit[] {
-    // Find the opening brace of the enum
-    const lines = splitLines(documentText);
-    let braceLineIndex = -1;
-
-    for (let i = range.start.line; i >= 0; i--) {
-      if (lines[i]?.includes('{')) {
-        braceLineIndex = i;
-        break;
-      }
+  private getAddEnumZeroValueEdit(uri: string, documentText: string, range: Range): TextEdit | undefined {
+    const file = this.analyzer.getFile(uri);
+    if (!file) {
+      return undefined;
     }
-
-    if (braceLineIndex < 0) {
-      return [];
+    const scopes = [file.enums];
+    const visit = (message: MessageType) => {
+      scopes.push(message.nestedEnums);
+      messageTypesIn(message).forEach(visit);
+    };
+    messageTypesIn(file).forEach(visit);
+    const matches = (item: EnumDefinition) => {
+      const start = item.values[0]?.range.start;
+      return start?.line === range.start.line && start.character === range.start.character;
+    };
+    const siblings = scopes.find(enums => enums.some(matches));
+    const target = siblings?.find(matches);
+    if (!target || !siblings) {
+      return undefined;
     }
-
-    const braceLine = lines[braceLineIndex];
-    if (!braceLine) {
-      return [];
+    const name = target.name.toUpperCase() + '_UNKNOWN';
+    // Enum value names share the enclosing message or package scope.
+    if (
+      target.values.some(value => value.number === 0) ||
+      siblings.some(item => item.name === name || item.values.some(value => value.name === name)) ||
+      target.reserved.some(
+        reserved =>
+          reserved.names.includes(name) || reserved.ranges.some(r => r.start <= 0 && (r.end === 'max' || r.end >= 0))
+      )
+    ) {
+      return undefined;
     }
-
-    // Get the enum name for generating the UNKNOWN value name
-    const enumMatch = braceLine.match(/enum\s+(\w+)/);
-    const enumName = enumMatch?.[1] ?? 'ENUM';
-    const unknownName = `${enumName.toUpperCase()}_UNKNOWN`;
-
-    // Insert after the opening brace
-    const braceIndex = braceLine.indexOf('{');
-    const indent = '  '; // Default 2-space indent
-
-    return [
-      {
-        range: {
-          start: { line: braceLineIndex, character: braceIndex + 1 },
-          end: { line: braceLineIndex, character: braceIndex + 1 },
-        },
-        newText: `\n${indent}${unknownName} = 0;`,
-      },
-    ];
+    const doc = TextDocument.create(uri, 'proto', 0, documentText);
+    const declaration = doc.getText(target.range);
+    const brace = sourceTokens(declaration).find(token => token.text === '{');
+    if (!brace) {
+      return undefined;
+    }
+    const start = doc.positionAt(doc.offsetAt(target.range.start) + brace.end);
+    const indent = ' '.repeat(target.range.start.character + 2);
+    const newline = documentText.includes('\r\n') ? '\r\n' : '\n';
+    return { range: { start, end: start }, newText: `${newline}${indent}${name} = 0;` };
   }
 
   private isInsideMessage(documentText: string, lineNumber: number): boolean {
@@ -1524,10 +1011,6 @@ export class CodeActionsProvider {
 
   private toScreamingSnakeCase(str: string): string {
     return this.toSnakeCase(str).toUpperCase();
-  }
-
-  private toCamelCase(str: string): string {
-    return str.replace(/[_-](.)/g, (_, c) => c.toUpperCase()).replace(/^(.)/, (_, c) => c.toLowerCase());
   }
 
   private createProto3ConversionEdit(
@@ -1604,67 +1087,13 @@ export class CodeActionsProvider {
   /**
    * Organize imports: sort them, remove duplicates, and optionally group by category
    */
-  private createOrganizeImportsAction(uri: string, documentText: string): CodeAction | null {
+  private createOrganizeImportsAction(uri: string, documentText: string, imports: ImportEdits): CodeAction | null {
     // Check if organize imports is enabled
     if (this.settings.organizeImports?.enabled === false) {
       return null;
     }
 
-    const allTokens = sourceTokens(documentText);
-    const tokens = allTokens.filter(token => token.kind !== 'comment');
-    let cursor = 0;
-    const importLines: { text: string; modifier?: string; path: string; start: number; end: number }[] = [];
-    let depth = 0;
-    for (let index = 0; index < tokens.length; index++) {
-      const token = tokens[index]!;
-      if (token.kind !== 'code') {
-        continue;
-      }
-      if (token.text === '{') {
-        depth++;
-      }
-      if (token.text === '}') {
-        depth--;
-      }
-      if (depth !== 0 || token.text !== 'import') {
-        if (importLines.length) {
-          break;
-        }
-        continue;
-      }
-      const previous = importLines[importLines.length - 1];
-      let next = index + 1;
-      const modifier = ['public', 'weak', 'option'].includes(tokens[next]?.text || '')
-        ? tokens[next++]!.text
-        : undefined;
-      const pathToken = tokens[next++];
-      const semicolon = tokens[next];
-      if (pathToken?.kind !== 'string' || semicolon?.text !== ';') {
-        return null;
-      }
-      let end = semicolon.end;
-      // Attach comments starting on the same line, including their full block bodies.
-      cursor = allTokens.indexOf(semicolon, cursor) + 1;
-      while (allTokens[cursor]?.kind === 'comment') {
-        const comment = allTokens[cursor++]!;
-        if (/[\r\n]/.test(documentText.slice(end, comment.start))) {
-          break;
-        }
-        if (comment.text.startsWith('/*') && !comment.text.endsWith('*/')) {
-          return null;
-        }
-        end = comment.end;
-      }
-      const start = previous ? previous.end : token.start;
-      importLines.push({
-        text: documentText.slice(start, end).trim(),
-        modifier,
-        path: pathToken.text.slice(1, -1),
-        start,
-        end,
-      });
-      index = next;
-    }
+    const importLines = imports.firstBlock;
     if (!importLines.length) {
       return null;
     }
@@ -1742,6 +1171,13 @@ export class CodeActionsProvider {
     const first = importLines[0]!;
     const last = importLines[importLines.length - 1]!;
     const originalSection = documentText.slice(first.start, last.end);
+    // A moved // comment must not absorb a declaration following the old last import.
+    if (
+      /^[^\r\n]*\S/.test(documentText.slice(last.end)) &&
+      sourceTokens(formattedImports).at(-1)?.text.startsWith('//')
+    ) {
+      formattedImports += '\n';
+    }
     if (documentText.includes('\r\n')) {
       formattedImports = formattedImports.replace(/\r?\n/g, '\r\n');
     }

@@ -35,6 +35,42 @@ let pathMode = false,
 const pressed = id => $(id).getAttribute('aria-pressed') === 'true';
 const setPressed = (id, value) => $(id).setAttribute('aria-pressed', String(value));
 const fullName = n => n.fullName || n.id;
+const sourceLabels = new Map(),
+  sharedLabels = new Set();
+function identifySymbols(nodes) {
+  sourceLabels.clear();
+  sharedLabels.clear();
+  const names = new Set(), copies = new Map();
+  for (const n of nodes) {
+    if (names.has(n.label)) sharedLabels.add(n.label);
+    names.add(n.label);
+    const name = fullName(n);
+    if (!copies.has(name)) copies.set(name, []);
+    copies.get(name).push(n);
+  }
+  // Show just enough of each path to distinguish copies in different roots.
+  for (const group of copies.values()) {
+    if (group.length < 2) continue;
+    const paths = group.map(n => n.file.split(/[\\/]/));
+    const counts = new Map();
+    for (const parts of paths) {
+      for (let i = 0; i < parts.length; i++) {
+        const suffix = parts.slice(i).join('/');
+        counts.set(suffix, (counts.get(suffix) || 0) + 1);
+      }
+    }
+    group.forEach((n, i) => {
+      const parts = paths[i];
+      let start = parts.length - 1;
+      while (start && counts.get(parts.slice(start).join('/')) > 1) start--;
+      const path = parts.slice(start).join('/');
+      sourceLabels.set(n.id, counts.get(path) > 1 ? n.uri || path : path);
+    });
+  }
+}
+const qualifiedLabel = n => [fullName(n), sourceLabels.get(n.id)].filter(Boolean).join(' · ');
+const symbolLabel = n => sharedLabels.has(n.label) ? qualifiedLabel(n) : n.label;
+const ownerLabel = n => [sourceLabels.get(n.id), fullName(n).split('.').slice(0, -1).join('.')].filter(Boolean).join(' · ');
 const count = (n, label) => n + ' ' + label + (n === 1 ? '' : 's');
 const tag = (parent, name, className, value) => {
   const item = document.createElement(name);
@@ -56,7 +92,14 @@ function summary() {
 }
 function populateFilters(data) {
   const packages = [...new Set(data.nodes.map(n => n.package || '@'))].sort();
-  const files = [...new Set(data.nodes.map(n => n.file).filter(Boolean))].sort();
+  const sources = new Set();
+  for (const n of data.nodes) {
+    if (n.file) sources.add(n.file);
+    for (const field of n.fields || []) {
+      if (field.file) sources.add(field.file);
+    }
+  }
+  const files = [...sources].sort();
   const parts = files.map(file => file.split(/[\\/]/));
   const names = new Map();
   parts.forEach(path => names.set(path.at(-1), (names.get(path.at(-1)) || 0) + 1));
@@ -77,16 +120,40 @@ function populateFilters(data) {
   filterPackage.value = selectedPackage;
   filterFile.value = selectedFile;
 }
+function symbolsInFile(nodes, file) {
+  if (!file) return nodes;
+  const result = [];
+  for (const node of nodes) {
+    const fields = node.fields || [];
+    if (!fields.some(f => f.file)) {
+      if (node.file === file) result.push(node);
+      continue;
+    }
+    // Extension rows live on their target card, which can be declared in a
+    // different file. Preserve the index the extension host needs to navigate.
+    const included = [];
+    fields.forEach((f, index) => {
+      if ((f.file || node.file) === file) included.push({ ...f, sourceIndex: index });
+    });
+    if (included.length || node.file === file) result.push({ ...node, fields: included });
+  }
+  return result;
+}
 function getOrphanIds(nodes, edges) {
   const incoming = new Set(edges.filter(e => e.kind !== 'nested' && e.from !== e.to).map(e => e.to));
   return new Set(nodes.filter(n => n.kind !== 'service' && !incoming.has(n.id)).map(n => n.id));
 }
-function findPath(start, end, edges) {
+function findPath(start, end, edges, selectedEdges = new Set()) {
   if (!start || !end) return [];
   const adjacency = new Map();
   for (const edge of edges) {
-    if (!adjacency.has(edge.from)) adjacency.set(edge.from, []);
-    adjacency.get(edge.from).push(edge.to);
+    if (!adjacency.has(edge.from)) adjacency.set(edge.from, new Map());
+    const destinations = adjacency.get(edge.from);
+    // Trace a single link for each step, preferring a typed reference over
+    // containment when a field uses a nested declaration.
+    if (!destinations.has(edge.to) || destinations.get(edge.to).kind === 'nested') {
+      destinations.set(edge.to, edge);
+    }
   }
   const queue = [start],
     parent = new Map([[start, null]]);
@@ -94,10 +161,14 @@ function findPath(start, end, edges) {
     const id = queue[i];
     if (id === end) {
       const result = [];
-      for (let step = id; step !== null; step = parent.get(step)) result.push(step);
+      for (let step = id; step !== null; step = parent.get(step)) {
+        result.push(step);
+        const from = parent.get(step);
+        if (from !== null) selectedEdges.add(adjacency.get(from).get(step));
+      }
       return result.reverse();
     }
-    for (const to of adjacency.get(id) || []) {
+    for (const to of adjacency.get(id)?.keys() || []) {
       if (!parent.has(to)) {
         parent.set(to, id);
         queue.push(to);
@@ -108,6 +179,8 @@ function findPath(start, end, edges) {
 }
 
 function setPath(active, from = '', to = '') {
+  if (!byId.has(from)) from = '';
+  if (!byId.has(to)) to = '';
   pathMode = active;
   pathSource = from;
   pathTarget = to;
@@ -115,13 +188,13 @@ function setPath(active, from = '', to = '') {
     inspected = '';
     inspector.hidden = true;
   }
-  route = findPath(from, to, links);
-  routeEdges = new Set(route.slice(1).map((id, i) => route[i] + '\0' + id));
+  routeEdges = new Set();
+  route = findPath(from, to, links, routeEdges);
   traceBanner.hidden = !active;
   outline.classList.toggle('tracing', active);
   setPressed('path-mode', active);
-  const a = byId.get(from)?.label,
-    b = byId.get(to)?.label;
+  const a = from && symbolLabel(byId.get(from)),
+    b = to && symbolLabel(byId.get(to));
   const message =
     !from && !to
       ? 'Choose a starting symbol'
@@ -131,7 +204,7 @@ function setPath(active, from = '', to = '') {
           ? 'From ' + a + ' · Choose a destination'
           : !route.length
             ? 'No directed path from ' + a + ' to ' + b
-            : route.map(id => byId.get(id).label).join(' → ') + '  ·  ' + count(route.length - 1, 'link');
+            : route.map(id => symbolLabel(byId.get(id))).join(' → ') + '  ·  ' + count(route.length - 1, 'link');
   traceBanner.querySelector('span').textContent = message;
   traceBanner.title = message;
   if (active) setStatus(message);
@@ -150,12 +223,14 @@ function choose(id) {
   }
 }
 function navigate(id, field) {
-  if (byId.has(id)) vscode.postMessage({ type: 'navigate', id, field });
+  const node = byId.get(id);
+  if (node) vscode.postMessage({ type: 'navigate', id, field: node.fields?.[field]?.sourceIndex ?? field });
 }
 function labelOf(edge) {
   if (edge.kind === 'rpcRequest') return edge.label + ' · Request';
   if (edge.kind === 'rpcResponse') return edge.label + ' · Response';
   if (edge.kind === 'nested') return 'Nested type';
+  if (edge.kind === 'extend') return edge.label + ' · Extension';
   return edge.label;
 }
 function inspect(id) {
@@ -174,7 +249,7 @@ function inspect(id) {
   tag(heading, 'span', 'kind', node.kind[0].toUpperCase());
   tag(heading, 'span', '', node.label);
   tag(content, 'p', '', fullName(node));
-  const file = String(node.file || '')
+  const file = sourceLabels.get(id) || String(node.file || '')
     .split(/[\\/]/)
     .at(-1);
   tag(content, 'p', 'location', file + (node.nameRange ? '  ·  Line ' + (node.nameRange.start.line + 1) : '')).title =
@@ -191,7 +266,8 @@ function inspect(id) {
       if (f.kind === 'rpc') {
         tag(label, 'span', 'description', f.type);
       } else {
-        tag(row, 'span', 'value', (f.optional ? 'optional ' : '') + (f.repeated ? 'repeated ' : '') + f.type);
+        const modifier = f.optional ? 'optional ' : f.repeated ? 'repeated ' : f.required ? 'required ' : '';
+        tag(row, 'span', 'value', modifier + f.type);
       }
       row.onclick = () => navigate(id, i);
     });
@@ -206,8 +282,8 @@ function inspect(id) {
     edges.forEach(edge => {
       const next = byId.get(edge[other]);
       const row = tag(content, 'button', next.kind);
-      row.title = fullName(next);
-      const label = tag(row, 'span', '', next.label);
+      row.title = qualifiedLabel(next);
+      const label = tag(row, 'span', '', symbolLabel(next));
       tag(label, 'span', 'description', labelOf(edge));
       tag(row, 'span', 'kind', next.kind[0].toUpperCase());
       row.onclick = () => {
@@ -274,11 +350,11 @@ function renderOutline() {
       const row = tag(content, 'button', 'symbol ' + n.kind);
       row.dataset.id = n.id;
       row.tabIndex = focused === n.id ? 0 : -1;
-      row.title = fullName(n);
-      row.setAttribute('aria-label', n.kind + ' ' + fullName(n));
+      row.title = qualifiedLabel(n);
+      row.setAttribute('aria-label', n.kind + ' ' + qualifiedLabel(n));
       tag(row, 'span', 'kind', n.kind[0].toUpperCase());
       const name = tag(row, 'span', '', n.label);
-      const owner = fullName(n).split('.').slice(0, -1).join('.');
+      const owner = ownerLabel(n);
       const source = String(n.file || '')
         .split(/[\\/]/)
         .at(-1);
@@ -310,15 +386,17 @@ function rebuild(preserveView = false) {
   $('filter-count').hidden = !applied;
   $('filter-count').textContent = String(applied);
   orphans = getOrphanIds(graphData.nodes, graphData.edges);
-  visible = graphData.nodes.filter(
+  visible = symbolsInFile(graphData.nodes, selectedFile).filter(
     n =>
       (showEnums || n.kind !== 'enum') &&
       (!selectedPackage || selectedPackage === (n.package || '@')) &&
-      (!selectedFile || n.file === selectedFile) &&
       (!roots || orphans.has(n.id))
   );
   byId = new Map(visible.map(n => [n.id, n]));
-  links = graphData.edges.filter(e => byId.has(e.from) && byId.has(e.to));
+  identifySymbols(visible);
+  links = graphData.edges.filter(e =>
+    byId.has(e.from) && byId.has(e.to) && (!selectedFile || (e.file || byId.get(e.from).file) === selectedFile)
+  );
   for (const kind of ['message', 'enum', 'service']) {
     $(kind + 's').textContent = count(visible.filter(n => n.kind === kind).length, kind);
   }
@@ -332,8 +410,24 @@ function rebuild(preserveView = false) {
   searchMatches();
   void render(preserveView);
 }
+function reconcileSelection(nodes) {
+  // IDs are local to a graph. A refresh can give a previously selected ID to
+  // a different file when a second copy of the same symbol appears or leaves.
+  const remap = id => {
+    const old = byId.get(id);
+    if (!old) return '';
+    return nodes.find(n => (n.uri || n.file) === (old.uri || old.file) && fullName(n) === fullName(old))?.id || '';
+  };
+  inspected = remap(inspected);
+  focused = remap(focused);
+  pathSource = remap(pathSource);
+  pathTarget = remap(pathTarget);
+  if (!inspected) inspector.hidden = true;
+  if (menu === $('context-menu')) closeMenu();
+}
 function receiveGraph(data) {
   const unchanged = graphData.scope === data.scope && graphData.sourceUri === data.sourceUri;
+  reconcileSelection(data.nodes);
   graphData = data;
   $('scope').value = data.scope || 'workspace';
   $('scope').querySelector('[value=file]').disabled = !data.sourceUri;
@@ -346,6 +440,7 @@ function refresh() {
   if ($('refresh').disabled) return;
   setStatus('Refreshing schema…');
   $('refresh').disabled = true;
+  $('export').disabled = true;
   $('scope').disabled = true;
   vscode.postMessage({ type: 'refresh', scope: $('scope').value });
 }
@@ -453,7 +548,7 @@ function keyAction(event) {
   const current = target.closest('.node,.symbol');
   if (!current && target !== $('graph')) return;
   const id = current?.dataset.id || focused;
-  if (!id) return;
+  if (!id || !byId.has(id)) return;
   if (key.startsWith('Arrow') || key === 'Home' || key === 'End') {
     event.preventDefault();
     const delta = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1;
@@ -549,11 +644,6 @@ function start() {
     const { type, payload, message } = event.data || {};
     if (type === 'graph-data' && payload) receiveGraph(payload);
     if (type === 'graph-error' || type === 'graph-notice') {
-      if (type === 'graph-error') {
-        $('refresh').disabled = false;
-        $('scope').disabled = false;
-        $('scope').value = graphData.scope || 'workspace';
-      }
       setStatus(message, type === 'graph-error');
     }
   });

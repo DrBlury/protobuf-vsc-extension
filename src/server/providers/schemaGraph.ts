@@ -1,10 +1,18 @@
 import { URI } from 'vscode-uri';
-import type { EnumDefinition, FieldDefinition, MessageDefinition, ServiceDefinition } from '../core/ast';
+import type {
+  EnumDefinition,
+  ExtendDefinition,
+  FieldDefinition,
+  GroupFieldDefinition,
+  MessageDefinition,
+  ServiceDefinition,
+} from '../core/ast';
 import type { SemanticAnalyzer } from '../core/analyzer';
 import type { SchemaGraph, SchemaGraphEdge, SchemaGraphNode, SchemaGraphRequest } from '../../shared/schemaGraph';
 
-type Declaration = MessageDefinition | EnumDefinition | ServiceDefinition;
+type Declaration = MessageDefinition | GroupFieldDefinition | EnumDefinition | ServiceDefinition;
 type Node = Required<Pick<SchemaGraphNode, 'fields' | 'uri' | 'fullName'>> & SchemaGraphNode;
+type Scope = Pick<Node, 'uri' | 'file' | 'fullName'>;
 
 export class SchemaGraphProvider {
   constructor(private readonly analyzer: SemanticAnalyzer) {}
@@ -14,8 +22,57 @@ export class SchemaGraphProvider {
     const files = scope === 'file' ? this.fileAndImports(params.uri!) : this.analyzer.getAllFiles().keys();
     const nodes = new Map<string, Node>();
     const edges: SchemaGraphEdge[] = [];
-    const references: { owner: Node; type: string; edge: Omit<SchemaGraphEdge, 'to' | 'from'> }[] = [];
+    const references: { owner: Node; scope?: Scope; type: string; edge: Omit<SchemaGraphEdge, 'to' | 'from'> }[] = [];
+    const extensions: { scope: Scope; declaration: ExtendDefinition }[] = [];
     const ids = new Set<string>();
+
+    const resolve = (type: string, scope: Scope) => {
+      const target = this.analyzer.resolveType(type, scope.uri, scope.fullName);
+      return target && nodes.get(target.location.uri + '\0' + target.fullName);
+    };
+
+    const addField = (
+      owner: Node,
+      field: FieldDefinition | GroupFieldDefinition,
+      oneof?: string,
+      extension?: Scope
+    ) => {
+      const prefix = extension?.fullName ?? oneof;
+      const key = field.type === 'group' ? field.name.toLowerCase() : field.name;
+      const name = prefix ? prefix + '.' + key : key;
+      const kind = extension ? 'extend' : oneof ? 'oneof' : 'field';
+      const type = field.type === 'group' ? field.name : field.fieldType;
+      const flags = {
+        repeated: field.modifier === 'repeated',
+        optional: field.modifier === 'optional',
+        required: field.modifier === 'required',
+        file: extension?.file,
+      };
+      owner.fields.push({
+        name,
+        kind,
+        type: field.type === 'group' ? 'group ' + type : type,
+        number: field.number,
+        nameRange: field.nameRange,
+        sourceName: field.type === 'group' ? field.name : undefined,
+        uri: extension?.uri,
+        ...flags,
+      });
+      references.push({ owner, scope: extension, type, edge: { label: name, kind, ...flags } });
+    };
+
+    const collectExtensions = (uri: string, pkg: string, declarations: ExtendDefinition[], parent?: Node) => {
+      if (!declarations.length) {
+        return;
+      }
+      const scope = parent ?? { uri, file: URI.parse(uri).fsPath, fullName: pkg };
+      for (const declaration of declarations) {
+        extensions.push({ scope, declaration });
+        for (const group of declaration.groups) {
+          add(uri, pkg, group, parent);
+        }
+      }
+    };
 
     const add = (uri: string, pkg: string, declaration: Declaration, parent?: Node): void => {
       const prefix = parent?.fullName ?? pkg;
@@ -32,7 +89,7 @@ export class SchemaGraphProvider {
         id,
         fullName,
         label: declaration.name,
-        kind: declaration.type,
+        kind: declaration.type === 'group' ? 'message' : declaration.type,
         file: URI.parse(uri).fsPath,
         uri,
         nameRange: declaration.nameRange,
@@ -82,22 +139,8 @@ export class SchemaGraphProvider {
         }
         return;
       }
-      const addField = (field: FieldDefinition, group?: string) => {
-        const name = group ? group + '.' + field.name : field.name;
-        const kind = group ? 'oneof' : 'field';
-        const flags = { repeated: field.modifier === 'repeated', optional: field.modifier === 'optional' };
-        node.fields.push({
-          name,
-          kind,
-          type: field.fieldType,
-          number: field.number,
-          nameRange: field.nameRange,
-          ...flags,
-        });
-        references.push({ owner: node, type: field.fieldType, edge: { label: name, kind, ...flags } });
-      };
-      for (const field of declaration.fields) {
-        addField(field);
+      for (const field of [...declaration.fields, ...declaration.groups]) {
+        addField(node, field);
       }
       for (const field of declaration.maps) {
         node.fields.push({
@@ -111,7 +154,7 @@ export class SchemaGraphProvider {
       }
       for (const group of declaration.oneofs) {
         for (const field of group.fields) {
-          addField(field, group.name);
+          addField(node, field, group.name);
         }
       }
       node.fields.sort(
@@ -119,9 +162,10 @@ export class SchemaGraphProvider {
           a.nameRange!.start.line - b.nameRange!.start.line ||
           a.nameRange!.start.character - b.nameRange!.start.character
       );
-      for (const child of [...declaration.nestedMessages, ...declaration.nestedEnums]) {
+      for (const child of [...declaration.nestedMessages, ...declaration.nestedEnums, ...declaration.groups]) {
         add(uri, pkg, child, node);
       }
+      collectExtensions(uri, pkg, declaration.extends ?? [], node);
     };
 
     for (const uri of Array.from(files).sort()) {
@@ -130,18 +174,31 @@ export class SchemaGraphProvider {
         for (const declaration of [...file.services, ...file.messages, ...file.enums]) {
           add(uri, file.package?.name ?? '', declaration);
         }
+        collectExtensions(uri, file.package?.name ?? '', file.extends);
       }
     }
 
-    for (const { owner, type, edge } of references) {
-      // The lexical owner includes the enclosing message. The package filter
-      // is intentionally independent of that nested path.
-      const target = this.analyzer.resolveType(type, owner.uri, owner.fullName);
-      if (target) {
-        const to = nodes.get(target.location.uri + '\0' + target.fullName);
-        if (to) {
-          edges.push({ from: owner.id, to: to.id, ...edge });
-        }
+    // Extension fields belong to the extended message, but their types and
+    // editor locations are relative to the file and scope of the extend block.
+    for (const { scope, declaration } of extensions) {
+      const owner = resolve(declaration.extendType, scope);
+      if (owner?.kind !== 'message') {
+        continue;
+      }
+      const fields = [...declaration.fields, ...declaration.groups];
+      fields.sort(
+        (a, b) =>
+          a.nameRange.start.line - b.nameRange.start.line || a.nameRange.start.character - b.nameRange.start.character
+      );
+      for (const field of fields) {
+        addField(owner, field, undefined, scope);
+      }
+    }
+
+    for (const { owner, scope = owner, type, edge } of references) {
+      const to = resolve(type, scope);
+      if (to) {
+        edges.push({ from: owner.id, to: to.id, ...edge });
       }
     }
     return { nodes: Array.from(nodes.values()), edges, scope, sourceUri: params.uri };

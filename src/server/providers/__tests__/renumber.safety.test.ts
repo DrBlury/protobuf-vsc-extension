@@ -223,6 +223,125 @@ message Test {
     expect(setup(text).renumber()).toBe(text.replace('first = 8', 'first = 7'));
   });
 
+  it('renumbers group contents in their own scope while preserving the group and extension tags', () => {
+    const text = `syntax = "proto2";
+      message M {
+        optional group Entry = 1 {
+          reserved 1;
+          optional int32 id = 9;
+          enum State { NONE = 0; READY = 7; }
+        }
+        optional string name = 8;
+        extensions 100 to max;
+      }
+      extend M { optional group Custom = 100 { optional int32 count = 42; } }`;
+    const { document, provider, renumber } = setup(text);
+    const changed = text.replace('id = 9', 'id = 2');
+    const cursor = document.positionAt(text.indexOf('id = 9'));
+    expect(TextDocument.applyEdits(document, provider.renumberFromField(text, uri, cursor))).toBe(changed);
+    expect(TextDocument.applyEdits(document, provider.renumberMessage(text, uri, 'M.Entry'))).toBe(changed);
+    expect(provider.getNextFieldNumber(text, uri, 'M.Entry')).toBe(10);
+    expect(renumber()).toBe(
+      changed.replace('READY = 7', 'READY = 1').replace('name = 8', 'name = 2').replace('count = 42', 'count = 1')
+    );
+    const action = provider.getCodeActions(text, uri, { start: cursor, end: cursor })[0];
+    expect(action?.command?.arguments).toEqual([uri, 'M.Entry']);
+  });
+
+  it('respects field option boundaries for cursor numbering, including quoted semicolons', () => {
+    const text = `syntax="proto2"; message M { optional int32 a = 5; optional string b = 9 [
+      default = "x;y", /* ; */ deprecated = true
+    ]; optional string c = 22; }`;
+    const { document, provider } = setup(text);
+    const cursor = document.positionAt(text.indexOf('deprecated'));
+    const result = TextDocument.applyEdits(document, provider.renumberFromField(text, uri, cursor));
+    expect(result).toBe(text.replace('b = 9', 'b = 6').replace('c = 22', 'c = 7'));
+  });
+
+  it('treats the end of one declaration as the start of an adjacent inline field', () => {
+    const text = 'syntax="proto3"; message M { string a=8;string b=42; }';
+    const { document, provider } = setup(text);
+    const cursor = document.positionAt(text.indexOf('string b'));
+    const result = TextDocument.applyEdits(document, provider.renumberFromField(text, uri, cursor));
+    expect(result).toBe(text.replace('b=42', 'b=9'));
+  });
+
+  it('keeps negative aliases together through comments and line breaks between the sign and magnitude', () => {
+    const text =
+      'syntax="proto2"; enum E { option allow_alias=true; FIRST = - /* x */ 0xA; SECOND = -10; THIRD = - // y\r\n 12; }';
+    const { renumber } = setup(text);
+    expect(parser.parse(text, uri).syntaxErrors).toEqual([]);
+    const output = renumber();
+    expect(output).toContain('/* x */');
+    expect(output).toContain('// y\r\n');
+    const result = parser.parse(output, uri);
+    expect(result.syntaxErrors).toEqual([]);
+    expect(result.enums[0]!.values.map(value => value.number)).toEqual([0, 0, 1]);
+    expect(setup(output).renumber()).toBe(output);
+  });
+
+  it('does not process a partial parse as a complete field list', () => {
+    const text = 'syntax="proto3"; message A { string first = 9; } message B { int32 unfinished = 1;';
+    const { provider, document } = setup(text);
+    const position = document.positionAt(text.indexOf('first'));
+    expect(provider.renumberDocument(text, uri)).toEqual([]);
+    expect(provider.renumberMessage(text, uri, 'A')).toEqual([]);
+    expect(provider.renumberFromField(text, uri, position)).toEqual([]);
+  });
+
+  it('adds options to the field under the cursor and never to an unrelated option or commented declaration', () => {
+    const text = `syntax="proto2";
+      message M {
+        optional string first = 5; optional string second = 6 [default = "] ;", /* keep */ deprecated = true];
+        optional group G = 7 { optional string display__name = 8; }
+        /*
+          string pretend = 5;
+        */
+      }
+      option (count) = 9;`;
+    const { document, provider } = setup(text);
+    const analyzer = new SemanticAnalyzer();
+    analyzer.updateFile(uri, parser.parse(text, uri));
+    const actions = new CodeActionsProvider(analyzer, provider);
+    const at = (name: string) => {
+      const position = document.positionAt(text.indexOf(name));
+      return actions
+        .getCodeActions(
+          uri,
+          { start: position, end: position },
+          { diagnostics: [], only: [CodeActionKind.RefactorRewrite] },
+          text
+        )
+        .filter(action => ['Add deprecated option', 'Add json_name option'].includes(action.title));
+    };
+    expect(at('pretend')).toHaveLength(0);
+    expect(at('(count)')).toHaveLength(0);
+    const second = at('second');
+    expect(second.map(action => action.title)).toEqual(['Add json_name option']);
+    expect(TextDocument.applyEdits(document, second[0]!.edit!.changes![uri]!)).toBe(
+      text.replace('deprecated = true]', 'deprecated = true, json_name = "second"]')
+    );
+    const grouped = at('display__name').find(action => action.title.includes('json_name'))!;
+    expect(TextDocument.applyEdits(document, grouped.edit!.changes![uri]!)).toBe(
+      text.replace('= 8;', '= 8 [json_name = "displayName"];')
+    );
+  });
+
+  it('targets the correct inline field even when a different one starts the line', () => {
+    const text = 'syntax="proto3"; message M {\n string first = 7; string second = 8;\n}';
+    const { document, provider } = setup(text);
+    const analyzer = new SemanticAnalyzer();
+    analyzer.updateFile(uri, parser.parse(text, uri));
+    const actions = new CodeActionsProvider(analyzer, provider);
+    const position = document.positionAt(text.indexOf('second'));
+    const fix = actions
+      .getCodeActions(uri, { start: position, end: position }, { diagnostics: [] }, text)
+      .find(action => action.title === 'Add deprecated option')!;
+    expect(TextDocument.applyEdits(document, fix.edit!.changes![uri]!)).toBe(
+      text.replace('second = 8;', 'second = 8 [deprecated = true];')
+    );
+  });
+
   it('ignores assignments in comments and preserves signed enum literals until renumbered', () => {
     const text = 'syntax = "proto2"; enum State { FIRST /* fake = 0 */ = /* tag */ -0x10 [deprecated = true]; }';
     const { provider, renumber } = setup(text);

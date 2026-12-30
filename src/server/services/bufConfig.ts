@@ -39,6 +39,8 @@ export interface BufWorkConfig {
 }
 
 export class BufConfigProvider {
+  private readonly configPaths = new Map<string, string | null>();
+  private readonly workConfigPaths = new Map<string, string | null>();
   private configCache = new Map<string, BufConfig | null>();
   private workConfigCache = new Map<string, BufWorkConfig | null>();
 
@@ -56,18 +58,27 @@ export class BufConfigProvider {
    * Find and parse buf.yaml in the directory hierarchy
    */
   findBufConfig(filePath: string): BufConfig | null {
-    const normalizedPath = this.toFilePath(filePath);
-    const dir = path.dirname(normalizedPath);
-    return this.findBufConfigInDirectory(dir);
+    return this.readConfig(this.findBufConfigPath(filePath), this.configCache, text => this.parseBufYaml(text));
   }
 
-  /**
-   * Find and parse buf.work.yaml in the directory hierarchy
-   */
   findBufWorkConfig(filePath: string): BufWorkConfig | null {
-    const normalizedPath = this.toFilePath(filePath);
-    const dir = path.dirname(normalizedPath);
-    return this.findBufWorkConfigInDirectory(dir);
+    return this.readConfig(this.findBufWorkConfigPath(filePath), this.workConfigCache, text =>
+      this.parseBufWorkYaml(text)
+    );
+  }
+
+  private readConfig<T>(filename: string | null, cache: Map<string, T | null>, parse: (text: string) => T): T | null {
+    if (!filename) {
+      return null;
+    }
+    if (!cache.has(filename)) {
+      try {
+        cache.set(filename, parse(fs.readFileSync(filename, 'utf8')));
+      } catch {
+        cache.set(filename, null);
+      }
+    }
+    return cache.get(filename) ?? null;
   }
 
   /**
@@ -139,130 +150,42 @@ export class BufConfigProvider {
     return configPath ? path.dirname(configPath) : null;
   }
 
-  private findBufConfigInDirectory(dir: string): BufConfig | null {
-    const normalizedDir = path.normalize(dir);
-
-    if (this.configCache.has(normalizedDir)) {
-      return this.configCache.get(normalizedDir) || null;
-    }
-
-    let currentDir = normalizedDir;
-    const root = path.parse(currentDir).root;
-
-    while (currentDir !== root) {
-      for (const configName of ['buf.yaml', 'buf.yml']) {
-        const configPath = path.join(currentDir, configName);
-        if (fs.existsSync(configPath)) {
-          try {
-            const content = fs.readFileSync(configPath, 'utf-8');
-            const config = this.parseBufYaml(content);
-            this.configCache.set(normalizedDir, config);
-            return config;
-          } catch {
-            // Parse error, cache null
-            this.configCache.set(normalizedDir, null);
-            return null;
-          }
-        }
-      }
-
-      const parent = path.dirname(currentDir);
-      if (parent === currentDir) {
-        break;
-      }
-      currentDir = parent;
-    }
-
-    this.configCache.set(normalizedDir, null);
-    return null;
-  }
-
-  private findBufWorkConfigInDirectory(dir: string): BufWorkConfig | null {
-    const normalizedDir = path.normalize(dir);
-
-    if (this.workConfigCache.has(normalizedDir)) {
-      return this.workConfigCache.get(normalizedDir) || null;
-    }
-
-    let currentDir = normalizedDir;
-    const root = path.parse(currentDir).root;
-
-    while (currentDir !== root) {
-      for (const configName of ['buf.work.yaml', 'buf.work.yml']) {
-        const configPath = path.join(currentDir, configName);
-        if (fs.existsSync(configPath)) {
-          try {
-            const content = fs.readFileSync(configPath, 'utf-8');
-            const config = this.parseBufWorkYaml(content);
-            this.workConfigCache.set(normalizedDir, config);
-            return config;
-          } catch {
-            this.workConfigCache.set(normalizedDir, null);
-            return null;
-          }
-        }
-      }
-
-      const parent = path.dirname(currentDir);
-      if (parent === currentDir) {
-        break;
-      }
-      currentDir = parent;
-    }
-
-    this.workConfigCache.set(normalizedDir, null);
-    return null;
-  }
-
-  /**
-   * Find the path to buf.yaml in the directory hierarchy
-   * @param filePath Path to a file to start searching from
-   * @returns Path to buf.yaml or null if not found
-   */
   findBufConfigPath(filePath: string): string | null {
-    const dir = path.dirname(this.toFilePath(filePath));
-    let currentDir = path.normalize(dir);
-    const root = path.parse(currentDir).root;
-
-    while (currentDir !== root) {
-      for (const configName of ['buf.yaml', 'buf.yml']) {
-        const configPath = path.join(currentDir, configName);
-        if (fs.existsSync(configPath)) {
-          return configPath;
-        }
-      }
-
-      const parent = path.dirname(currentDir);
-      if (parent === currentDir) {
-        break;
-      }
-      currentDir = parent;
-    }
-
-    return null;
+    return this.findNearestConfig(filePath, ['buf.yaml', 'buf.yml'], this.configPaths);
   }
 
   private findBufWorkConfigPath(filePath: string): string | null {
-    const dir = path.dirname(this.toFilePath(filePath));
-    let currentDir = path.normalize(dir);
-    const root = path.parse(currentDir).root;
+    return this.findNearestConfig(filePath, ['buf.work.yaml', 'buf.work.yml'], this.workConfigPaths);
+  }
 
-    while (currentDir !== root) {
-      for (const configName of ['buf.work.yaml', 'buf.work.yml']) {
-        const configPath = path.join(currentDir, configName);
-        if (fs.existsSync(configPath)) {
-          return configPath;
-        }
-      }
-
-      const parent = path.dirname(currentDir);
-      if (parent === currentDir) {
+  /** Share ancestor lookups between files. Watcher events invalidate both hits and misses. */
+  private findNearestConfig(filePath: string, names: string[], cache: Map<string, string | null>): string | null {
+    let directory = path.normalize(path.dirname(this.toFilePath(filePath)));
+    const visited: string[] = [];
+    let found: string | null = null;
+    while (true) {
+      if (cache.has(directory)) {
+        found = cache.get(directory) ?? null;
         break;
       }
-      currentDir = parent;
+      visited.push(directory);
+      for (const name of names) {
+        const candidate = path.join(directory, name);
+        if (fs.existsSync(candidate)) {
+          found = candidate;
+          break;
+        }
+      }
+      const parent = path.dirname(directory);
+      if (found || parent === directory) {
+        break;
+      }
+      directory = parent;
     }
-
-    return null;
+    for (const dir of visited) {
+      cache.set(dir, found);
+    }
+    return found;
   }
 
   private parseBufYaml(content: string): BufConfig {
@@ -463,6 +386,8 @@ export class BufConfigProvider {
    * Clear cache (useful for testing or when files change)
    */
   clearCache(): void {
+    this.configPaths.clear();
+    this.workConfigPaths.clear();
     this.configCache.clear();
     this.workConfigCache.clear();
   }

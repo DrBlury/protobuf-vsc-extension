@@ -57,10 +57,11 @@ function registerOrganizeImportsCommand(_context: vscode.ExtensionContext, _clie
         return;
       }
 
-      // Find the organize imports action
-      const organizeAction = codeActions.find(
-        action => action.kind?.value === 'source.organizeImports' || action.title?.toLowerCase().includes('organize')
+      // Adding missing imports is a separate proposal with the same LSP kind.
+      const available = codeActions.filter(
+        action => !action.disabled && action.edit && action.kind?.value === CodeActionKind.SourceOrganizeImports
       );
+      const organizeAction = available.find(action => /^organize imports\b/i.test(action.title)) ?? available[0];
 
       if (organizeAction?.edit) {
         if (await vscode.workspace.applyEdit(organizeAction.edit)) {

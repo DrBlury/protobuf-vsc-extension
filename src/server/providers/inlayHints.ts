@@ -4,9 +4,18 @@
  */
 
 import type { InlayHint } from 'vscode-languageserver/node';
-import { InlayHintKind, Position } from 'vscode-languageserver/node';
+import { InlayHintKind, type Position } from 'vscode-languageserver/node';
+import { TextDocument } from 'vscode-languageserver-textdocument';
+import { sourceTokens } from './sourceTokens';
 
-import type { ProtoFile, FieldDefinition, MapFieldDefinition, EnumValue } from '../core/ast';
+import type {
+  ProtoFile,
+  FieldDefinition,
+  MessageDefinition,
+  GroupFieldDefinition,
+  EnumDefinition,
+  ExtendDefinition,
+} from '../core/ast';
 
 /**
  * Inlay hint settings
@@ -40,150 +49,93 @@ export class InlayHintsProvider {
    * Get inlay hints for a parsed proto file
    */
   getInlayHints(protoFile: ProtoFile, lines: string[]): InlayHint[] {
+    const settings = this.settings;
+    const pending: Array<{ after: Position; label: string }> = [];
+
+    function visitFields(fields: FieldDefinition[]): void {
+      if (!settings.showDefaults) {
+        return;
+      }
+      for (const field of fields) {
+        const option = field.options?.find(item => item.name === 'default');
+        if (option && field.nameRange) {
+          const label = formatValue(option.value, field.fieldType);
+          pending.push({ after: field.nameRange.end, label: ` // default: ${label}` });
+        }
+      }
+    }
+
+    function visitEnum(node: EnumDefinition): void {
+      if (!settings.showEnumValues) {
+        return;
+      }
+      for (const value of node.values) {
+        if (value.nameRange && (value.number > 1000 || value.number < 0)) {
+          const hex = Math.abs(value.number).toString(16).toUpperCase();
+          pending.push({ after: value.nameRange.end, label: ` // ${value.number < 0 ? '-' : ''}0x${hex}` });
+        }
+      }
+    }
+
+    function visitExtend(node: ExtendDefinition): void {
+      visitFields(node.fields);
+      node.groups.forEach(visitMessage);
+    }
+
+    function visitMessage(node: MessageDefinition | GroupFieldDefinition): void {
+      visitFields(node.fields);
+      for (const oneof of node.oneofs) {
+        visitFields(oneof.fields);
+      }
+      node.nestedMessages.forEach(visitMessage);
+      node.nestedEnums.forEach(visitEnum);
+      node.groups.forEach(visitMessage);
+      node.extends?.forEach(visitExtend);
+    }
+
+    protoFile.messages.forEach(visitMessage);
+    protoFile.enums.forEach(visitEnum);
+    protoFile.extends.forEach(visitExtend);
+    if (!pending.length) {
+      return [];
+    }
+
+    // The parsers differ on whether field ranges include options and the
+    // terminator. Match real semicolons in one pass, skipping quoted text,
+    // comments, and separators inside aggregate field options.
+    pending.sort((a, b) => a.after.line - b.after.line || a.after.character - b.after.character);
+    const text = lines.join('\n');
+    const document = TextDocument.create('', 'proto', 0, text);
     const hints: InlayHint[] = [];
-
-    // Process messages
-    for (const message of protoFile.messages) {
-      this.processMessage(message.fields, message.maps, hints, lines);
-      // Process nested messages recursively
-      this.processNestedMessages(message, hints, lines);
-    }
-
-    // Process enums
-    if (this.settings.showEnumValues) {
-      for (const enumDef of protoFile.enums) {
-        this.processEnum(enumDef.values, hints, lines);
-      }
-    }
-
-    // Process top-level extensions
-    for (const extend of protoFile.extends) {
-      if (extend.fields) {
-        this.processFields(extend.fields, hints, lines);
-      }
-    }
-
-    return hints;
-  }
-
-  private processNestedMessages(
-    message: {
-      messages?: (typeof message)[];
-      fields: FieldDefinition[];
-      maps?: MapFieldDefinition[];
-      enums?: { values: EnumValue[] }[];
-    },
-    hints: InlayHint[],
-    lines: string[]
-  ): void {
-    // Process nested messages
-    if (message.messages) {
-      for (const nested of message.messages) {
-        this.processMessage(nested.fields, nested.maps, hints, lines);
-        this.processNestedMessages(nested, hints, lines);
-      }
-    }
-
-    // Process nested enums
-    if (this.settings.showEnumValues && message.enums) {
-      for (const enumDef of message.enums) {
-        this.processEnum(enumDef.values, hints, lines);
-      }
-    }
-  }
-
-  private processMessage(
-    fields: FieldDefinition[],
-    maps: MapFieldDefinition[] | undefined,
-    hints: InlayHint[],
-    lines: string[]
-  ): void {
-    this.processFields(fields, hints, lines);
-    if (maps) {
-      this.processMaps(maps, hints, lines);
-    }
-  }
-
-  private processFields(fields: FieldDefinition[], hints: InlayHint[], lines: string[]): void {
-    if (!this.settings.showFieldNumbers && !this.settings.showDefaults) {
-      return;
-    }
-
-    for (const field of fields) {
-      // Skip if no valid range
-      if (!field.nameRange) {
-        continue;
-      }
-
-      const line = field.nameRange.start.line;
-      const lineText = lines[line] || '';
-
-      // Find the semicolon position for this field
-      const fieldEndMatch = lineText.indexOf(';', field.nameRange.end.character);
-      if (fieldEndMatch === -1) {
-        continue;
-      }
-
-      // Add field number hint (shown after the = N part, before options/semicolon)
-      // Only show if showFieldNumbers is enabled
-      // Note: Field numbers are already visible in the source, so we show additional info
-      if (this.settings.showDefaults && field.options) {
-        const defaultOpt = field.options.find(opt => opt.name === 'default');
-        if (defaultOpt) {
+    let next = 0;
+    let brackets = 0;
+    for (const token of sourceTokens(text)) {
+      if (token.text === '[') {
+        brackets++;
+      } else if (token.text === ']') {
+        brackets = Math.max(0, brackets - 1);
+      } else if (!brackets && (token.text === ';' || token.text === '}')) {
+        let candidate;
+        while (next < pending.length && document.offsetAt(pending[next]!.after) <= token.start) {
+          candidate = pending[next++];
+        }
+        if (candidate && token.text === ';') {
           hints.push({
-            position: Position.create(line, fieldEndMatch),
-            label: ` // default: ${formatValue(defaultOpt.value)}`,
+            position: document.positionAt(token.start),
+            label: candidate.label,
             kind: InlayHintKind.Parameter,
             paddingLeft: false,
           });
         }
       }
     }
-  }
-
-  private processMaps(_maps: MapFieldDefinition[], _hints: InlayHint[], _lines: string[]): void {
-    // Map fields don't have field numbers visible in the same way
-    // We could show the field number but it's already in the syntax
-    // Currently no specific hints for map fields
-    // Could add hints for key/value types in the future
-  }
-
-  private processEnum(values: EnumValue[], hints: InlayHint[], lines: string[]): void {
-    for (const value of values) {
-      if (!value.nameRange) {
-        continue;
-      }
-
-      const line = value.nameRange.start.line;
-      const lineText = lines[line] || '';
-
-      // Find the semicolon position
-      const endMatch = lineText.indexOf(';', value.nameRange.end.character);
-      if (endMatch === -1) {
-        continue;
-      }
-
-      // For enum values, show the numeric value after the name = N part
-      // This is already visible, but we can show hex for large values
-      if (value.number !== undefined && (value.number > 1000 || value.number < 0)) {
-        const hexValue =
-          value.number >= 0
-            ? `0x${value.number.toString(16).toUpperCase()}`
-            : `-0x${Math.abs(value.number).toString(16).toUpperCase()}`;
-        hints.push({
-          position: Position.create(line, endMatch),
-          label: ` // ${hexValue}`,
-          kind: InlayHintKind.Parameter,
-          paddingLeft: false,
-        });
-      }
-    }
+    return hints;
   }
 }
 
-function formatValue(value: unknown): string {
+function formatValue(value: unknown, type: string): string {
   if (typeof value === 'string') {
-    return `"${value}"`;
+    return type === 'string' || type === 'bytes' ? `"${value}"` : value;
   }
   if (typeof value === 'boolean') {
     return value ? 'true' : 'false';

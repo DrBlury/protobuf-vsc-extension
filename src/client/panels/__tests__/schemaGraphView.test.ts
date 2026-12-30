@@ -1,5 +1,7 @@
 import { runInNewContext } from 'node:vm';
 import { graphControls } from '../schemaGraphControls';
+import { graphCanvas } from '../schemaGraphCanvas';
+import { graphExport } from '../schemaGraphExport';
 import type { SchemaGraph, SchemaGraphEdge, SchemaGraphNode } from '../../../shared/schemaGraph';
 
 function symbol(id: string, kind: SchemaGraphNode['kind'] = 'message', file = '/src/types.proto'): SchemaGraphNode {
@@ -51,6 +53,113 @@ function controls(graph: Pick<SchemaGraph, 'nodes' | 'edges'>, query = '') {
 }
 
 describe('schema graph webview', () => {
+  it('distinguishes required fields in diagram labels and exports', () => {
+    const typeLabel = graphCanvas.slice(
+      graphCanvas.indexOf('function typeLabel('),
+      graphCanvas.indexOf('function sizeOf(')
+    );
+    expect(runInNewContext(typeLabel + "typeLabel({type:'Entry', required:true})")).toBe('Entry!');
+  });
+
+  it('allows filtering by an extension-only file and keeps field navigation indexed into the original declaration', () => {
+    const graph = {
+      nodes: [
+        {
+          ...symbol('Entry', 'message', '/src/base.proto'),
+          fields: [
+            { kind: 'field' as const, type: 'string', name: 'name' },
+            { kind: 'extend' as const, type: 'string', name: 'extra.tag', file: '/src/tags.proto' },
+            { kind: 'extend' as const, type: 'string', name: 'more.id', file: '/src/extra.proto' },
+          ],
+        },
+      ],
+      edges: [],
+    };
+    const { run, getElementById, postMessage } = controls(graph);
+    run("selectedFile='/src/tags.proto';populateFilters(graph)");
+    expect(getElementById('filter-file').value).toBe('/src/tags.proto');
+    expect(run('symbolsInFile(graph.nodes, selectedFile)[0].fields.map(f => f.name)')).toEqual(['extra.tag']);
+    expect(run("symbolsInFile(graph.nodes, '/src/base.proto')[0].fields.map(f => f.name)")).toEqual(['name']);
+    run("byId=new Map(symbolsInFile(graph.nodes, selectedFile).map(n=>[n.id,n]));navigate('Entry',0);");
+    expect(postMessage).toHaveBeenCalledWith({ type: 'navigate', id: 'Entry', field: 1 });
+    expect(graph.nodes[0]?.fields).toHaveLength(3);
+  });
+  it('distinguishes overlapping names in cards and paths and retains the selected file across graph ID changes', () => {
+    const { run } = controls({
+      nodes: [
+        { ...symbol('pkg.Entry', 'message', '/root/one/src/types.proto'), label: 'Entry', fullName: 'pkg.Entry' },
+        { ...symbol('pkg.Entry@1', 'message', '/root/two/src/types.proto'), label: 'Entry', fullName: 'pkg.Entry' },
+        { ...symbol('alt.Entry'), label: 'Entry' },
+        symbol('Parent'),
+      ],
+      edges: [],
+    });
+    run('identifySymbols(visible)');
+    expect(run('visible.map(symbolLabel)')).toEqual([
+      'pkg.Entry · one/src/types.proto',
+      'pkg.Entry · two/src/types.proto',
+      'alt.Entry',
+      'Parent',
+    ]);
+    expect(run('visible.map(ownerLabel)')).toEqual([
+      'one/src/types.proto · pkg',
+      'two/src/types.proto · pkg',
+      'alt',
+      '',
+    ]);
+    run(`
+      inspected = pathSource = 'pkg.Entry';
+      focused = pathTarget = 'pkg.Entry@1';
+      reconcileSelection([{ ...visible[1], id: 'pkg.Entry' }]);
+    `);
+    expect(run('[inspected, pathSource, focused, pathTarget, inspector.hidden]')).toEqual([
+      '',
+      '',
+      'pkg.Entry',
+      'pkg.Entry',
+      true,
+    ]);
+  });
+
+  it('drops a pending PNG when its layout changes and leaves export disabled until the new scene is ready', async () => {
+    const postMessage = jest.fn();
+    const drawImage = jest.fn();
+    const button = { disabled: false };
+    const context = {
+      vscode: { postMessage },
+      $: (id: string) => (id === 'export' ? button : { disabled: false }),
+      renderVersion: 1,
+      bounds: { width: 120, height: 80 },
+      setStatus: jest.fn(),
+      Image: class {
+        decode() {
+          return Promise.resolve();
+        }
+      },
+      document: {
+        createElement: () => ({ getContext: () => ({ drawImage }), toDataURL: () => 'data:image/png;base64,abc' }),
+      },
+    };
+    const pending = runInNewContext(
+      graphExport +
+        `
+      standaloneGraph = () => ({...bounds, data: '<svg/>'});
+      exportGraph('png');
+    `,
+      context
+    );
+    expect(button.disabled).toBe(true);
+    context.renderVersion++;
+    await pending;
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(true);
+    button.disabled = false;
+    await runInNewContext("exportGraph('png')", context);
+    expect(postMessage).toHaveBeenCalledWith({ type: 'export', format: 'png', data: 'abc' });
+    expect(drawImage).toHaveBeenCalledTimes(1);
+    expect(button.disabled).toBe(false);
+  });
+
   it('finds shortest paths through cycles and respects the direction of references', () => {
     const { run } = controls({
       nodes: ['A', 'B', 'C', 'D', 'E'].map(id => symbol(id)),
@@ -59,6 +168,19 @@ describe('schema graph webview', () => {
     expect(run("findPath('A','E',graph.edges)")).toEqual(['A', 'D', 'E']);
     expect(run("findPath('E','A',graph.edges)")).toEqual([]);
     expect(run("findPath('A','A',graph.edges)")).toEqual(['A']);
+  });
+
+  it('highlights only one typed link per trace step when fields and nesting share endpoints', () => {
+    const { run } = controls({
+      nodes: [symbol('Outer'), symbol('Inner')],
+      edges: [
+        edge('Outer', 'Inner', 'nested'),
+        edge('Outer', 'Inner', 'field'),
+        { ...edge('Outer', 'Inner', 'field'), label: 'other' },
+      ],
+    });
+    expect(run("findPath('Outer','Inner',graph.edges,routeEdges)")).toEqual(['Outer', 'Inner']);
+    expect(run('Array.from(routeEdges)')).toEqual([edge('Outer', 'Inner', 'field')]);
   });
 
   it('counts RPC dependencies while excluding services, nesting and self-links from the inbound test', () => {

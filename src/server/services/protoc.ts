@@ -10,6 +10,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import { parsePathMapping, splitProtoPathOptions } from '../utils/protoPaths';
+import { expandWorkspaceVariables } from '../../shared/workspaceFileDiscovery';
 
 /**
  * Maximum command line length to stay safely below OS limits.
@@ -122,6 +123,17 @@ function quoteOptionIfNeeded(option: string): string {
   return quotePathIfNeeded(option);
 }
 
+/** A wrapper may have exited while descendants still hold its output pipes open. */
+function terminateProcess(proc: ReturnType<typeof spawn>): void {
+  try {
+    proc.kill('SIGKILL');
+  } catch {
+    // The executable may already be gone.
+  }
+  proc.stdout?.destroy?.();
+  proc.stderr?.destroy?.();
+}
+
 /** Quote the executable and response-file argument only when using a shell. */
 function quoteShellArgument(value: string): string {
   if (IS_WINDOWS) {
@@ -217,40 +229,8 @@ export class ProtocCompiler {
     this.workspaceRoot = root;
   }
 
-  /**
-   * Check if protoc is available.
-   * Auto-detects script-based protoc (by extension or shebang) and uses shell execution for them.
-   */
   async isAvailable(): Promise<boolean> {
-    return new Promise(resolve => {
-      // Check if this protoc is a script that needs shell execution
-      const useShell = IS_WINDOWS && needsShellExecution(this.settings.path);
-
-      const proc = spawn(this.settings.path, ['--version'], { shell: useShell });
-
-      let retrying = false;
-      proc.on('close', (code: number | null) => {
-        if (retrying) {
-          return;
-        }
-        resolve(code === 0);
-      });
-
-      proc.on('error', () => {
-        // If we didn't use shell and path is a simple command name,
-        // fallback to shell (needed for some PATH configurations)
-        // Don't use shell fallback for full paths as they may contain spaces
-        const isSimpleCommand = !this.settings.path.includes(path.sep) && !this.settings.path.includes('/');
-        if (!useShell && isSimpleCommand) {
-          retrying = true;
-          const procWithShell = spawn(this.settings.path, ['--version'], { shell: true });
-          procWithShell.on('close', (code: number | null) => resolve(code === 0));
-          procWithShell.on('error', () => resolve(false));
-        } else {
-          resolve(false);
-        }
-      });
-    });
+    return (await this.fetchVersion(this.resolveCommand(this.settings.path))) !== null;
   }
 
   /**
@@ -259,21 +239,22 @@ export class ProtocCompiler {
    * @param forceRefresh - If true, bypasses the cache and fetches fresh version
    */
   async getVersion(forceRefresh = false): Promise<string | null> {
+    const command = this.resolveCommand(this.settings.path);
     // Check cache first (unless force refresh)
     if (!forceRefresh && this.versionCache) {
       const cacheAge = Date.now() - this.versionCache.timestamp;
-      if (cacheAge < ProtocCompiler.VERSION_CACHE_TTL && this.versionCache.path === this.settings.path) {
+      if (cacheAge < ProtocCompiler.VERSION_CACHE_TTL && this.versionCache.path === command) {
         return this.versionCache.version;
       }
     }
 
-    const version = await this.fetchVersion();
+    const version = await this.fetchVersion(command);
 
     // Update cache
     this.versionCache = {
       version,
       timestamp: Date.now(),
-      path: this.settings.path,
+      path: command,
     };
 
     return version;
@@ -283,51 +264,47 @@ export class ProtocCompiler {
    * Fetch protoc version from the executable (no caching).
    * Auto-detects script-based protoc and uses shell execution for them.
    */
-  private async fetchVersion(): Promise<string | null> {
+  private async fetchVersion(
+    command: string,
+    useShell = IS_WINDOWS && needsShellExecution(command)
+  ): Promise<string | null> {
     return new Promise(resolve => {
-      // Check if this protoc is a script that needs shell execution
-      const useShell = IS_WINDOWS && needsShellExecution(this.settings.path);
-
-      const proc = spawn(this.settings.path, ['--version'], { shell: useShell });
-
+      const proc = spawn(command, ['--version'], { shell: useShell });
       let output = '';
-      proc.stdout?.on('data', (data: Buffer) => {
-        output += data.toString('utf8');
-      });
-
-      let retrying = false;
-      proc.on('close', (code: number | null) => {
-        if (retrying) {
-          return;
-        }
-        if (code === 0) {
-          const match = output.match(/libprotoc\s+([\d.]+)/);
-          resolve(match ? match[1]! : output.trim());
-        } else {
+      let finished = false;
+      const timer = setTimeout(
+        () => {
+          finished = true;
           resolve(null);
+          terminateProcess(proc);
+        },
+        Math.min(this.settings.timeout ?? DEFAULT_TIMEOUT_MS, 5000)
+      );
+
+      proc.stdout?.on('data', (data: Buffer) => {
+        if (output.length < 8192) {
+          output += data.toString('utf8', 0, 8192 - output.length);
+        }
+      });
+      proc.stderr?.resume?.();
+      proc.on('close', (code: number | null) => {
+        clearTimeout(timer);
+        if (!finished) {
+          finished = true;
+          const match = output.match(/libprotoc\s+([\d.]+)/);
+          resolve(code === 0 ? (match?.[1] ?? output.trim()) : null);
         }
       });
 
       proc.on('error', () => {
-        // If we didn't use shell and path is a simple command name, fallback with shell
-        // Don't use shell fallback for full paths as they may contain spaces
-        const isSimpleCommand = !this.settings.path.includes(path.sep) && !this.settings.path.includes('/');
-        if (!useShell && isSimpleCommand) {
-          retrying = true;
-          const procWithShell = spawn(this.settings.path, ['--version'], { shell: true });
-          let shellOutput = '';
-          procWithShell.stdout?.on('data', (data: Buffer) => {
-            shellOutput += data.toString('utf8');
-          });
-          procWithShell.on('close', (code: number | null) => {
-            if (code === 0) {
-              const match = shellOutput.match(/libprotoc\s+([\d.]+)/);
-              resolve(match ? match[1]! : shellOutput.trim());
-            } else {
-              resolve(null);
-            }
-          });
-          procWithShell.on('error', () => resolve(null));
+        clearTimeout(timer);
+        if (finished) {
+          return;
+        }
+        finished = true;
+        // An unsuccessful first launch may still emit close after the retry starts.
+        if (!useShell && /^[\w.+-]+$/.test(command)) {
+          resolve(this.fetchVersion(command, true));
         } else {
           resolve(null);
         }
@@ -338,7 +315,6 @@ export class ProtocCompiler {
   /**
    * Compile a single proto file.
    * @param filePath - Absolute or relative path to the .proto file
-   * @throws Error if filePath is empty or not a .proto file
    */
   async compileFile(filePath: string): Promise<CompilationResult> {
     // Input validation
@@ -376,32 +352,37 @@ export class ProtocCompiler {
       };
     }
 
-    const args = this.buildArgs(filePath);
-
-    // Check if any output directive is configured (e.g., --go_out=, --java_out=, etc.)
-    // If not, add a dummy output to allow syntax validation without code generation
-    const hasOutputDirective = args.some(arg => /_out=/.test(arg) || /--descriptor_set_out=/.test(arg));
-    if (!hasOutputDirective) {
-      // Add a dummy output to trigger validation (cross-platform)
-      if (IS_WINDOWS) {
-        args.push('--descriptor_set_out=NUL');
-      } else {
-        args.push('--descriptor_set_out=/dev/null');
-      }
-    }
-
-    return this.runProtoc(args, path.dirname(filePath));
+    const resolved = path.resolve(this.workspaceRoot, filePath);
+    return this.compile(this.buildArgs(resolved), path.dirname(resolved));
   }
 
-  /**
-   * Compile all proto files in the workspace.
-   * Handles large numbers of files by using a response file (@argfile)
-   * when the command line would exceed OS limits.
-   */
+  /** Compile all files in the configured directory, relative to the workspace. */
   async compileAll(): Promise<CompilationResult> {
-    const searchPath = this.settings.compileAllPath || this.workspaceRoot;
-    const protoFiles = this.findProtoFiles(searchPath);
-
+    const requestedRoot = this.settings.compileAllPath?.trim() || '';
+    const configuredRoot = this.expandVariables(requestedRoot).trim();
+    if (!configuredRoot && (!this.workspaceRoot || requestedRoot)) {
+      return {
+        success: false,
+        stdout: '',
+        stderr: requestedRoot
+          ? 'Unable to resolve the configured compile directory.'
+          : 'No workspace or compile directory configured',
+        errors: [],
+        fileCount: 0,
+      };
+    }
+    const searchPath = path.resolve(this.workspaceRoot, configuredRoot);
+    const scanErrors: string[] = [];
+    const protoFiles = this.findProtoFiles(searchPath, searchPath, scanErrors);
+    if (scanErrors.length) {
+      return {
+        success: false,
+        stdout: '',
+        stderr: scanErrors.join('\n'),
+        errors: [],
+        fileCount: 0,
+      };
+    }
     if (protoFiles.length === 0) {
       return {
         success: true,
@@ -412,135 +393,62 @@ export class ProtocCompiler {
       };
     }
 
-    // Build args with proper proto_path handling for multiple files
-    const args = this.buildArgsForMultipleFiles(protoFiles, searchPath);
-
-    // Check if any output directive is configured (e.g., --go_out=, --java_out=, etc.)
-    // If not, add a dummy output to allow syntax validation without code generation
-    const hasOutputDirective = args.some(arg => /_out=/.test(arg) || /--descriptor_set_out=/.test(arg));
-    if (!hasOutputDirective) {
-      // Add a dummy output to trigger validation (cross-platform)
-      if (IS_WINDOWS) {
-        args.push('--descriptor_set_out=NUL');
-      } else {
-        args.push('--descriptor_set_out=/dev/null');
-      }
-    }
-
-    // Check if command line would be too long
-    const commandLength = this.estimateCommandLength(args);
-
-    let result: CompilationResult;
-    if (commandLength > MAX_COMMAND_LINE_LENGTH) {
-      // Use a response file to avoid command line length limits
-      result = await this.runProtocWithResponseFile(args, searchPath);
-    } else {
-      result = await this.runProtoc(args, searchPath);
-    }
-
-    // Add file count to the result
+    const args = this.buildCompilerArgs(protoFiles, searchPath);
+    const result = await this.compile(args, searchPath);
     result.fileCount = protoFiles.length;
     return result;
   }
 
-  /**
-   * Build arguments for compiling multiple files.
-   * Ensures proper --proto_path coverage for all files.
-   */
-  private buildArgsForMultipleFiles(files: string[], basePath: string): string[] {
-    const args: string[] = [];
-    const normalizedBasePath = this.normalizePath(basePath);
-
-    // Parse user-configured proto paths from options first
-    const { protoPaths: userProtoPaths, otherOptions } = this.parseProtoPaths(this.settings.options);
-
-    // Add user-configured proto paths first (for import resolution)
-    for (const protoPath of userProtoPaths) {
-      args.push(formatProtoPathArg(protoPath));
+  private compile(args: string[], cwd: string): Promise<CompilationResult> {
+    // protoc accepts both joined and split flags, including -o as shorthand
+    // for --descriptor_set_out. Supplying a second descriptor target is an error.
+    if (!args.some(arg => /^(?:--[\w-]+_out(?:=|$)|-o)/.test(arg))) {
+      args.push(IS_WINDOWS ? '--descriptor_set_out=NUL' : '--descriptor_set_out=/dev/null');
     }
+    return this.estimateCommandLength(args) > MAX_COMMAND_LINE_LENGTH
+      ? this.runProtocWithResponseFile(args, cwd)
+      : this.runProtoc(args, cwd);
+  }
 
-    // Add the base path as a proto_path if not already covered by user paths
-    let basePathCovered = false;
-    for (const userPath of userProtoPaths) {
-      if (normalizedBasePath === userPath || this.isPathUnder(normalizedBasePath, userPath)) {
-        basePathCovered = true;
-        break;
+  private buildArgs(...files: string[]): string[] {
+    return this.buildCompilerArgs(files);
+  }
+
+  /** Preserve protoc's search order and name each input as it appears in imports. */
+  private buildCompilerArgs(files: string[], basePath?: string, validationOnly = false): string[] {
+    const { protoPaths, otherOptions } = this.parseProtoPaths(this.settings.options);
+    const includes = Array.from(protoPaths, value => parsePathMapping(value) ?? { virtual: '', actual: value });
+    const coveringPath = (file: string) => includes.find(({ actual }) => this.isPathUnder(file, actual));
+
+    const addDirectory = (dir: string) => {
+      if (!protoPaths.has(dir)) {
+        protoPaths.add(dir);
+        includes.push({ virtual: '', actual: dir });
       }
-    }
-    if (!basePathCovered && normalizedBasePath) {
-      args.push(formatProtoPathArg(normalizedBasePath));
+    };
+    if (basePath && !includes.some(({ actual }) => actual === basePath) && !coveringPath(basePath)) {
+      addDirectory(basePath);
     }
 
-    // Collect unique directories from files outside base path
-    const uniqueDirs = new Set<string>();
-    for (const file of files) {
-      const resolvedFile = this.normalizePath(path.resolve(file));
-      const fileDir = path.dirname(resolvedFile);
-
-      // Check if covered by user paths or base path
-      let covered = basePathCovered ? false : this.isPathUnder(resolvedFile, normalizedBasePath);
-      if (!covered) {
-        for (const userPath of userProtoPaths) {
-          if (this.isPathUnder(resolvedFile, userPath)) {
-            covered = true;
-            break;
-          }
-        }
+    const inputs = files.map(file => {
+      const resolved = this.normalizePath(path.resolve(this.workspaceRoot, file));
+      const include = coveringPath(resolved);
+      if (!include) {
+        addDirectory(path.dirname(resolved));
       }
-      if (!covered && !basePathCovered) {
-        covered = this.isPathUnder(resolvedFile, normalizedBasePath);
+      if (this.settings.useAbsolutePath) {
+        return quotePathIfNeeded(resolved);
       }
-
-      if (!covered) {
-        const normalizedDir = this.normalizePath(fileDir);
-        if (normalizedDir) {
-          uniqueDirs.add(normalizedDir);
-        }
-      }
+      const relative = include ? path.relative(include.actual, resolved) : path.basename(resolved);
+      const virtual = path.posix.join(include?.virtual ?? '', relative.split(path.sep).join('/'));
+      // A leading dash or @ is interpreted as a flag or response file by protoc.
+      return quotePathIfNeeded(/^[-@]/.test(virtual) ? resolved : virtual);
+    });
+    const args = Array.from(protoPaths, formatProtoPathArg);
+    if (!validationOnly) {
+      args.push(...otherOptions.map(quoteOptionIfNeeded));
     }
-
-    // Add additional proto_paths for directories outside coverage
-    for (const dir of uniqueDirs) {
-      args.push(formatProtoPathArg(dir));
-    }
-
-    // Add other configured options (output dirs, plugins, etc.)
-    for (const option of otherOptions) {
-      args.push(quoteOptionIfNeeded(option));
-    }
-
-    // Collect all proto paths for relative path calculation
-    const allProtoPaths = [...userProtoPaths];
-    if (!basePathCovered && normalizedBasePath) {
-      allProtoPaths.push(normalizedBasePath);
-    }
-    allProtoPaths.push(...uniqueDirs);
-
-    // Add the files - use paths relative to covering proto_path
-    for (const file of files) {
-      const resolvedFile = this.normalizePath(path.resolve(file));
-
-      // Find which proto_path covers this file
-      let relativePath: string | null = null;
-      for (const protoPath of allProtoPaths) {
-        if (this.isPathUnder(resolvedFile, protoPath)) {
-          relativePath = path.relative(protoPath, resolvedFile);
-          break;
-        }
-      }
-
-      if (relativePath !== null) {
-        // Use forward slashes for protoc compatibility and quote if needed
-        const forwardSlashPath = relativePath.split(path.sep).join('/');
-        args.push(quotePathIfNeeded(forwardSlashPath));
-      } else if (this.settings.useAbsolutePath) {
-        args.push(quotePathIfNeeded(resolvedFile));
-      } else {
-        args.push(quotePathIfNeeded(file));
-      }
-    }
-
-    return args;
+    return args.concat(inputs);
   }
 
   /**
@@ -610,131 +518,8 @@ export class ProtocCompiler {
    * Validate a proto file without generating output
    */
   async validate(filePath: string): Promise<CompilationResult> {
-    const resolvedFile = this.normalizePath(path.resolve(filePath));
-    const fileDir = path.dirname(resolvedFile);
-
-    const args: string[] = [];
-
-    // Parse user proto paths
-    const { protoPaths: userProtoPaths, otherOptions: _ } = this.parseProtoPaths(this.settings.options);
-
-    // Add user-configured proto paths first
-    for (const protoPath of userProtoPaths) {
-      args.push(formatProtoPathArg(protoPath));
-    }
-
-    // Check if file is covered by user proto paths
-    let covered = false;
-    let coveringPath = '';
-    for (const protoPath of userProtoPaths) {
-      if (this.isPathUnder(resolvedFile, protoPath)) {
-        covered = true;
-        coveringPath = protoPath;
-        break;
-      }
-    }
-
-    // Add file's directory as proto_path if not covered
-    if (!covered) {
-      const normalizedDir = this.normalizePath(fileDir);
-      if (normalizedDir) {
-        args.push(formatProtoPathArg(normalizedDir));
-        coveringPath = normalizedDir;
-      }
-    }
-
-    // Add the file with relative path from covering proto_path
-    if (coveringPath) {
-      const relativePath = path.relative(coveringPath, resolvedFile);
-      const forwardSlashPath = relativePath.split(path.sep).join('/');
-      args.push(quotePathIfNeeded(forwardSlashPath));
-    } else {
-      args.push(quotePathIfNeeded(filePath));
-    }
-
-    // Add a dummy output to trigger validation (cross-platform)
-    if (IS_WINDOWS) {
-      args.push('--descriptor_set_out=NUL');
-    } else {
-      args.push('--descriptor_set_out=/dev/null');
-    }
-
-    return this.runProtoc(args, fileDir);
-  }
-
-  private buildArgs(...files: string[]): string[] {
-    const args: string[] = [];
-
-    // Parse proto_paths from user-configured options
-    const { protoPaths: userProtoPaths, otherOptions } = this.parseProtoPaths(this.settings.options);
-
-    // Add user-configured proto paths first (for import resolution)
-    for (const protoPath of userProtoPaths) {
-      args.push(formatProtoPathArg(protoPath));
-    }
-
-    // Check if files are covered by user proto paths
-    // A proto_path covers a file if the file is under that path
-    const fileProtoPaths = new Set<string>();
-    for (const file of files) {
-      const resolvedFile = this.normalizePath(path.resolve(file));
-      const fileDir = path.dirname(resolvedFile);
-
-      // Check if any user proto path covers this file
-      let coveredByUserPath = false;
-      for (const protoPath of userProtoPaths) {
-        if (this.isPathUnder(resolvedFile, protoPath)) {
-          coveredByUserPath = true;
-          break;
-        }
-      }
-
-      // If not covered by user paths, add the file's directory as a proto_path
-      if (!coveredByUserPath) {
-        const normalizedDir = this.normalizePath(fileDir);
-        if (normalizedDir) {
-          fileProtoPaths.add(normalizedDir);
-        }
-      }
-    }
-
-    for (const protoPath of fileProtoPaths) {
-      args.push(formatProtoPathArg(protoPath));
-    }
-
-    // Add other configured options (output dirs, plugins, etc.)
-    for (const option of otherOptions) {
-      args.push(quoteOptionIfNeeded(option));
-    }
-
-    // Combine all proto paths for file path resolution
-    const allProtoPaths = [...userProtoPaths, ...fileProtoPaths];
-
-    // Add the files - use path relative to covering proto_path
-    for (const file of files) {
-      const resolvedFile = this.normalizePath(path.resolve(file));
-
-      // Find which proto_path covers this file and compute relative path
-      let relativePath: string | null = null;
-      for (const protoPath of allProtoPaths) {
-        if (this.isPathUnder(resolvedFile, protoPath)) {
-          relativePath = path.relative(protoPath, resolvedFile);
-          break;
-        }
-      }
-
-      if (relativePath !== null) {
-        // Use forward slashes for protoc compatibility and quote if needed
-        const forwardSlashPath = relativePath.split(path.sep).join('/');
-        args.push(quotePathIfNeeded(forwardSlashPath));
-      } else if (this.settings.useAbsolutePath) {
-        args.push(quotePathIfNeeded(resolvedFile));
-      } else {
-        args.push(quotePathIfNeeded(file));
-      }
-    }
-
-    return args;
+    const resolved = path.resolve(this.workspaceRoot, filePath);
+    return this.compile(this.buildCompilerArgs([resolved], undefined, true), path.dirname(resolved));
   }
 
   /**
@@ -754,7 +539,7 @@ export class ProtocCompiler {
     const relative = path.relative(normalizedDir, normalizedFile);
 
     // If relative path starts with '..', the file is not under the directory
-    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+    return relative !== '' && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
   }
 
   /**
@@ -787,12 +572,7 @@ export class ProtocCompiler {
   }
 
   private expandVariables(value: string): string {
-    return value
-      .replace(/\$\{workspaceRoot\}/g, this.workspaceRoot)
-      .replace(/\$\{workspaceFolder\}/g, this.workspaceRoot)
-      .replace(/\$\{workspaceFolderBasename\}/g, path.basename(this.workspaceRoot))
-      .replace(/\$\{env[.:](\w+)\}/g, (_: string, name: string) => process.env[name] || '')
-      .replace(/\$\{config\.(\w+)\}/g, () => ''); // Config variables would need VS Code context
+    return expandWorkspaceVariables(value, this.workspaceRoot).replace(/\$\{config\.(\w+)\}/g, '');
   }
 
   private async runProtoc(args: string[], cwd: string, useShell = false): Promise<CompilationResult> {
@@ -801,7 +581,7 @@ export class ProtocCompiler {
 
     // Executable shebang scripts run directly on POSIX. Windows batch files require cmd.exe.
     if (!useShell && IS_WINDOWS && /\.(cmd|bat)$/i.test(this.settings.path)) {
-      return this.runProtocWithResponseFile(args, cwd, true);
+      return this.runProtocWithShell(args, cwd);
     }
 
     return new Promise(resolve => {
@@ -825,24 +605,21 @@ export class ProtocCompiler {
       let stdoutTruncated = false;
       let stderrTruncated = false;
       let timedOut = false;
-      let retrying = false;
+      let settled = false;
 
       // Set up timeout
       let forceKillTimeout: NodeJS.Timeout | undefined;
       const timeoutId = setTimeout(() => {
         timedOut = true;
+        // Bound the caller's wait even if Node never receives a close event.
+        forceKillTimeout = setTimeout(() => {
+          terminateProcess(proc);
+          finish(null);
+        }, 1000);
         try {
           proc.kill('SIGTERM');
-          // Give it a moment, then force kill if needed
-          forceKillTimeout = setTimeout(() => {
-            try {
-              proc.kill('SIGKILL');
-            } catch {
-              // Process may have already exited
-            }
-          }, 1000);
         } catch {
-          // Process may have already exited
+          finish(null);
         }
       }, timeout);
 
@@ -874,11 +651,12 @@ export class ProtocCompiler {
         this.activeProcesses.delete(proc);
       };
 
-      proc.on('close', (code: number | null) => {
-        cleanup();
-        if (retrying) {
+      const finish = (code: number | null) => {
+        if (settled) {
           return;
         }
+        settled = true;
+        cleanup();
         const executionTime = Date.now() - startTime;
 
         if (timedOut) {
@@ -921,15 +699,19 @@ export class ProtocCompiler {
           errors,
           executionTime,
         });
-      });
+      };
+      proc.on('close', finish);
 
       proc.on('error', (err: Error) => {
+        if (settled || timedOut) {
+          return;
+        }
+        settled = true;
         cleanup();
 
         // If spawn fails without shell, try with shell as fallback
         // This handles cases where the command is a shell alias or script
         if (!options.shell) {
-          retrying = true;
           resolve(this.runProtocWithShell(args, cwd));
           return;
         }
@@ -953,18 +735,11 @@ export class ProtocCompiler {
     });
   }
 
-  /**
-   * Resolve the command to an executable path.
-   * On Windows, this helps find .exe files when given just the command name.
-   */
+  /** Resolve paths from the workspace for both probes and compilation, leaving bare commands for PATH lookup. */
   private resolveCommand(command: string): string {
-    // If it's already an absolute path or contains path separators, use as-is
-    if (path.isAbsolute(command) || command.includes(path.sep) || command.includes('/')) {
-      return command;
+    if (this.workspaceRoot && !path.isAbsolute(command) && (command.includes(path.sep) || command.includes('/'))) {
+      return path.resolve(this.workspaceRoot, command);
     }
-
-    // For simple command names like 'protoc', return as-is
-    // spawn will search PATH when shell: false
     return command;
   }
 
@@ -974,6 +749,10 @@ export class ProtocCompiler {
    */
   private async runProtocWithShell(args: string[], cwd: string): Promise<CompilationResult> {
     // Always use response file when falling back to shell to avoid length limits
+    if (args.length === 1 && args[0]?.startsWith('@')) {
+      // protoc only expands response files at the outermost argv level.
+      return this.runProtoc(args, cwd, true);
+    }
     return this.runProtocWithResponseFile(args, cwd, true);
   }
 
@@ -1009,13 +788,25 @@ export class ProtocCompiler {
 
   private parseErrors(stderr: string): ProtocError[] {
     const errors: ProtocError[] = [];
-    const lines = stderr.split('\n');
+    const lines = stderr.split(/\r?\n/);
 
     // Protoc error format: file:line:column: message
     // Or sometimes: file:line: message
     const errorRegex = /^(.+?):(\d+)(?::(\d+))?:\s*(.+)$/;
 
+    const msvsRegex = /^(.+?)\((\d+)\)\s*:\s*(error|warning) in column=(\d+):\s*(.+)$/i;
     for (const line of lines) {
+      const msvs = line.match(msvsRegex);
+      if (msvs) {
+        errors.push({
+          file: msvs[1]!.trim(),
+          line: Number(msvs[2]),
+          column: Number(msvs[4]),
+          message: msvs[5]!.trim(),
+          severity: msvs[3]!.toLowerCase() === 'warning' ? 'warning' : 'error',
+        });
+        continue;
+      }
       const match = line.match(errorRegex);
       if (match) {
         const [, file, lineStr, colStr, message] = match;
@@ -1024,7 +815,7 @@ export class ProtocCompiler {
           line: parseInt(lineStr!, 10),
           column: colStr ? parseInt(colStr, 10) : 1,
           message: message!.trim(),
-          severity: message!.toLowerCase().includes('warning') ? 'warning' : 'error',
+          severity: /^warning\s*:/i.test(message!) ? 'warning' : 'error',
         });
       }
     }
@@ -1046,7 +837,7 @@ export class ProtocCompiler {
     return errors;
   }
 
-  private findProtoFiles(dir: string, basePath?: string): string[] {
+  private findProtoFiles(dir: string, basePath?: string, scanErrors?: string[]): string[] {
     const files: string[] = [];
     const rootPath = basePath || dir;
 
@@ -1065,7 +856,7 @@ export class ProtocCompiler {
           if (this.isExcluded(fullPath, entry.name, rootPath)) {
             continue;
           }
-          files.push(...this.findProtoFiles(fullPath, rootPath));
+          files.push(...this.findProtoFiles(fullPath, rootPath, scanErrors));
         } else if (entry.isFile() && entry.name.endsWith('.proto')) {
           // Check if file matches any exclude pattern
           if (!this.isExcluded(fullPath, entry.name, rootPath)) {
@@ -1073,8 +864,8 @@ export class ProtocCompiler {
           }
         }
       }
-    } catch {
-      // Ignore permission errors
+    } catch (error) {
+      scanErrors?.push('Could not read proto directory ' + dir + ': ' + String(error));
     }
 
     return files;
@@ -1108,7 +899,7 @@ export class ProtocCompiler {
 
       // Check if pattern is a multi-segment path (e.g., 'nanopb/tests')
       // This should match if the relativePath starts with or contains this path prefix
-      if (pattern.includes('/') && !pattern.includes('*')) {
+      if (/[\\/]/.test(pattern) && !/[*?]/.test(pattern)) {
         // Normalize pattern separators
         const normalizedPattern = pattern.split(/[/\\]/).join('/');
         // Check if path starts with or contains the pattern as a path prefix
@@ -1116,7 +907,7 @@ export class ProtocCompiler {
           relativePath.startsWith(normalizedPattern + '/') ||
           relativePath === normalizedPattern ||
           relativePath.includes('/' + normalizedPattern + '/') ||
-          relativePath.includes('/' + normalizedPattern)
+          relativePath.endsWith('/' + normalizedPattern)
         ) {
           return true;
         }
@@ -1136,13 +927,19 @@ export class ProtocCompiler {
    * Supports: * (any chars except /), ** (any chars including /), ? (single char)
    */
   private matchGlobPattern(path: string, pattern: string): boolean {
-    // Convert glob pattern to regex
-    let regexPattern = pattern
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&') // Escape special regex chars (except * and ?)
-      .replace(/\*\*/g, '{{GLOBSTAR}}') // Temporarily replace **
-      .replace(/\*/g, '[^/]*') // * matches anything except /
-      .replace(/\?/g, '.') // ? matches single char
-      .replace(/\{\{GLOBSTAR\}\}/g, '.*'); // ** matches anything including /
+    // A **/ segment can consume zero directories, including at the root.
+    const regexPattern = pattern
+      .replace(/\\/g, '/')
+      .replace(/[.+^{}$()|[\]\\]/g, '\\$&')
+      .replace(/\*\*\/|\*\*|\*|\?/g, token => {
+        if (token === '**/') {
+          return '(?:.*/)?';
+        }
+        if (token === '**') {
+          return '.*';
+        }
+        return token === '*' ? '[^/]*' : '[^/]';
+      });
 
     try {
       const regex = new RegExp(`^${regexPattern}$`, 'i');

@@ -32,7 +32,41 @@ function toPosixPath(value: string): string {
   return value.split(path.sep).join('/').replace(/\\/g, '/');
 }
 
-function isInsideRoot(rootDir: string, candidate: string): boolean {
+/** Expand a setting in the owning workspace, equally for watchers and discovery. */
+export function expandWorkspaceVariables(value: string, folder: string): string {
+  // Substitute only tokens from the original setting. Replacement text may
+  // itself contain dollar signs or variable-like directory names.
+  let missing = false;
+  const expanded = value.replace(
+    /\$\{(workspaceFolder|workspaceRoot|workspaceFolderBasename|env[:.]([^}]+))\}/g,
+    (_token, key: string, env: string | undefined) => {
+      const replacement = env ? process.env[env] : key === 'workspaceFolderBasename' ? path.basename(folder) : folder;
+      if (!replacement) {
+        missing = true;
+      }
+      return replacement ?? '';
+    }
+  );
+  // A missing root in a path like a workspace variable followed by a slash
+  // must never turn a workspace scan into a scan of the filesystem root.
+  return missing ? '' : expanded;
+}
+
+export function workspaceSourceRoot(
+  folder: string,
+  sourceDirectory: string,
+  onOutside?: (candidate: string) => void
+): string {
+  const root = path.resolve(folder);
+  const candidate = path.resolve(root, expandWorkspaceVariables(sourceDirectory.trim(), root));
+  if (!isInsideRoot(root, candidate)) {
+    onOutside?.(candidate);
+    return root;
+  }
+  return candidate;
+}
+
+export function isInsideRoot(rootDir: string, candidate: string): boolean {
   const relative = path.relative(rootDir, candidate);
   return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
 }

@@ -8,6 +8,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { probeToolVersion } from './toolVersion';
 import { fileExists } from '../utils/fsUtils';
+import { isInsideRoot } from '../../shared/workspaceFileDiscovery';
 export { needsShellExecution } from './toolVersion';
 
 export interface DetectedTool {
@@ -74,6 +75,8 @@ export class AutoDetector {
   private outputChannel: vscode.OutputChannel;
   private globalStoragePath: string;
   private hasPromptedThisSession = false;
+  private detection?: Promise<void>;
+  private manualRequested = false;
 
   constructor(context: vscode.ExtensionContext, outputChannel: vscode.OutputChannel) {
     this.outputChannel = outputChannel;
@@ -83,21 +86,57 @@ export class AutoDetector {
   /**
    * Run full auto-detection and prompt user for configuration
    */
-  public async detectAndPrompt(): Promise<void> {
-    // Only prompt once per session to avoid being annoying
-    if (this.hasPromptedThisSession) {
-      return;
+  public detectAndPrompt(mode: 'startup' | 'manual' = 'startup'): Promise<void> {
+    const resource = vscode.window.activeTextEditor?.document.uri;
+    if (mode === 'manual') {
+      this.manualRequested = true;
+    } else if (this.hasPromptedThisSession || !this.automaticDetectionEnabled(resource)) {
+      return Promise.resolve();
     }
 
-    const result = await this.detectTools();
-    await this.promptForSettings(result);
-    this.hasPromptedThisSession = true;
+    // A user-triggered scan can overlap the startup timer. Share the scan and
+    // show its results even if there are no configuration changes to suggest.
+    this.detection ??= this.detectTools(resource)
+      .then(async result => {
+        if (this.manualRequested || this.automaticDetectionEnabled(resource)) {
+          await this.promptForSettings(result, resource);
+          this.hasPromptedThisSession = true;
+        }
+      })
+      .finally(() => {
+        this.detection = undefined;
+        this.manualRequested = false;
+      });
+    return this.detection;
+  }
+
+  private automaticDetectionEnabled(resource?: vscode.Uri): boolean {
+    const config = vscode.workspace.getConfiguration('protobuf', resource);
+    return config.get<boolean>('autoDetection.enabled', true) && !config.get<boolean>('autoDetection.prompted', false);
+  }
+
+  private configDirectories(resource?: vscode.Uri): string[] {
+    if (!resource || resource.scheme === 'untitled') {
+      return vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [];
+    }
+    const root = vscode.workspace.getWorkspaceFolder(resource)?.uri.fsPath;
+    const directories: string[] = [];
+    let directory = path.dirname(resource.fsPath);
+    while (root && isInsideRoot(root, directory)) {
+      directories.push(directory);
+      const parent = path.dirname(directory);
+      if (parent === directory) {
+        break;
+      }
+      directory = parent;
+    }
+    return directories;
   }
 
   /**
    * Detect all available tools
    */
-  public async detectTools(): Promise<DetectionResult> {
+  public async detectTools(resource = vscode.window.activeTextEditor?.document.uri): Promise<DetectionResult> {
     this.outputChannel.appendLine('Auto-detecting protobuf tools...');
 
     const [buf, protolint, apiLinter, protoc, clangFormat] = await Promise.all([
@@ -108,60 +147,25 @@ export class AutoDetector {
       this.detectTool('clang-format'),
     ]);
 
-    // Check for config files in workspace
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    let bufYamlFound = false;
-    let bufWorkYamlFound = false;
-    let protolintConfigFound = false;
-    let apiLinterConfigFound = false;
-    let clangFormatConfigFound = false;
-
-    if (workspaceFolders) {
-      for (const folder of workspaceFolders) {
-        const rootPath = folder.uri.fsPath;
-
-        if (
-          !bufYamlFound &&
-          ((await fileExists(path.join(rootPath, 'buf.yaml'))) || (await fileExists(path.join(rootPath, 'buf.yml'))))
-        ) {
-          bufYamlFound = true;
-        }
-
-        if (
-          !bufWorkYamlFound &&
-          ((await fileExists(path.join(rootPath, 'buf.work.yaml'))) ||
-            (await fileExists(path.join(rootPath, 'buf.work.yml'))))
-        ) {
-          bufWorkYamlFound = true;
-        }
-
-        if (
-          !protolintConfigFound &&
-          ((await fileExists(path.join(rootPath, '.protolint.yaml'))) ||
-            (await fileExists(path.join(rootPath, '.protolint.yml'))))
-        ) {
-          protolintConfigFound = true;
-        }
-
-        if (
-          !apiLinterConfigFound &&
-          ((await fileExists(path.join(rootPath, 'api-linter.yaml'))) ||
-            (await fileExists(path.join(rootPath, 'api-linter.yml'))) ||
-            (await fileExists(path.join(rootPath, '.api-linter.yaml'))) ||
-            (await fileExists(path.join(rootPath, '.api-linter.yml'))))
-        ) {
-          apiLinterConfigFound = true;
-        }
-
-        if (
-          !clangFormatConfigFound &&
-          ((await fileExists(path.join(rootPath, '.clang-format'))) ||
-            (await fileExists(path.join(rootPath, '_clang-format'))))
-        ) {
-          clangFormatConfigFound = true;
+    const directories = this.configDirectories(resource);
+    const hasConfig = async (...names: string[]) => {
+      for (const directory of directories) {
+        for (const name of names) {
+          if (await fileExists(path.join(directory, name))) {
+            return true;
+          }
         }
       }
-    }
+      return false;
+    };
+    const [bufYamlFound, bufWorkYamlFound, protolintConfigFound, apiLinterConfigFound, clangFormatConfigFound] =
+      await Promise.all([
+        hasConfig('buf.yaml', 'buf.yml'),
+        hasConfig('buf.work.yaml', 'buf.work.yml'),
+        hasConfig('.protolint.yaml', '.protolint.yml'),
+        hasConfig('api-linter.yaml', 'api-linter.yml', '.api-linter.yaml', '.api-linter.yml'),
+        hasConfig('.clang-format', '_clang-format'),
+      ]);
 
     const result: DetectionResult = {
       buf,
@@ -236,8 +240,8 @@ export class AutoDetector {
   /**
    * Prompt user to configure detected tools
    */
-  private async promptForSettings(result: DetectionResult): Promise<void> {
-    const config = vscode.workspace.getConfiguration('protobuf');
+  private async promptForSettings(result: DetectionResult, resource?: vscode.Uri): Promise<void> {
+    const config = vscode.workspace.getConfiguration('protobuf', resource);
     const suggestions: string[] = [];
 
     // Check if external linter is not configured but buf, protolint, or api-linter is available
@@ -246,7 +250,7 @@ export class AutoDetector {
 
     if (!linterEnabled || currentLinter === 'none') {
       // Prefer buf if buf.yaml exists, otherwise suggest what's available
-      if (result.buf && result.bufYamlFound) {
+      if (result.buf && (result.bufYamlFound || result.bufWorkYamlFound)) {
         suggestions.push('buf-linter');
       } else if (result.protolint && result.protolintConfigFound) {
         suggestions.push('protolint-linter');
@@ -284,7 +288,7 @@ export class AutoDetector {
       }
     }
 
-    if (suggestions.length === 0) {
+    if (!this.manualRequested && suggestions.length === 0) {
       return;
     }
 
@@ -303,13 +307,25 @@ export class AutoDetector {
       toolsDetected.push(`clang-format`);
     }
 
+    if (result.protoc) {
+      toolsDetected.push(`protoc (${result.protoc.version})`);
+    }
+    if (suggestions.length === 0) {
+      vscode.window.showInformationMessage(
+        toolsDetected.length
+          ? `Protobuf tools detected: ${toolsDetected.join(', ')}. No changes suggested.`
+          : 'No protobuf tools detected.'
+      );
+      return;
+    }
+
     const message = `Protobuf tools detected: ${toolsDetected.join(', ')}. Configure settings?`;
 
     const actions: string[] = ['Configure Now', 'Later', "Don't Ask Again"];
     const selection = await vscode.window.showInformationMessage(message, ...actions);
 
     if (selection === 'Configure Now') {
-      await this.showConfigurationQuickPick(result, suggestions);
+      await this.showConfigurationQuickPick(result, suggestions, resource);
     } else if (selection === "Don't Ask Again") {
       // Store preference to not ask again
       await config.update('autoDetection.prompted', true, vscode.ConfigurationTarget.Global);
@@ -319,7 +335,11 @@ export class AutoDetector {
   /**
    * Show quick pick for configuration options
    */
-  private async showConfigurationQuickPick(result: DetectionResult, suggestions: string[]): Promise<void> {
+  private async showConfigurationQuickPick(
+    result: DetectionResult,
+    suggestions: string[],
+    resource?: vscode.Uri
+  ): Promise<void> {
     const items: vscode.QuickPickItem[] = [];
 
     if (suggestions.includes('buf-linter') && result.buf) {
@@ -404,7 +424,7 @@ export class AutoDetector {
     }
 
     // Apply selected configurations
-    const config = vscode.workspace.getConfiguration('protobuf');
+    const config = vscode.workspace.getConfiguration('protobuf', resource);
     const applied: string[] = [];
 
     for (const item of selected) {

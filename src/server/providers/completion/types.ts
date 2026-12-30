@@ -8,6 +8,8 @@ import type { Position, Range } from 'vscode-languageserver/node';
  * Represents a prefix being typed with optional package qualifier
  */
 export interface TypePrefix {
+  /** The source explicitly starts in the root scope. */
+  absolute?: boolean;
   /** Package qualifier (e.g., "google.protobuf") */
   qualifier?: string;
   /** Partial name being typed (e.g., "Time" for Timestamp) */

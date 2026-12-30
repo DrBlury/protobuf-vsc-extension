@@ -9,6 +9,7 @@ This directory contains user documentation for Protobuf VSC features, commands, 
 - [Diagnostics](./diagnostics.md) - Validation and error checking
 - [Code Lens](./code-lens.md) - Reference counts and metadata display
 - [Document Links](./document-links.md) - Clickable import paths
+- [Documentation Preview](./documentation-preview.md) - Navigate declarations and export a schema as HTML
 - [Hover Information](./hover.md) - Symbol information on hover
 - [Code Actions](./code-actions.md) - Quick fixes and refactoring
 - [Completions](./completions.md) - IntelliSense suggestions, including CEL and protovalidate

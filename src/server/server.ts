@@ -46,17 +46,26 @@ import type {
   ProtoFile,
   Range as AstRange,
   OptionStatement,
-  ServiceDefinition,
-  FieldDefinition,
-  RpcDefinition,
+  FieldOption,
+  GroupFieldDefinition,
+  ExtendDefinition,
 } from './core/ast';
 
 // Providers and services are now managed through ProviderRegistry
 
 // Utilities
 import { logger, LogLevel } from './utils/logger';
-import { REQUEST_METHODS, DIAGNOSTIC_SOURCE, ERROR_CODES, TIMING, DEFAULT_POSITIONS } from './utils/constants';
-import { normalizePath, getErrorMessage } from './utils/utils';
+import {
+  REQUEST_METHODS,
+  SERVICE_COUNTS_NOTIFICATION,
+  isTextProtoDocument,
+  isTextProtoUri,
+  DIAGNOSTIC_SOURCE,
+  ERROR_CODES,
+  TIMING,
+  DEFAULT_POSITIONS,
+} from './utils/constants';
+import { normalizePath, getErrorMessage, isPathInDirectory } from './utils/utils';
 import type { Settings } from './utils/types';
 import { defaultSettings } from './utils/types';
 import {
@@ -65,7 +74,7 @@ import {
   reconcileWorkspaceFiles,
   isFileInWorkspaceScope,
 } from './utils/workspace';
-import { updateProvidersWithSettings, resolveSettings } from './utils/configManager';
+import { configureProtoc, updateProvidersWithSettings, resolveSettings } from './utils/configManager';
 import { ContentHashCache, simpleHash } from './utils/cache';
 import { ProviderRegistry } from './utils/providerRegistry';
 import { refreshDocumentAndImports } from './utils/documentRefresh';
@@ -87,6 +96,7 @@ import {
   handleInlayHints,
 } from './handlers';
 import { getFoldingRanges } from './providers/folding';
+import { ProtocCompiler } from './services/protoc';
 import { bufConfigProvider } from './services/bufConfig';
 
 // Initialization helpers
@@ -134,7 +144,14 @@ let globalSettings: Settings = defaultSettings;
 let workspaceFolders: string[] = [];
 let protoSrcsDir: string = '';
 let workspaceIgnorePatterns: string[] = [];
+let independentImportRoots: string[] = [];
+let dependencyRoots: string[] = [];
+let folderSettings = new Map<string, Settings['protobuf']>();
+let discoverySignature = '';
 let configurationRevision = 0;
+// Discovery belongs to the workspace, not a particular configuration request.
+// An empty set requests a scan; removed roots also need reconciliation.
+let pendingWorkspaceScan: Set<string> | undefined;
 
 // Cache for parsed files to avoid re-parsing unchanged content
 const parsedFileCache = new ContentHashCache<ProtoFile>();
@@ -162,11 +179,47 @@ function resolveParserPreference(config: Settings['protobuf']): ParserPreference
   return 'tree-sitter';
 }
 
+function applyEditorSettings(config: Settings['protobuf']): void {
+  providers.hover.updateSettings(config.hover);
+  providers.completion.updateSettings(config.completion, config.renumber.autoSuggestNext);
+}
+
 function getOpenContents(): Map<string, string> {
-  return new Map(documents.all().map(document => [document.uri, document.getText()]));
+  return new Map(
+    documents
+      .all()
+      .filter(document => !isTextProtoDocument(document))
+      .map(document => [document.uri, document.getText()])
+  );
+}
+
+// Send a complete snapshot on discovery or when service totals change. Ordinary
+// edits inspect only the affected files and require no extra client requests.
+const serviceCounts = new Map<string, number>();
+function updateServiceCounts(uris?: Iterable<string>): void {
+  let changed = !uris;
+  if (!uris) {
+    serviceCounts.clear();
+  }
+  for (const uri of uris ?? providers.analyzer.getAllFiles().keys()) {
+    const count = providers.analyzer.getFile(uri)?.services.length ?? 0;
+    if ((serviceCounts.get(uri) ?? 0) === count) {
+      continue;
+    }
+    changed = true;
+    if (count) {
+      serviceCounts.set(uri, count);
+    } else {
+      serviceCounts.delete(uri);
+    }
+  }
+  if (changed) {
+    void connection.sendNotification(SERVICE_COUNTS_NOTIFICATION, { counts: Array.from(serviceCounts) });
+  }
 }
 
 function rescanWorkspaceFiles(previousRoots: string[] = []): void {
+  providers.analyzer.resetProtoRoots();
   const openContents = getOpenContents();
   const discoveredUris = scanWorkspaceForProtoFiles(
     workspaceFolders,
@@ -174,23 +227,32 @@ function rescanWorkspaceFiles(previousRoots: string[] = []): void {
     providers.analyzer,
     protoSrcsDir,
     workspaceIgnorePatterns,
-    openContents
+    openContents,
+    folderSettings
   );
+  scanImportPaths(dependencyRoots, providers.parser, providers.analyzer, openContents, discoveredUris);
+  // The scan used current editor contents. Reuse those parse trees for open
+  // documents and imports instead of immediately parsing them a second time.
+  for (const [uri, text] of openContents) {
+    const file = discoveredUris.has(uri) && providers.analyzer.getFile(uri);
+    if (file) {
+      parsedFileCache.set(uri, file, simpleHash(text));
+    }
+  }
   for (const uri of openContents.keys()) {
     discoveredUris.add(uri);
     refreshDocumentAndImports(uri, documents, providers.parser, providers.analyzer, parsedFileCache);
   }
   const removedUris = reconcileWorkspaceFiles(
-    [...workspaceFolders, ...previousRoots],
+    [...workspaceFolders, ...dependencyRoots, ...previousRoots],
     discoveredUris,
     providers.analyzer,
-    providers.analyzer.getImportPaths()
+    independentImportRoots.filter(root => root === wellKnownIncludePath || root === wellKnownCacheDir)
   );
   for (const uri of removedUris) {
     parsedFileCache.delete(uri);
   }
-  providers.analyzer.resetProtoRoots();
-
+  updateServiceCounts();
   logger.info(`Workspace reconciliation complete: ${discoveredUris.size} discovered, ${removedUris.length} removed`);
 }
 
@@ -231,6 +293,7 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
   if (importPaths.length > 0) {
     providers.analyzer.setImportPaths(importPaths);
   }
+  independentImportRoots = importPaths;
 
   // Preload Google well-known protos after we know cache/include paths so
   // go-to-definition uses real file URIs where possible.
@@ -246,8 +309,11 @@ connection.onExit(() => {
 connection.onInitialized(async () => {
   if (hasWorkspaceFoldersCapability) {
     connection.workspace.onDidChangeWorkspaceFolders(async event => {
-      const previousFolders = [...workspaceFolders];
       const removed = new Set(event.removed.map(folder => normalizePath(URI.parse(folder.uri).fsPath)));
+      pendingWorkspaceScan ??= new Set();
+      for (const root of removed) {
+        pendingWorkspaceScan.add(root);
+      }
       workspaceFolders = workspaceFolders.filter(folder => !removed.has(folder));
       for (const folder of event.added) {
         const uri = URI.parse(folder.uri);
@@ -258,65 +324,13 @@ connection.onInitialized(async () => {
       }
       providers.setWorkspaceRoots(workspaceFolders);
       await handleConfigurationChange({ settings: globalSettings });
-      rescanWorkspaceFiles(previousFolders);
-      documents.all().forEach(validateDocument);
     });
   }
-  const revision = ++configurationRevision;
   if (hasConfigurationCapability) {
     connection.client.register(DidChangeConfigurationNotification.type, undefined);
-
-    // Fetch initial configuration from the client
-    try {
-      const rawConfig = await connection.workspace.getConfiguration('protobuf');
-      if (revision !== configurationRevision) {
-        return;
-      }
-      const config = resolveSettings(rawConfig).protobuf;
-      if (config) {
-        // Wrap in protobuf key to match Settings interface
-        globalSettings = { protobuf: config } as Settings;
-
-        // Apply settings to all providers
-        const { includePaths: userIncludePaths } = updateProvidersWithSettings(
-          globalSettings,
-          providers.diagnostics,
-          providers.formatter,
-          providers.renumber,
-          providers.analyzer,
-          providers.protoc,
-          providers.breaking,
-          providers.externalLinter,
-          providers.clangFormat,
-          wellKnownIncludePath,
-          wellKnownCacheDir,
-          workspaceFolders,
-          providers.codeActions
-        );
-
-        // Discovery expands workspace variables separately for each root.
-        protoSrcsDir = config.protoSrcsDir;
-        workspaceIgnorePatterns = config.workspace.ignorePatterns;
-
-        // Update parser preference (Tree-sitter is the default)
-        const parserPreference = resolveParserPreference(config);
-        const useTreeSitter = parserPreference === 'tree-sitter';
-        providers.setUseTreeSitter(useTreeSitter);
-        logger.info(`Parser selection: ${parserPreference} (useTreeSitter=${useTreeSitter})`);
-
-        // Scan user-configured import paths for proto files
-        if (userIncludePaths.length > 0) {
-          scanImportPaths(userIncludePaths, providers.parser, providers.analyzer, getOpenContents());
-        }
-      }
-    } catch (e) {
-      logger.errorWithContext('Failed to fetch initial configuration', { error: e });
-    }
   }
-
-  // Scan workspace for proto files on initialization
-  // Note: protoSrcsDir may now be set from initial config fetch above.
-  rescanWorkspaceFiles();
+  pendingWorkspaceScan ??= new Set();
+  await handleConfigurationChange({ settings: globalSettings });
 });
 
 // Handle Tree-sitter initialization request
@@ -370,13 +384,31 @@ connection.onDidChangeWatchedFiles(async (params: DidChangeWatchedFilesParams) =
     }
 
     if (uri.endsWith('.proto')) {
-      needsRevalidation = true;
       if (documents.get(uri)) {
         // The editor owns open contents, including when the on-disk file changes
         // or disappears. Revalidate dependants using that buffer, not disk.
         hasFileRenameOrDelete ||= change.type !== FileChangeType.Changed;
+        needsRevalidation = true;
         continue;
       }
+      // Events queued before an exclusion or workspace change can arrive
+      // after the index has been reconciled. Preserve known dependencies
+      // loaded on demand, but only discover new files inside the active scope.
+      if (
+        change.type !== FileChangeType.Deleted &&
+        !providers.analyzer.getFile(uri) &&
+        !isFileInWorkspaceScope(
+          uri,
+          workspaceFolders,
+          independentImportRoots,
+          protoSrcsDir,
+          workspaceIgnorePatterns,
+          folderSettings
+        )
+      ) {
+        continue;
+      }
+      needsRevalidation = true;
       if (change.type === FileChangeType.Deleted) {
         hasFileRenameOrDelete = true;
         providers.analyzer.removeFile(uri);
@@ -429,20 +461,23 @@ connection.onDidChangeWatchedFiles(async (params: DidChangeWatchedFilesParams) =
     }
   }
 
+  if (hasBufConfigChange) {
+    // Module roots are derived from Buf configuration and cached per file.
+    // Recompute includes as well as file roots, even for unchanged buffers.
+    bufConfigProvider.clearCache();
+    applyConfiguration(globalSettings, true);
+    return;
+  }
   if (hasWorkspaceDiscoveryChange) {
     rescanWorkspaceFiles();
+  } else if (needsRevalidation) {
+    updateServiceCounts(params.changes.map(change => change.uri));
   }
 
   // Clear import resolution cache on file renames/deletes to force re-resolution
   if (hasFileRenameOrDelete) {
     providers.analyzer.clearImportResolutionCache();
     logger.verboseWithContext('Cleared import resolution cache due to file rename/delete', {});
-  }
-
-  // Clear buf config cache when buf.yaml/buf.lock changes
-  if (hasBufConfigChange) {
-    bufConfigProvider.clearCache();
-    logger.verboseWithContext('Cleared buf config cache due to buf config file change', {});
   }
 
   // Re-validate all open documents when files change (handles renames, deletions, etc.)
@@ -454,9 +489,24 @@ connection.onDidChangeWatchedFiles(async (params: DidChangeWatchedFilesParams) =
 async function handleConfigurationChange(change: { settings: unknown }): Promise<void> {
   const revision = ++configurationRevision;
   let configured = change.settings;
+  const scoped = new Map<string, unknown>();
   if (hasConfigurationCapability) {
     try {
-      configured = await connection.workspace.getConfiguration('protobuf');
+      // A .code-workspace with one folder still has resource-specific overrides.
+      const onlyRoot = workspaceFolders.length === 1 && workspaceFolders[0];
+      configured = await connection.workspace.getConfiguration({
+        scopeUri: onlyRoot ? URI.file(onlyRoot).toString() : undefined,
+        section: 'protobuf',
+      });
+      if (workspaceFolders.length > 1 && revision === configurationRevision) {
+        const roots = [...workspaceFolders];
+        const perFolder = await connection.workspace.getConfiguration(
+          roots.map(root => ({ scopeUri: URI.file(root).toString(), section: 'protobuf' }))
+        );
+        if (Array.isArray(perFolder)) {
+          roots.forEach((root, index) => scoped.set(root, perFolder[index]));
+        }
+      }
     } catch {
       // The notification still supplies usable overrides if the request fails.
     }
@@ -465,11 +515,15 @@ async function handleConfigurationChange(change: { settings: unknown }): Promise
     return;
   }
 
-  const previousProtoSrcsDir = protoSrcsDir;
-  const previousIgnorePatterns = workspaceIgnorePatterns;
+  const config = resolveSettings(configured);
+  folderSettings = new Map([...scoped].map(([root, settings]) => [root, resolveSettings(settings, config).protobuf]));
+  applyConfiguration(config);
+}
+
+function applyConfiguration(config: Settings, forceDiscovery = false): void {
   const previousImportPaths = providers.analyzer.getImportPaths();
-  const previousParser = resolveParserPreference(globalSettings.protobuf);
-  globalSettings = resolveSettings(configured);
+  globalSettings = config;
+  applyEditorSettings(globalSettings.protobuf);
   const settings = updateProvidersWithSettings(
     globalSettings,
     providers.diagnostics,
@@ -483,35 +537,47 @@ async function handleConfigurationChange(change: { settings: unknown }): Promise
     wellKnownIncludePath,
     wellKnownCacheDir,
     workspaceFolders,
-    providers.codeActions
+    providers.codeActions,
+    folderSettings
   );
   protoSrcsDir = globalSettings.protobuf.protoSrcsDir;
   workspaceIgnorePatterns = globalSettings.protobuf.workspace.ignorePatterns;
   const parserPreference = resolveParserPreference(globalSettings.protobuf);
   providers.setUseTreeSitter(parserPreference === 'tree-sitter');
-  parsedFileCache.clear();
   logger.info(`Parser selection updated: ${parserPreference}`);
 
-  if (settings.includePaths.length > 0) {
-    scanImportPaths(settings.includePaths, providers.parser, providers.analyzer, getOpenContents());
-  }
-  const discoveryChanged =
-    previousProtoSrcsDir !== protoSrcsDir ||
-    previousParser !== parserPreference ||
-    JSON.stringify(previousIgnorePatterns) !== JSON.stringify(workspaceIgnorePatterns) ||
-    JSON.stringify(previousImportPaths) !== JSON.stringify(providers.analyzer.getImportPaths());
-  if (discoveryChanged) {
-    rescanWorkspaceFiles(previousImportPaths);
+  dependencyRoots = settings.includePaths;
+  const importPaths = providers.analyzer.getImportPaths();
+  independentImportRoots = importPaths.filter(
+    root => root === wellKnownIncludePath || root === wellKnownCacheDir || dependencyRoots.includes(root)
+  );
+  // A preference such as hover visibility should never reparse every dependency.
+  const signature = JSON.stringify([
+    parserPreference,
+    importPaths,
+    dependencyRoots,
+    protoSrcsDir,
+    workspaceIgnorePatterns,
+    [...folderSettings].map(([root, scoped]) => [root, scoped.protoSrcsDir, scoped.workspace.ignorePatterns]),
+  ]);
+  if (forceDiscovery || pendingWorkspaceScan || discoverySignature !== signature) {
+    discoverySignature = signature;
+    parsedFileCache.clear();
+    rescanWorkspaceFiles([...previousImportPaths, ...(pendingWorkspaceScan ?? [])]);
+    pendingWorkspaceScan = undefined;
   }
   documents.all().forEach(validateDocument);
 }
 
-connection.onDidChangeConfiguration(handleConfigurationChange);
+connection.onDidChangeConfiguration(change => handleConfigurationChange(change));
 
 // Each document needs its own timer and validation identity: activity in one
 // editor must not cancel another, or let an older async result replace new errors.
 const validationTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const validationRuns = new Map<string, object>();
+// An interactive request can refresh the index without cancelling diagnostics.
+// Only hash and parse a pending document once per edit.
+const pendingRefresh = new Set<string>();
 
 function cancelValidation(uri: string): void {
   const timer = validationTimers.get(uri);
@@ -526,18 +592,39 @@ function cancelValidation(uri: string): void {
 documents.onDidChangeContent((change: { document: TextDocument }) => {
   const { document } = change;
   cancelValidation(document.uri);
+  if (isTextProtoDocument(document)) {
+    return;
+  }
+  pendingRefresh.add(document.uri);
   validationTimers.set(
     document.uri,
     setTimeout(() => {
-      validationTimers.delete(document.uri);
+      // Index the new schema before looking for importers, including files
+      // that could not resolve the import before this document opened.
       void validateDocument(document);
+      for (const other of documents.all()) {
+        if (other.uri === document.uri || validationTimers.has(other.uri)) {
+          continue;
+        }
+        // A removed import can also make a declaration in another open file unused.
+        if (
+          globalSettings.protobuf.diagnostics.unusedSymbols ||
+          providers.analyzer.getVisibleFileUris(other.uri).includes(document.uri)
+        ) {
+          void validateDocument(other);
+        }
+      }
     }, TIMING.VALIDATION_DEBOUNCE_MS)
   );
 });
 
 documents.onDidClose((event: { document: TextDocument }) => {
   const uri = event.document.uri;
+  if (isTextProtoDocument(event.document)) {
+    return;
+  }
   cancelValidation(uri);
+  pendingRefresh.delete(uri);
   parsedFileCache.delete(uri);
   // Closing an editor can discard unsaved changes. Keep only the saved schema
   // in the index, and remove closed files that are no longer in discovery scope.
@@ -546,9 +633,10 @@ documents.onDidClose((event: { document: TextDocument }) => {
       !isFileInWorkspaceScope(
         uri,
         workspaceFolders,
-        providers.analyzer.getImportPaths(),
+        independentImportRoots,
         protoSrcsDir,
-        workspaceIgnorePatterns
+        workspaceIgnorePatterns,
+        folderSettings
       )
     ) {
       providers.analyzer.removeFile(uri);
@@ -562,6 +650,7 @@ documents.onDidClose((event: { document: TextDocument }) => {
     providers.analyzer.removeFile(uri);
   }
   providers.analyzer.clearImportResolutionCache();
+  updateServiceCounts([uri]);
   connection.sendDiagnostics({ uri, diagnostics: [] });
   for (const document of documents.all()) {
     if (document.uri !== uri) {
@@ -571,14 +660,24 @@ documents.onDidClose((event: { document: TextDocument }) => {
 });
 
 function refreshPendingDocuments(): void {
-  for (const document of documents.all()) {
-    if (validationTimers.has(document.uri) || !providers.analyzer.getFile(document.uri)) {
-      refreshDocumentAndImports(document.uri, documents, providers.parser, providers.analyzer, parsedFileCache);
+  if (!pendingRefresh.size) {
+    return;
+  }
+  const touched = new Set<string>();
+  for (const uri of pendingRefresh) {
+    const refreshed = refreshDocumentAndImports(uri, documents, providers.parser, providers.analyzer, parsedFileCache);
+    for (const indexed of refreshed) {
+      pendingRefresh.delete(indexed);
+      touched.add(indexed);
     }
   }
+  updateServiceCounts(touched);
 }
 
 async function validateDocument(document: TextDocument): Promise<void> {
+  if (isTextProtoDocument(document)) {
+    return;
+  }
   refreshPendingDocuments();
   const text = document.getText();
   const uri = document.uri;
@@ -611,8 +710,12 @@ async function validateDocument(document: TextDocument): Promise<void> {
       logger.verboseWithContext('Using cached parse result', { uri });
     }
 
-    // Update analyzer (always needed for symbol resolution)
-    providers.analyzer.updateFile(uri, file);
+    pendingRefresh.delete(uri);
+    // Importer diagnostics can change even when their own syntax tree hasn't.
+    if (providers.analyzer.getFile(uri) !== file) {
+      providers.analyzer.updateFile(uri, file);
+      updateServiceCounts([uri]);
+    }
 
     if (!globalSettings.protobuf.diagnostics.enabled) {
       logger.verboseWithContext('Diagnostics disabled via settings, skipping publish', { uri });
@@ -670,20 +773,36 @@ async function validateDocument(document: TextDocument): Promise<void> {
   }
 }
 
+// Text-format files contain message data. They share formatting and folding
+// with schemas, but must never receive schema edits or enter the symbol index.
+function isDataDocument(uri: string): boolean {
+  const doc = documents.get(uri);
+  return doc ? isTextProtoDocument(doc) : isTextProtoUri(uri);
+}
+
 // Completion
 connection.onCompletion((params: TextDocumentPositionParams): CompletionItem[] => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return [];
+  }
   refreshPendingDocuments();
   return handleCompletion(params, documents, providers.completion);
 });
 
 // Hover
 connection.onHover((params: HoverParams) => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return null;
+  }
   refreshPendingDocuments();
   return handleHover(params, documents, providers.hover);
 });
 
 // Definition
 connection.onDefinition((params: DefinitionParams) => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return null;
+  }
   refreshPendingDocuments();
   return handleDefinition(
     params,
@@ -697,12 +816,18 @@ connection.onDefinition((params: DefinitionParams) => {
 
 // References
 connection.onReferences((params: ReferenceParams) => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return [];
+  }
   refreshPendingDocuments();
   return handleReferences(params, documents, providers.references);
 });
 
 // Document Symbols
 connection.onDocumentSymbol((params: DocumentSymbolParams) => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return [];
+  }
   refreshPendingDocuments();
   return handleDocumentSymbols(params, providers.symbols);
 });
@@ -715,16 +840,27 @@ connection.onWorkspaceSymbol((params: WorkspaceSymbolParams) => {
 
 // Code Lens
 connection.onCodeLens(params => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return [];
+  }
+  refreshPendingDocuments();
   return handleCodeLens(params, documents, providers.codeLens, providers.parser);
 });
 
 // Document Links
 connection.onDocumentLinks(params => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return [];
+  }
+  refreshPendingDocuments();
   return handleDocumentLinks(params, documents, providers.documentLinks, providers.parser);
 });
 
 // Semantic Tokens
 connection.languages.semanticTokens.on(params => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return { data: [] };
+  }
   refreshPendingDocuments();
   const mode = globalSettings.protobuf?.semanticHighlighting?.enabled ?? 'textmate';
   return handleSemanticTokensFull(
@@ -737,6 +873,9 @@ connection.languages.semanticTokens.on(params => {
 
 // Inlay Hints
 connection.languages.inlayHint.on(params => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return [];
+  }
   refreshPendingDocuments();
   return handleInlayHints(params, documents, providers.parser);
 });
@@ -764,10 +903,7 @@ connection.onFoldingRanges((params: FoldingRangeParams): FoldingRange[] => {
 connection.onRequest(REQUEST_METHODS.GET_SCHEMA_GRAPH, (params: SchemaGraphRequest) => {
   const startTime = Date.now();
 
-  // Refresh analyzer state for current document and its open imports to avoid empty graphs
-  if (params.uri) {
-    refreshDocumentAndImports(params.uri, documents, providers.parser, providers.analyzer, parsedFileCache);
-  }
+  refreshPendingDocuments();
 
   const graph = providers.schemaGraph.buildGraph(params);
   const duration = Date.now() - startTime;
@@ -785,13 +921,14 @@ connection.onRequest(REQUEST_METHODS.GET_SCHEMA_GRAPH, (params: SchemaGraphReque
 
 // List imports with resolution status
 connection.onRequest(REQUEST_METHODS.LIST_IMPORTS, (params: { uri: string }) => {
+  refreshPendingDocuments();
   return providers.analyzer.getImportsWithResolutions(params.uri);
 });
 
 // Custom request handlers for renumbering
 connection.onRequest(REQUEST_METHODS.RENUMBER_DOCUMENT, (params: { uri: string }) => {
   const document = documents.get(params.uri);
-  if (!document) {
+  if (!document || isTextProtoDocument(document)) {
     return [];
   }
 
@@ -800,7 +937,7 @@ connection.onRequest(REQUEST_METHODS.RENUMBER_DOCUMENT, (params: { uri: string }
 
 connection.onRequest(REQUEST_METHODS.RENUMBER_MESSAGE, (params: { uri: string; messageName: string }) => {
   const document = documents.get(params.uri);
-  if (!document) {
+  if (!document || isTextProtoDocument(document)) {
     return [];
   }
 
@@ -811,7 +948,7 @@ connection.onRequest(
   REQUEST_METHODS.RENUMBER_FROM_POSITION,
   (params: { uri: string; position: { line: number; character: number } }) => {
     const document = documents.get(params.uri);
-    if (!document) {
+    if (!document || isTextProtoDocument(document)) {
       return [];
     }
 
@@ -821,118 +958,61 @@ connection.onRequest(
 
 connection.onRequest(REQUEST_METHODS.RENUMBER_ENUM, (params: { uri: string; enumName: string }) => {
   const document = documents.get(params.uri);
-  if (!document) {
+  if (!document || isTextProtoDocument(document)) {
     return [];
   }
 
   return providers.renumber.renumberEnum(document.getText(), params.uri, params.enumName);
 });
 
+function currentFile(document: TextDocument): ProtoFile {
+  refreshPendingDocuments();
+  const file = providers.analyzer.getFile(document.uri);
+  if (file && !pendingRefresh.has(document.uri)) {
+    return file;
+  }
+  return providers.parser.parse(document.getText(), document.uri);
+}
+
 connection.onRequest(REQUEST_METHODS.GET_MESSAGES, (params: { uri: string; text?: string }) => {
   const document = documents.get(params.uri);
-  const text = document?.getText() || params.text;
-  if (!text) {
+  const text = document?.getText() ?? params.text;
+  if (!text || isDataDocument(params.uri)) {
     return [];
   }
 
-  const file = providers.parser.parse(text, params.uri);
-  const messages: string[] = [];
-
-  function collectMessages(msgs: MessageDefinition[], prefix: string = '') {
-    for (const msg of msgs) {
-      const fullName = prefix ? `${prefix}.${msg.name}` : msg.name;
-      messages.push(fullName);
-      if (msg.nestedMessages) {
-        collectMessages(msg.nestedMessages, fullName);
-      }
-    }
-  }
-
-  collectMessages(file.messages);
-  return messages;
+  const file = document ? currentFile(document) : providers.parser.parse(text, params.uri);
+  return providers.renumber.getDeclarationNames(file, 'message');
 });
 
 connection.onRequest(REQUEST_METHODS.GET_ENUMS, (params: { uri: string }) => {
   const document = documents.get(params.uri);
-  if (!document) {
+  if (!document || isTextProtoDocument(document)) {
     return [];
   }
 
-  const file = providers.parser.parse(document.getText(), params.uri);
-  const enums: string[] = [];
-
-  function collectEnums(enumList: EnumDefinition[], prefix: string = '') {
-    for (const enumDef of enumList) {
-      const fullName = prefix ? `${prefix}.${enumDef.name}` : enumDef.name;
-      enums.push(fullName);
-    }
-  }
-
-  function collectFromMessages(msgs: MessageDefinition[], prefix: string = '') {
-    for (const msg of msgs) {
-      const fullName = prefix ? `${prefix}.${msg.name}` : msg.name;
-      if (msg.nestedEnums) {
-        collectEnums(msg.nestedEnums, fullName);
-      }
-      if (msg.nestedMessages) {
-        collectFromMessages(msg.nestedMessages, fullName);
-      }
-    }
-  }
-
-  collectEnums(file.enums);
-  collectFromMessages(file.messages);
-  return enums;
+  const file = currentFile(document);
+  return providers.renumber.getDeclarationNames(file, 'enum');
 });
 
 connection.onRequest(
   REQUEST_METHODS.GET_MESSAGE_AT_POSITION,
   (params: { uri: string; position: { line: number; character: number }; text?: string }) => {
     const document = documents.get(params.uri);
-    const text = document?.getText() || params.text;
-    if (!text) {
+    const text = document?.getText() ?? params.text;
+    if (!text || isDataDocument(params.uri)) {
       return null;
     }
 
-    const file = providers.parser.parse(text, params.uri);
+    const file = document ? currentFile(document) : providers.parser.parse(text, params.uri);
 
-    function findMessageAtPosition(msgs: MessageDefinition[], prefix: string = ''): string | null {
-      for (const msg of msgs) {
-        const fullName = prefix ? `${prefix}.${msg.name}` : msg.name;
-        if (isPositionInRange(params.position, msg.range)) {
-          // Check nested messages first
-          if (msg.nestedMessages) {
-            const nested = findMessageAtPosition(msg.nestedMessages, fullName);
-            if (nested) {
-              return nested;
-            }
-          }
-          return fullName;
-        }
-      }
-      return null;
-    }
-
-    function isPositionInRange(pos: { line: number; character: number }, range: AstRange): boolean {
-      if (pos.line < range.start.line || pos.line > range.end.line) {
-        return false;
-      }
-      if (pos.line === range.start.line && pos.character < range.start.character) {
-        return false;
-      }
-      if (pos.line === range.end.line && pos.character > range.end.character) {
-        return false;
-      }
-      return true;
-    }
-
-    return findMessageAtPosition(file.messages);
+    return providers.renumber.getMessageAtPosition(file, params.position);
   }
 );
 
 connection.onRequest(REQUEST_METHODS.GET_NEXT_FIELD_NUMBER, (params: { uri: string; messageName: string }) => {
   const document = documents.get(params.uri);
-  if (!document) {
+  if (!document || isTextProtoDocument(document)) {
     return 1;
   }
 
@@ -941,19 +1021,25 @@ connection.onRequest(REQUEST_METHODS.GET_NEXT_FIELD_NUMBER, (params: { uri: stri
 
 // Rename - Prepare
 connection.onPrepareRename((params: PrepareRenameParams) => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return null;
+  }
   refreshPendingDocuments();
   return handlePrepareRename(params, documents, providers.rename);
 });
 
 // Rename - Execute
 connection.onRenameRequest((params: RenameParams) => {
+  if (isDataDocument(params.textDocument.uri)) {
+    return null;
+  }
   refreshPendingDocuments();
   return handleRename(params, documents, providers.rename);
 });
 
 // Code Actions
 connection.onCodeAction((params: CodeActionParams, token): CodeAction[] => {
-  if (token.isCancellationRequested) {
+  if (token.isCancellationRequested || isDataDocument(params.textDocument.uri)) {
     return [];
   }
   // Source actions use the current buffer and the supplied diagnostics. Leave
@@ -967,6 +1053,36 @@ connection.onCodeAction((params: CodeActionParams, token): CodeAction[] => {
   return handleCodeActions(params, documents, providers.codeActions);
 });
 
+interface CompilerRequest {
+  uri?: string;
+  workspaceRoot?: string;
+}
+
+/** A save in one folder must not change the compiler used by an in-flight build in another. */
+async function compilerFor(params?: CompilerRequest): Promise<ProtocCompiler> {
+  const file = params?.uri && URI.parse(params.uri).fsPath;
+  const root = params?.workspaceRoot
+    ? normalizePath(params.workspaceRoot)
+    : file && workspaceFolders.filter(folder => isPathInDirectory(file, folder)).sort((a, b) => b.length - a.length)[0];
+  if (root && !workspaceFolders.includes(root)) {
+    throw new Error('The selected workspace folder is no longer open.');
+  }
+  if (!root || workspaceFolders.length <= 1) {
+    return providers.protoc;
+  }
+
+  const scoped = hasConfigurationCapability
+    ? await connection.workspace.getConfiguration({ scopeUri: URI.file(root).toString(), section: 'protobuf' })
+    : undefined;
+  if (!workspaceFolders.includes(root)) {
+    throw new Error('The selected workspace folder closed during configuration.');
+  }
+  const compiler = new ProtocCompiler();
+  compiler.setWorkspaceRoot(root);
+  configureProtoc(compiler, resolveSettings(scoped, globalSettings), [root]);
+  return compiler;
+}
+
 // Custom request handlers for protoc compilation
 connection.onRequest(REQUEST_METHODS.COMPILE_FILE, async (params: { uri: string }) => {
   const document = documents.get(params.uri);
@@ -975,24 +1091,29 @@ connection.onRequest(REQUEST_METHODS.COMPILE_FILE, async (params: { uri: string 
   }
 
   const filePath = URI.parse(params.uri).fsPath;
-  return await providers.protoc.compileFile(filePath);
+  const version = document.version;
+  const compiler = await compilerFor(params);
+  if (documents.get(params.uri) !== document || document.version !== version) {
+    return { success: false, errors: [{ message: 'Document changed before compilation.' }] };
+  }
+  return compiler.compileFile(filePath);
 });
 
-connection.onRequest(REQUEST_METHODS.COMPILE_ALL, async () => {
-  return await providers.protoc.compileAll();
+connection.onRequest(REQUEST_METHODS.COMPILE_ALL, async (params?: CompilerRequest) => {
+  return (await compilerFor(params)).compileAll();
 });
 
 connection.onRequest(REQUEST_METHODS.VALIDATE_FILE, async (params: { uri: string }) => {
   const filePath = URI.parse(params.uri).fsPath;
-  return await providers.protoc.validate(filePath);
+  return (await compilerFor(params)).validate(filePath);
 });
 
-connection.onRequest(REQUEST_METHODS.IS_PROTOC_AVAILABLE, async () => {
-  return await providers.protoc.isAvailable();
+connection.onRequest(REQUEST_METHODS.IS_PROTOC_AVAILABLE, async (params?: CompilerRequest) => {
+  return (await compilerFor(params)).isAvailable();
 });
 
-connection.onRequest(REQUEST_METHODS.GET_PROTOC_VERSION, async () => {
-  return await providers.protoc.getVersion();
+connection.onRequest(REQUEST_METHODS.GET_PROTOC_VERSION, async (params?: CompilerRequest) => {
+  return (await compilerFor(params)).getVersion();
 });
 
 // Custom request handlers for external linter
@@ -1075,114 +1196,105 @@ interface CollectedOption {
   parent: string;
 }
 
-interface NodeWithOptions {
-  options?: OptionStatement[];
-  messages?: MessageDefinition[];
-  nestedMessages?: MessageDefinition[];
-  enums?: EnumDefinition[];
-  nestedEnums?: EnumDefinition[];
-  services?: ServiceDefinition[];
-  fields?: FieldDefinition[];
-  rpcs?: RpcDefinition[];
-}
-
 function collectOptions(file: ProtoFile): CollectedOption[] {
   const options: CollectedOption[] = [];
-
-  function addOptions(container: NodeWithOptions, parentName: string): void {
-    if (container.options) {
-      for (const opt of container.options) {
-        options.push({
-          name: opt.name,
-          value: opt.value,
-          range: opt.range,
-          parent: parentName,
-        });
-      }
+  function add(items: (OptionStatement | FieldOption)[] | undefined, parent: string): void {
+    for (const { name, value, range } of items ?? []) {
+      options.push({ name, value, range, parent });
     }
   }
 
-  // File options
-  addOptions(file, 'File');
-
-  // Traverse
-  function traverse(node: NodeWithOptions, prefix: string): void {
-    if (node.messages) {
-      for (const msg of node.messages) {
-        addOptions(msg, `Message ${prefix}${msg.name}`);
-        traverse(msg, `${prefix}${msg.name}.`);
-      }
-    }
-    if (node.nestedMessages) {
-      for (const msg of node.nestedMessages) {
-        addOptions(msg, `Message ${prefix}${msg.name}`);
-        traverse(msg, `${prefix}${msg.name}.`);
-      }
-    }
-    if (node.enums) {
-      for (const enm of node.enums) {
-        addOptions(enm, `Enum ${prefix}${enm.name}`);
-      }
-    }
-    if (node.nestedEnums) {
-      for (const enm of node.nestedEnums) {
-        addOptions(enm, `Enum ${prefix}${enm.name}`);
-      }
-    }
-    if (node.services) {
-      for (const svc of node.services) {
-        addOptions(svc, `Service ${prefix}${svc.name}`);
-        if (svc.rpcs) {
-          for (const rpc of svc.rpcs) {
-            addOptions(rpc, `RPC ${prefix}${svc.name}.${rpc.name}`);
-          }
-        }
-      }
-    }
-    if (node.fields) {
-      for (const field of node.fields) {
-        // Field options are inside options array in FieldDefinition, but AST defines it as FieldOption[] which has name/value
-        if (field.options) {
-          for (const opt of field.options) {
-            options.push({
-              name: opt.name,
-              value: opt.value,
-              range: field.range, // Approximate range or we need range on field option
-              parent: `Field ${prefix}${field.name}`,
-            });
-          }
-        }
-      }
+  function visitEnum(node: EnumDefinition, prefix: string): void {
+    const name = prefix + node.name;
+    add(node.options, `Enum ${name}`);
+    for (const value of node.values) {
+      add(value.options, `Enum value ${name}.${value.name}`);
     }
   }
 
-  traverse(file, '');
-  return options;
+  function visitFields(node: MessageDefinition | GroupFieldDefinition | ExtendDefinition, prefix: string): void {
+    for (const field of node.fields) {
+      add(field.options, `Field ${prefix}${field.name}`);
+    }
+    for (const group of node.groups) {
+      add(group.fieldOptions, `Field ${prefix}${group.name}`);
+      visitMessage(group, prefix);
+    }
+  }
+
+  function visitMessage(node: MessageDefinition | GroupFieldDefinition, prefix: string): void {
+    const name = prefix + node.name;
+    const childPrefix = name + '.';
+    add(node.options, `Message ${name}`);
+    visitFields(node, childPrefix);
+    for (const map of node.maps) {
+      add(map.options, `Field ${childPrefix}${map.name}`);
+    }
+    for (const oneof of node.oneofs) {
+      add(oneof.options, `Oneof ${childPrefix}${oneof.name}`);
+      for (const field of oneof.fields) {
+        add(field.options, `Field ${childPrefix}${field.name}`);
+      }
+    }
+    for (const message of node.nestedMessages) {
+      visitMessage(message, childPrefix);
+    }
+    for (const enumeration of node.nestedEnums) {
+      visitEnum(enumeration, childPrefix);
+    }
+    for (const extension of node.extends ?? []) {
+      visitFields(extension, childPrefix);
+    }
+  }
+
+  add(file.options, 'File');
+  for (const message of file.messages) {
+    visitMessage(message, '');
+  }
+  for (const enumeration of file.enums) {
+    visitEnum(enumeration, '');
+  }
+  for (const service of file.services) {
+    add(service.options, `Service ${service.name}`);
+    for (const rpc of service.rpcs) {
+      add(rpc.options, `RPC ${service.name}.${rpc.name}`);
+    }
+  }
+  for (const extension of file.extends) {
+    visitFields(extension, '');
+  }
+  return options.sort(
+    (a, b) => a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character
+  );
 }
 
 connection.onRequest(REQUEST_METHODS.GET_ALL_OPTIONS, (params: { uri: string }) => {
   const document = documents.get(params.uri);
-  if (!document) {
+  if (!document || isTextProtoDocument(document)) {
     return [];
   }
-  const file = providers.parser.parse(document.getText(), params.uri);
+  const file = currentFile(document);
   return collectOptions(file);
 });
 
 // gRPC Service handlers
 connection.onRequest(REQUEST_METHODS.GET_GRPC_SERVICES, () => {
+  refreshPendingDocuments();
   return providers.grpc.getAllServices();
 });
 
 connection.onRequest(REQUEST_METHODS.GET_GRPC_SERVICE, (params: { serviceName: string; uri?: string }) => {
+  refreshPendingDocuments();
   return providers.grpc.getService(params.serviceName, params.uri);
 });
 
 connection.onRequest(REQUEST_METHODS.GET_GRPC_RPC, (params: { rpcFullName: string }) => {
+  refreshPendingDocuments();
   return providers.grpc.getRpc(params.rpcFullName);
 });
 
 connection.onRequest(REQUEST_METHODS.GET_GRPC_RPCS_USING_TYPE, (params: { typeName: string }) => {
+  refreshPendingDocuments();
   return providers.grpc.getRpcsUsingType(params.typeName);
 });
 
@@ -1191,6 +1303,7 @@ connection.onRequest(REQUEST_METHODS.GET_GRPC_RPCS_USING_TYPE, (params: { typeNa
 connection.onRequest<{ code: string } | { error: string }, void>(
   REQUEST_METHODS.GENERATE_GRPC_CLIENT_STUB,
   (params: { serviceName: string; language: 'go' | 'java' | 'python' | 'typescript'; uri?: string }) => {
+    refreshPendingDocuments();
     const service = providers.grpc.getService(params.serviceName, params.uri);
     if (!service) {
       return { error: `Service ${params.serviceName} not found` };
@@ -1202,6 +1315,7 @@ connection.onRequest<{ code: string } | { error: string }, void>(
 connection.onRequest<{ code: string } | { error: string }, void>(
   REQUEST_METHODS.GENERATE_GRPC_SERVER_TEMPLATE,
   (params: { serviceName: string; language: 'go' | 'java' | 'python' | 'typescript'; uri?: string }) => {
+    refreshPendingDocuments();
     const service = providers.grpc.getService(params.serviceName, params.uri);
     if (!service) {
       return { error: `Service ${params.serviceName} not found` };
@@ -1213,6 +1327,7 @@ connection.onRequest<{ code: string } | { error: string }, void>(
 connection.onRequest<ReturnType<typeof providers.grpc.getServiceStats> | { error: string }, void>(
   REQUEST_METHODS.GET_GRPC_SERVICE_STATS,
   (params: { serviceName: string; uri?: string }) => {
+    refreshPendingDocuments();
     const service = providers.grpc.getService(params.serviceName, params.uri);
     if (!service) {
       return { error: `Service ${params.serviceName} not found` };
@@ -1221,23 +1336,22 @@ connection.onRequest<ReturnType<typeof providers.grpc.getServiceStats> | { error
   }
 );
 
-connection.onRequest(REQUEST_METHODS.MIGRATE_TO_PROTO3, (params: { uri: string }) => {
+connection.onRequest<
+  ReturnType<typeof providers.migration.prepareMigration> | ReturnType<typeof providers.migration.convertToProto3>,
+  void
+>(REQUEST_METHODS.MIGRATE_TO_PROTO3, (params: { uri: string; includeDiagnostics?: boolean }) => {
   const document = documents.get(params.uri);
-  if (!document) {
-    return [];
+  if (!document || isTextProtoDocument(document)) {
+    return params.includeDiagnostics ? { edits: [], blockedReason: 'Open a proto schema before migrating.' } : [];
   }
-  const file = providers.parser.parse(document.getText(), params.uri);
-  return providers.migration.convertToProto3(file, document.getText(), params.uri);
+  const file = currentFile(document);
+  const plan = providers.migration.prepareMigration(file, document.getText(), params.uri, providers.analyzer);
+  return params.includeDiagnostics ? plan : plan.edits;
 });
 
 // Documentation preview
 connection.onRequest(REQUEST_METHODS.GET_DOCUMENTATION, (params: { uri: string }) => {
-  // Refresh analyzer state for current document to get latest content
-  const document = documents.get(params.uri);
-  if (document) {
-    const file = providers.parser.parse(document.getText(), params.uri);
-    providers.analyzer.updateFile(params.uri, file);
-  }
+  refreshPendingDocuments();
   return providers.documentation.getDocumentation(params.uri);
 });
 

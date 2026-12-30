@@ -1,3 +1,4 @@
+import * as path from 'path';
 import { createMockVscode, createMockTextEditor, createMockChildProcess } from '../../__tests__/testUtils';
 
 const mockVscode = createMockVscode();
@@ -25,7 +26,7 @@ describe('CodegenManager', () => {
   let manager: CodegenManager;
   let mockOutputChannel: ReturnType<typeof mockVscode.window.createOutputChannel>;
 
-  function setupConfig(profiles: Record<string, unknown>, protocPath = 'protoc') {
+  function setupConfig(profiles: Record<string, unknown>, protocPath: unknown = 'protoc') {
     const configGet = jest.fn((key: string, defaultValue?: unknown) => {
       if (key === 'codegen.profiles') {
         return profiles;
@@ -49,7 +50,11 @@ describe('CodegenManager', () => {
     jest.useFakeTimers({ doNotFake: ['setImmediate'] });
     mockOutputChannel = mockVscode.window.createOutputChannel();
     mockVscode.window.activeTextEditor = undefined;
-    mockVscode.workspace.workspaceFolders = [{ uri: { fsPath: '/test/workspace' } }];
+    const workspace = { uri: mockVscode.Uri.file('/test/workspace') };
+    mockVscode.workspace.workspaceFolders = [workspace];
+    mockVscode.workspace.getWorkspaceFolder.mockImplementation(({ fsPath }) =>
+      fsPath.startsWith('/test/workspace/') ? workspace : undefined
+    );
     manager = new CodegenManager(mockOutputChannel);
   });
 
@@ -158,10 +163,14 @@ describe('CodegenManager', () => {
         await flushPromisesAndTimers();
         await promise;
         expect(mockVscode.workspace.getConfiguration).toHaveBeenCalledWith('protobuf', uri);
-        expect(mockSpawn).toHaveBeenCalledWith('protoc', ['--go_out=/second workspace/gen/go', uri.fsPath], {
-          cwd: '/second workspace',
-          shell: false,
-        });
+        expect(mockSpawn).toHaveBeenCalledWith(
+          'protoc',
+          ['--proto_path=/second workspace', '--go_out=/second workspace/gen/go', uri.fsPath],
+          {
+            cwd: '/second workspace',
+            shell: false,
+          }
+        );
       });
 
       it('should run protoc with substituted variables', async () => {
@@ -180,7 +189,7 @@ describe('CodegenManager', () => {
 
         expect(mockSpawn).toHaveBeenCalledWith(
           'protoc',
-          ['--go_out=/test/workspace/gen/go', '/test/workspace/protos/user.proto'],
+          ['--proto_path=/test/workspace', '--go_out=/test/workspace/gen/go', '/test/workspace/protos/user.proto'],
           expect.objectContaining({ shell: false })
         );
       });
@@ -198,14 +207,14 @@ describe('CodegenManager', () => {
 
         expect(mockSpawn).toHaveBeenCalledWith(
           'protoc',
-          ['--go_out=/test/workspace/gen/go', '/test/workspace/other/service.proto'],
+          ['--proto_path=/test/workspace', '--go_out=/test/workspace/gen/go', '/test/workspace/other/service.proto'],
           expect.any(Object)
         );
       });
 
       it('should show output channel when running', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', '', 0);
@@ -220,7 +229,7 @@ describe('CodegenManager', () => {
 
       it('should log command to output channel', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', '', 0);
@@ -235,7 +244,7 @@ describe('CodegenManager', () => {
 
       it('should show success message when codegen completes successfully', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('Generated successfully', '', 0);
@@ -251,7 +260,7 @@ describe('CodegenManager', () => {
 
       it('should show error message when codegen fails', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', 'Error: missing import', 1);
@@ -269,7 +278,7 @@ describe('CodegenManager', () => {
 
       it('should handle process spawn error', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', '', 0, new Error('spawn ENOENT'));
@@ -287,7 +296,7 @@ describe('CodegenManager', () => {
 
       it('should capture stdout to output channel', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('stdout output', '', 0);
@@ -302,7 +311,7 @@ describe('CodegenManager', () => {
 
       it('should capture stderr to output channel', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', 'stderr output', 0);
@@ -318,7 +327,7 @@ describe('CodegenManager', () => {
       it('should use custom protoc path from config', async () => {
         setupConfig({ go: ['--go_out=gen', '${file}'] }, '/custom/path/to/protoc');
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', '', 0);
@@ -333,7 +342,7 @@ describe('CodegenManager', () => {
 
       it('should use workspace folder as cwd', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('go');
-        const mockEditor = createMockTextEditor({ uri: 'file:///test/file.proto' });
+        const mockEditor = createMockTextEditor({ uri: 'file:///test/workspace/file.proto' });
         mockVscode.window.activeTextEditor = mockEditor;
 
         const mockProc = createMockChildProcess('', '', 0);
@@ -381,6 +390,7 @@ describe('CodegenManager', () => {
         expect(mockSpawn).toHaveBeenCalledWith(
           'protoc',
           [
+            '--proto_path=/test/workspace',
             '/test/workspace',
             '/test/workspace/protos/api/user.proto',
             '/test/workspace/protos/api',
@@ -391,44 +401,198 @@ describe('CodegenManager', () => {
         );
       });
 
-      it('should handle missing file URI gracefully', async () => {
+      it('rejects file variables when no saved file is available', async () => {
         mockVscode.window.showQuickPick.mockResolvedValue('all-vars');
-        mockVscode.window.activeTextEditor = undefined;
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode();
+        await manager.generateCode({ scheme: 'untitled', fsPath: 'Untitled-1' } as never);
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('saved'));
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
 
-        const mockProc = createMockChildProcess('', '', 0);
-        mockSpawn.mockReturnValue(mockProc);
+      it('does not borrow a workspace for a standalone file opened alongside a project', async () => {
+        mockVscode.window.showQuickPick.mockResolvedValue('all-vars');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode(mockVscode.Uri.file('/standalone/file.proto') as never);
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('workspace folder'));
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
 
-        const codegenPromise = manager.generateCode();
-        await flushPromisesAndTimers();
-        await codegenPromise;
+      it('chooses a workspace before loading profiles when there is no editor, and respects cancellation', async () => {
+        const second = { uri: mockVscode.Uri.file('/other') };
+        mockVscode.workspace.workspaceFolders = [{ uri: mockVscode.Uri.file('/first') }, second];
+        const pick = jest.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(second);
+        Object.assign(mockVscode.window, { showWorkspaceFolderPick: pick });
+        setupConfig({ all: ['--java_out=${workspaceFolder}/gen', 'api.proto'] });
+        mockVscode.window.showQuickPick.mockResolvedValue('all');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode();
+        expect(mockVscode.workspace.getConfiguration).not.toHaveBeenCalled();
+        expect(mockSpawn).not.toHaveBeenCalled();
+        await manager.generateCode();
+        expect(mockVscode.workspace.getConfiguration).toHaveBeenCalledWith('protobuf', second.uri);
+        expect(mockSpawn).toHaveBeenCalledWith('protoc', ['--java_out=/other/gen', 'api.proto'], {
+          cwd: '/other',
+          shell: false,
+        });
+      });
 
+      it('only generates from a modified document after the user saves successfully', async () => {
+        const uri = mockVscode.Uri.file('/test/workspace/data.proto');
+        const document = { uri, isDirty: true, save: jest.fn() };
+        mockVscode.window.activeTextEditor = { document };
+        mockVscode.window.showQuickPick.mockResolvedValue('all-vars');
+        mockVscode.window.showWarningMessage.mockResolvedValueOnce(undefined).mockResolvedValue('Save and Generate');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode();
+        expect(document.save).not.toHaveBeenCalled();
+        expect(mockSpawn).not.toHaveBeenCalled();
+        document.save.mockResolvedValueOnce(false);
+        await manager.generateCode();
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('save'));
+        expect(mockSpawn).not.toHaveBeenCalled();
+        document.save.mockImplementationOnce(async () => {
+          document.isDirty = false;
+          return true;
+        });
+        await manager.generateCode();
+        expect(mockSpawn).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        { include: ['-I.'], expected: ['-I' + path.resolve('/test/workspace')] },
+        { include: ['-I', 'schemas'], expected: ['-I', path.resolve('/test/workspace/schemas')] },
+        { include: ['--proto_path=schemas'], expected: ['--proto_path=' + path.resolve('/test/workspace/schemas')] },
+        { include: ['--proto_path', '.'], expected: ['--proto_path', path.resolve('/test/workspace')] },
+        { include: [], expected: ['--proto_path=/test/workspace'] },
+      ])('matches an absolute source to a relative include $include', async ({ include, expected }) => {
+        setupConfig({ one: [...include, '--go_out=gen', '${fileDirname}/${fileBasename}'] });
+        mockVscode.window.showQuickPick.mockResolvedValue('one');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        const uri = mockVscode.Uri.file('/test/workspace/schemas/data.proto');
+        await manager.generateCode(uri as never);
+        expect(mockSpawn).toHaveBeenCalledWith('protoc', [...expected, '--go_out=gen', uri.fsPath], {
+          cwd: '/test/workspace',
+          shell: false,
+        });
+      });
+
+      it('does not silently turn a workspace-relative output into an absolute root path', async () => {
+        mockVscode.workspace.workspaceFolders = undefined;
+        mockVscode.window.showQuickPick.mockResolvedValue('all-vars');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode(mockVscode.Uri.file('/standalone/file.proto') as never);
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('workspace folder'));
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
+
+      it('supports standalone files when no workspace variables are needed', async () => {
+        setupConfig({ one: ['--python_out=gen', '${file}'] });
+        mockVscode.workspace.workspaceFolders = undefined;
+        mockVscode.window.showQuickPick.mockResolvedValue('one');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode(mockVscode.Uri.file('/standalone/file.proto') as never);
         expect(mockSpawn).toHaveBeenCalledWith(
           'protoc',
-          ['/test/workspace', '${file}', '${fileDirname}', '${fileBasename}', '${fileBasenameNoExtension}'],
+          ['--proto_path=/standalone', '--python_out=gen', '/standalone/file.proto'],
+          { cwd: '/standalone', shell: false }
+        );
+      });
+
+      it('expands protoc.path and each argument once without interpreting replacement syntax in paths', async () => {
+        const root = '/project $& $$';
+        const basename = 'price$&$$${fileBasename}';
+        const file = root + '/src/' + basename + '.proto';
+        setupConfig(
+          {
+            one: [
+              '--go_out=${workspaceFolder}/${fileBasenameNoExtension}',
+              '${file}',
+              '${fileDirname}/${fileBasename}',
+            ],
+          },
+          '${workspaceRoot}/bin/${workspaceFolderBasename}/protoc'
+        );
+        mockVscode.workspace.getWorkspaceFolder.mockReturnValueOnce({ uri: mockVscode.Uri.file(root) });
+        mockVscode.window.showQuickPick.mockResolvedValue('one');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode(mockVscode.Uri.file(file) as never);
+        expect(mockSpawn).toHaveBeenCalledWith(
+          root + '/bin/project $& $$/protoc',
+          ['--proto_path=' + root, '--go_out=' + root + '/' + basename, file, file],
+          { cwd: root, shell: false }
+        );
+      });
+
+      it.each(['-Ivendor', '--proto_path=vendor'])('respects explicit import path %s', async include => {
+        setupConfig({ one: [include, '--go_out=gen', '${file}'] });
+        mockVscode.window.showQuickPick.mockResolvedValue('one');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        await manager.generateCode(mockVscode.Uri.file('/test/workspace/file.proto') as never);
+        expect(mockSpawn).toHaveBeenCalledWith(
+          'protoc',
+          [include, '--go_out=gen', '/test/workspace/file.proto'],
           expect.any(Object)
         );
       });
 
-      it('should handle missing workspace folder', async () => {
-        mockVscode.workspace.workspaceFolders = undefined;
-        mockVscode.window.showQuickPick.mockResolvedValue('all-vars');
-        const mockEditor = createMockTextEditor({
-          uri: 'file:///standalone/file.proto',
-        });
-        mockVscode.window.activeTextEditor = mockEditor;
-
-        const mockProc = createMockChildProcess('', '', 0);
-        mockSpawn.mockReturnValue(mockProc);
-
-        const codegenPromise = manager.generateCode();
-        await flushPromisesAndTimers();
-        await codegenPromise;
-
+      it('allows a workspace profile with explicit files and environment-based compiler path without an editor', async () => {
+        setupConfig(
+          { all: ['--java_out=gen', 'api.proto', 'common.proto'] },
+          '${env:PROTOBUF_CODEGEN_TEST_BIN}/protoc'
+        );
+        mockVscode.window.showQuickPick.mockResolvedValue('all');
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        const env = jest.replaceProperty(process, 'env', { ...process.env, PROTOBUF_CODEGEN_TEST_BIN: '/tools $&' });
+        try {
+          await manager.generateCode();
+        } finally {
+          env.restore();
+        }
         expect(mockSpawn).toHaveBeenCalledWith(
-          'protoc',
-          expect.arrayContaining(['', '/standalone/file.proto']),
+          '/tools $&/protoc',
+          ['--java_out=gen', 'api.proto', 'common.proto'],
           expect.any(Object)
         );
+      });
+
+      it('does not spawn for malformed compiler paths or empty profiles', async () => {
+        mockVscode.window.showQuickPick.mockResolvedValue('profile');
+        setupConfig({ profile: ['foo.proto'] }, 123);
+        await manager.generateCode();
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(
+          expect.stringContaining('protobuf.protoc.path')
+        );
+        setupConfig({ profile: [] });
+        await manager.generateCode();
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('empty'));
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
+
+      it('does not launch a different binary when the configured environment variable is absent', async () => {
+        setupConfig({ all: ['--java_out=gen', 'api.proto'] }, '${env.PROTOBUF_CODEGEN_TEST_BIN}/protoc');
+        mockVscode.window.showQuickPick.mockResolvedValue('all');
+        const env = jest.replaceProperty(process, 'env', { ...process.env, PROTOBUF_CODEGEN_TEST_BIN: '' });
+        try {
+          await manager.generateCode();
+        } finally {
+          env.restore();
+        }
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(
+          expect.stringContaining('PROTOBUF_CODEGEN_TEST_BIN')
+        );
+        expect(mockSpawn).not.toHaveBeenCalled();
+      });
+
+      it('reports synchronous startup errors as a single failed invocation', async () => {
+        setupConfig({ all: ['--java_out=gen', 'api.proto'] });
+        mockVscode.window.showQuickPick.mockResolvedValue('all');
+        mockSpawn.mockImplementationOnce(() => {
+          throw new Error('Invalid argument');
+        });
+        await manager.generateCode();
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledTimes(1);
+        expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith('Failed to start protoc: Invalid argument');
       });
     });
   });

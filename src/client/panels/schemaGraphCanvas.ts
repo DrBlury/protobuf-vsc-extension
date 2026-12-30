@@ -126,7 +126,7 @@ function shorten(value, width, size = 12, bold = false) {
   return text.slice(0, low) + '…';
 }
 function typeLabel(f) {
-  return f.type + (f.repeated ? '[]' : f.optional ? '?' : '');
+  return f.type + (f.repeated ? '[]' : f.optional ? '?' : f.required ? '!' : '');
 }
 function sizeOf(node, index) {
   const fields = node.fields || [],
@@ -307,7 +307,7 @@ function drawEdge(layer, edge, points) {
     group,
     'title',
     {},
-    fullName(byId.get(edge.from)) + ' → ' + fullName(byId.get(edge.to)) + ' · ' + labelOf(edge)
+    qualifiedLabel(byId.get(edge.from)) + ' → ' + qualifiedLabel(byId.get(edge.to)) + ' · ' + labelOf(edge)
   );
   shape(group, 'path', {
     d: 'M -10 -4 L -1 0 L -10 4 Z',
@@ -327,10 +327,10 @@ function drawNode(layer, box) {
     'data-kind': n.kind,
     role: 'button',
     'aria-label':
-      n.kind + ' ' + fullName(n) + ', ' + count((n.fields || []).length, n.kind === 'service' ? 'method' : 'member'),
+      n.kind + ' ' + qualifiedLabel(n) + ', ' + count((n.fields || []).length, n.kind === 'service' ? 'method' : 'member'),
     tabindex: n.id === focused ? 0 : -1,
   });
-  shape(g, 'title', {}, fullName(n) + ' · Double-click or press Enter to open');
+  shape(g, 'title', {}, qualifiedLabel(n) + ' · Double-click or press Enter to open');
   shape(g, 'rect', {
     class: 'halo',
     x: -3,
@@ -370,7 +370,7 @@ function drawNode(layer, box) {
     { x: 53, y: 25, fill: 'var(--text)', 'font-family': sans, 'font-size': 15, 'font-weight': 650 },
     shorten(n.label, w - 63, 15, true)
   );
-  const owner = fullName(n).split('.').slice(0, -1).join('.') || 'No package';
+  const owner = ownerLabel(n) || 'No package';
   shape(
     g,
     'text',
@@ -473,7 +473,7 @@ function paintState() {
     halo.setAttribute('stroke', stroke);
   }
   for (const { group, path, edge } of edgeElements) {
-    const active = routeEdges.has(edge.from + '\0' + edge.to);
+    const active = routeEdges.has(edge);
     const related = inspected && (inspected === edge.from || inspected === edge.to);
     const accent = edge.kind.startsWith('rpc') ? 'var(--service)' : 'var(--message)';
     const stroke = active ? 'var(--path)' : related || edge.kind.startsWith('rpc') ? accent : 'var(--edge)';
@@ -510,6 +510,7 @@ async function render(preserveView) {
   const boxes = new Map(visible.map((node, index) => [node.id, sizeOf(node, index)]));
   const params = layoutGraph(boxes, links);
   $('graph').setAttribute('aria-busy', 'true');
+  $('graph').inert = true;
   try {
     const layout = await elk.layout(params.graph);
     if (version !== renderVersion) return;
@@ -576,7 +577,8 @@ async function render(preserveView) {
     bounds = { width: layout.width, height: layout.height };
     scene.replaceChildren(layer);
     $('graph').setAttribute('tabindex', '-1');
-    $('export').disabled = false;
+    $('graph').inert = listMode;
+    $('export').disabled = $('refresh').disabled;
     paintState();
     if (!preserveView || changed) fit();
     if (hadFocus) focusNode(focused);

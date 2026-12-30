@@ -8,40 +8,41 @@ import { CodeActionKind } from 'vscode-languageserver/node';
 
 import type {
   ProtoFile,
-  MessageDefinition,
+  MessageType,
   EnumDefinition,
   FieldDefinition,
   MapFieldDefinition,
   EnumValue,
   Range as AstRange,
 } from '../core/ast';
-import { MAX_FIELD_NUMBER } from '../core/ast';
+import { MAX_FIELD_NUMBER, messageTypesIn } from '../core/ast';
 import type { IProtoParser } from '../core/parserFactory';
 import { FIELD_NUMBER } from '../utils/constants';
-import { maskNonCode } from './sourceTokens';
+import { maskNonCode, sourceTokens } from './sourceTokens';
+import { TextDocument } from 'vscode-languageserver-textdocument';
 
 type RenumberTarget =
-  { kind: 'message'; name: string; node: MessageDefinition } | { kind: 'enum'; name: string; node: EnumDefinition };
+  { kind: 'message'; name: string; node: MessageType } | { kind: 'enum'; name: string; node: EnumDefinition };
 
 // The command picker and cursor requests use paths relative to the file,
 // e.g. Delivery.Item. A bare nested name can occur in multiple scopes.
 function declarations(file: ProtoFile): RenumberTarget[] {
   const targets: RenumberTarget[] = [];
-  function visit(messages: MessageDefinition[], enums: EnumDefinition[], prefix: string) {
+  function visit(messages: MessageType[], enums: EnumDefinition[], prefix: string) {
     for (const node of enums) {
       targets.push({ kind: 'enum', name: prefix + node.name, node });
     }
     for (const node of messages) {
       const name = prefix + node.name;
       targets.push({ kind: 'message', name, node });
-      visit(node.nestedMessages, node.nestedEnums, name + '.');
+      visit(messageTypesIn(node), node.nestedEnums, name + '.');
     }
   }
-  visit(file.messages, file.enums, '');
+  visit(messageTypesIn(file), file.enums, '');
   return targets;
 }
 
-function orderedFields(message: MessageDefinition) {
+function orderedFields(message: MessageType) {
   return [...message.fields, ...message.maps, ...message.oneofs.flatMap(o => o.fields)].sort(
     (a, b) => a.range.start.line - b.range.start.line || a.range.start.character - b.range.start.character
   );
@@ -80,11 +81,25 @@ export class RenumberProvider {
     }
   }
 
+  getDeclarationNames(file: ProtoFile, kind: RenumberTarget['kind']): string[] {
+    return declarations(file)
+      .filter(target => target.kind === kind)
+      .map(target => target.name);
+  }
+
+  getMessageAtPosition(file: ProtoFile, position: Position): string | null {
+    const target = this.targetAtPosition(file, position);
+    return target?.kind === 'message' ? target.name : null;
+  }
+
   /**
    * Renumber all fields in a message
    */
   renumberMessage(text: string, uri: string, messageName: string): TextEdit[] {
     const file = this.parser.parse(text, uri);
+    if (file.syntaxErrors?.length) {
+      return [];
+    }
     const message = this.findMessage(file, messageName);
 
     if (!message) {
@@ -99,18 +114,17 @@ export class RenumberProvider {
    */
   renumberDocument(text: string, uri: string, includeEnums = true): TextEdit[] {
     const file = this.parser.parse(text, uri);
+    if (file.syntaxErrors?.length) {
+      return [];
+    }
     const edits: TextEdit[] = [];
 
     const lines = text.split('\n');
-    // Renumber all messages
-    for (const message of file.messages) {
-      edits.push(...this.renumberMessageFieldsRecursive(lines, message, includeEnums));
-    }
-
-    // Renumber all enums
-    if (includeEnums) {
-      for (const enumDef of file.enums) {
-        edits.push(...this.renumberEnumValues(lines, enumDef));
+    for (const target of declarations(file)) {
+      if (target.kind === 'message') {
+        edits.push(...this.renumberMessageFields(lines, target.node));
+      } else if (includeEnums) {
+        edits.push(...this.renumberEnumValues(lines, target.node));
       }
     }
 
@@ -122,6 +136,9 @@ export class RenumberProvider {
    */
   renumberFromField(text: string, uri: string, position: Position): TextEdit[] {
     const file = this.parser.parse(text, uri);
+    if (file.syntaxErrors?.length) {
+      return [];
+    }
     const lines = text.split('\n');
 
     // Find which message contains this position
@@ -135,12 +152,34 @@ export class RenumberProvider {
 
     // Include the field containing the cursor and subsequent fields, even when
     // multiple declarations share a line or a declaration spans several lines.
-    const firstField = allFields.findIndex(
+    let firstField = allFields.findIndex(
       field =>
-        field.range.end.line > position.line ||
-        (field.range.end.line === position.line && field.range.end.character >= position.character)
+        field.nameRange.end.line > position.line ||
+        (field.nameRange.end.line === position.line && field.nameRange.end.character >= position.character)
     );
-    const fieldsToRenumber = firstField < 0 ? [] : allFields.slice(firstField);
+    if (firstField < 0) {
+      firstField = allFields.length;
+    }
+    // The built-in parser ends a field range at the tag. A cursor in its
+    // options is still in that field, even when a string contains a semicolon.
+    const previous = allFields[firstField - 1];
+    if (previous) {
+      const doc = TextDocument.create(uri, 'proto', 0, text);
+      const between = text.slice(doc.offsetAt(previous.nameRange.end), doc.offsetAt(position));
+      let depth = 0;
+      const complete = sourceTokens(between).some(token => {
+        if (token.text === '[') {
+          depth++;
+        } else if (token.text === ']') {
+          depth--;
+        }
+        return token.text === ';' && depth === 0;
+      });
+      if (!complete) {
+        firstField--;
+      }
+    }
+    const fieldsToRenumber = allFields.slice(firstField);
 
     if (fieldsToRenumber.length === 0) {
       return [];
@@ -183,6 +222,9 @@ export class RenumberProvider {
    */
   renumberEnum(text: string, uri: string, enumName: string): TextEdit[] {
     const file = this.parser.parse(text, uri);
+    if (file.syntaxErrors?.length) {
+      return [];
+    }
     const enumDef = this.findEnum(file, enumName);
 
     if (!enumDef) {
@@ -203,11 +245,48 @@ export class RenumberProvider {
       return this.settings.startNumber;
     }
 
-    const allFields = orderedFields(message);
-    const nextNumber = allFields.length
-      ? Math.max(...allFields.map(field => field.number)) + this.settings.increment
+    return this.nextFieldNumber(message);
+  }
+
+  private nextFieldNumber(message: MessageType, repair = false): number {
+    const fields = orderedFields(message);
+    const next = fields.length
+      ? fields.reduce((highest, field) => Math.max(highest, field.number), -Infinity) + this.settings.increment
       : this.settings.startNumber;
-    return this.skipReservedNumbers(nextNumber, this.getReservedRanges(message));
+    return this.skipReservedNumbers(next, this.getReservedRanges(message, repair));
+  }
+
+  /** Complete an unfinished declaration using the same scope and range rules as renumbering. */
+  suggestNumber(text: string, uri: string, position: Position, kind: RenumberTarget['kind']): number | undefined {
+    // An incomplete field can prevent either parser from returning its enclosing
+    // message. Omit only the unfinished line and close any still-open blocks.
+    const code = maskNonCode(text);
+    if (!code.split('\n')[position.line]?.trim()) {
+      return undefined;
+    }
+    const lines = text.split('\n');
+    lines[position.line] = '';
+    let depth = 0;
+    for (const char of code) {
+      if (char === '{') {
+        depth++;
+      } else if (char === '}') {
+        depth--;
+      }
+    }
+    const file = this.parser.parse(lines.join('\n') + '\n' + '}'.repeat(Math.max(0, depth)), uri);
+    const target = this.targetAtPosition(file, { line: position.line, character: 0 });
+    if (!target || target.kind !== kind) {
+      return undefined;
+    }
+    try {
+      return target.kind === 'enum' ? this.nextEnumNumber(target.node, true) : this.nextFieldNumber(target.node, true);
+    } catch (error) {
+      if (error instanceof NumberRangeError) {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -220,11 +299,17 @@ export class RenumberProvider {
     if (!enumDef) {
       return 0;
     }
-    const next = enumDef.values.length ? Math.max(...enumDef.values.map(v => v.number)) + this.settings.increment : 0;
-    return this.skipReservedNumbers(next, this.getEnumReservedRanges(enumDef), true);
+    return this.nextEnumNumber(enumDef);
   }
 
-  private renumberMessageFields(lines: string[], message: MessageDefinition): TextEdit[] {
+  private nextEnumNumber(enumDef: EnumDefinition, repair = false): number {
+    const next = enumDef.values.length
+      ? enumDef.values.reduce((highest, value) => Math.max(highest, value.number), -Infinity) + this.settings.increment
+      : 0;
+    return this.skipReservedNumbers(next, this.getEnumReservedRanges(enumDef, repair), true);
+  }
+
+  private renumberMessageFields(lines: string[], message: MessageType): TextEdit[] {
     const edits: TextEdit[] = [];
 
     const allFields = orderedFields(message);
@@ -243,26 +328,6 @@ export class RenumberProvider {
       }
 
       nextNumber += this.settings.increment;
-    }
-
-    return edits;
-  }
-
-  private renumberMessageFieldsRecursive(lines: string[], message: MessageDefinition, includeEnums = true): TextEdit[] {
-    const edits: TextEdit[] = [];
-
-    edits.push(...this.renumberMessageFields(lines, message));
-
-    // Recurse into nested messages
-    for (const nested of message.nestedMessages) {
-      edits.push(...this.renumberMessageFieldsRecursive(lines, nested, includeEnums));
-    }
-
-    // Renumber nested enums
-    if (includeEnums) {
-      for (const nested of message.nestedEnums) {
-        edits.push(...this.renumberEnumValues(lines, nested));
-      }
     }
 
     return edits;
@@ -335,28 +400,30 @@ export class RenumberProvider {
     declarationLines[0] = declarationLines[0]!.slice(start.character);
     // Mask comments to preserve source offsets while ignoring any '=' or
     // digits in them. Only search the portion after this declaration's name.
-    const source = declarationLines
-      .join('\n')
-      .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, comment => comment.replace(/[^\n]/g, ' '));
-    const match = /^\s*=\s*([+-]?(?:0[xX][0-9a-fA-F]+|\d+))\b/.exec(source);
+    const original = declarationLines.join('\n');
+    const source = maskNonCode(original);
+    const match = /^\s*=\s*(([+-]\s*)?(?:0[xX][0-9a-fA-F]+|\d+))\b/.exec(source);
     if (!match) {
       return null;
     }
-    const numberOffset = match[0].lastIndexOf(match[1]!);
-    const prefixLines = source.slice(0, numberOffset).split('\n');
-    const line = start.line + prefixLines.length - 1;
-    const character = prefixLines[prefixLines.length - 1]!.length + (prefixLines.length === 1 ? start.character : 0);
+    const numberOffset = match[0].length - match[1]!.length;
+    const positionAt = (offset: number) => {
+      const before = source.slice(0, offset).split('\n');
+      return {
+        line: start.line + before.length - 1,
+        character: before[before.length - 1]!.length + (before.length === 1 ? start.character : 0),
+      };
+    };
+    // A sign can be separated from an enum value by whitespace or comments.
+    const between = match[2] ? original.slice(numberOffset + 1, numberOffset + match[2].length) : '';
     return {
-      range: {
-        start: { line, character },
-        end: { line, character: character + match[1]!.length },
-      },
-      newText: newNumber.toString(),
+      range: { start: positionAt(numberOffset), end: positionAt(match[0].length) },
+      newText: between + newNumber.toString(),
     };
   }
 
-  private getEnumReservedRanges(enumDef: EnumDefinition): Array<{ start: number; end: number }> {
-    return this.settings.preserveReserved
+  private getEnumReservedRanges(enumDef: EnumDefinition, repair = false): Array<{ start: number; end: number }> {
+    return repair || this.settings.preserveReserved
       ? enumDef.reserved
           .flatMap(statement =>
             statement.ranges.map(range => ({
@@ -368,7 +435,7 @@ export class RenumberProvider {
       : [];
   }
 
-  private getReservedRanges(message: MessageDefinition, repair = false): Array<{ start: number; end: number }> {
+  private getReservedRanges(message: MessageType, repair = false): Array<{ start: number; end: number }> {
     const ranges =
       repair || this.settings.preserveReserved
         ? message.reserved.flatMap(reserved =>
@@ -501,7 +568,7 @@ export class RenumberProvider {
     return short.length === 1 ? short[0] : undefined;
   }
 
-  private findMessage(file: ProtoFile, name: string): MessageDefinition | null {
+  private findMessage(file: ProtoFile, name: string): MessageType | null {
     const target = this.namedTarget(file, 'message', name);
     return target?.kind === 'message' ? target.node : null;
   }
@@ -513,9 +580,17 @@ export class RenumberProvider {
 
   private targetAtPosition(file: ProtoFile, position: Position): RenumberTarget | undefined {
     // Children follow parents, so the last containing declaration wins.
-    return declarations(file)
+    const target = declarations(file)
       .reverse()
       .find(target => this.isPositionInRange(position, target.node.range));
+    // A nested extend block assigns tags to a different message.
+    if (
+      target?.kind === 'message' &&
+      target.node.extends?.some(extension => this.isPositionInRange(position, extension.range))
+    ) {
+      return undefined;
+    }
+    return target;
   }
 
   private isPositionInRange(position: Position, range: AstRange): boolean {
@@ -536,6 +611,9 @@ export class RenumberProvider {
    */
   getCodeActions(text: string, uri: string, range: Range): CodeAction[] {
     const file = this.parser.parse(text, uri);
+    if (file.syntaxErrors?.length) {
+      return [];
+    }
     const actions: CodeAction[] = [];
 
     const target = this.targetAtPosition(file, range.start);

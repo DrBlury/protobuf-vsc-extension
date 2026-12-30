@@ -62,6 +62,53 @@ describe('OptionInspectorProvider', () => {
     });
   });
 
+  it('coalesces unsaved edits to the active schema and cancels pending refreshes on disposal', async () => {
+    jest.useFakeTimers();
+    try {
+      const current = createMockTextEditor({ languageId: 'proto', uri: 'file:///test/current.proto' });
+      mockVscode.window.activeTextEditor = current;
+      const change = (mockVscode.workspace.onDidChangeTextDocument as jest.Mock).mock.calls[0][0];
+      const listener = jest.fn();
+      provider.onDidChangeTreeData(listener);
+      change({ document: createMockTextEditor({ uri: 'file:///test/other.proto' }).document });
+      await jest.advanceTimersByTimeAsync(500);
+      expect(listener).not.toHaveBeenCalled();
+      change({ document: current.document });
+      change({ document: current.document });
+      expect(listener).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(500);
+      expect(listener).toHaveBeenCalledTimes(1);
+      change({ document: current.document });
+      provider.dispose();
+      await jest.advanceTimersByTimeAsync(500);
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('drops superseded option responses and ranges from older text versions', async () => {
+    const current = createMockTextEditor({ languageId: 'proto' });
+    mockVscode.window.activeTextEditor = current;
+    let finish!: (value: unknown) => void;
+    mockClient.sendRequest.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          finish = resolve;
+        })
+    );
+    const first = provider.getChildren();
+    mockClient.sendRequest.mockResolvedValueOnce([{ name: 'latest', value: true, parent: 'File' }]);
+    expect((await provider.getChildren())[0]?.label).toBe('latest = true');
+    finish([{ name: 'old', value: true, parent: 'File' }]);
+    expect(await first).toEqual([]);
+    mockClient.sendRequest.mockImplementationOnce(async () => {
+      Object.assign(current.document, { version: 10 });
+      return [{ name: 'outdated', value: true, parent: 'File' }];
+    });
+    expect(await provider.getChildren()).toEqual([]);
+  });
+
   describe('getTreeItem', () => {
     it('should return the element as-is', () => {
       const item = new mockVscode.TreeItem('test', mockVscode.TreeItemCollapsibleState.None);

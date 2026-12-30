@@ -31,6 +31,12 @@ interface LinterAvailabilityResult {
   linter: string;
 }
 
+interface LintSession {
+  collection: vscode.DiagnosticCollection;
+  output(): vscode.OutputChannel;
+  begin(document: vscode.TextDocument): () => boolean;
+}
+
 /**
  * Registers all linter-related commands
  * @param context - The VS Code extension context
@@ -38,10 +44,29 @@ interface LinterAvailabilityResult {
  * @returns Array of disposables for registered commands
  */
 export function registerLinterCommands(context: vscode.ExtensionContext, client: LanguageClient): vscode.Disposable[] {
+  const latest = new WeakMap<vscode.TextDocument, symbol>();
+  let output: vscode.OutputChannel | undefined;
+  const session: LintSession = {
+    collection: vscode.languages.createDiagnosticCollection('protobuf-linter'),
+    output() {
+      if (!output) {
+        output = vscode.window.createOutputChannel('Protobuf Linter');
+        context.subscriptions.push(output);
+      }
+      return output;
+    },
+    // Both commands lint the file on disk. A later run or an edit invalidates its locations.
+    begin(document) {
+      const request = Symbol();
+      const version = document.version;
+      latest.set(document, request);
+      return () => latest.get(document) === request && !document.isClosed && document.version === version;
+    },
+  };
   return [
-    getLinterDiagnostics(),
-    registerRunExternalLinterOnSave(client),
-    registerRunExternalLinterCommand(context, client),
+    session.collection,
+    registerRunExternalLinterOnSave(client, session),
+    registerRunExternalLinterCommand(client, session),
     registerShowAvailableLintRulesCommand(context, client),
   ];
 }
@@ -49,7 +74,11 @@ export function registerLinterCommands(context: vscode.ExtensionContext, client:
 /**
  * Show error message with optional action buttons
  */
-async function showLinterError(message: string, errorInfo?: LinterResult['errorInfo']): Promise<void> {
+async function showLinterError(
+  session: LintSession,
+  message: string,
+  errorInfo?: LinterResult['errorInfo']
+): Promise<void> {
   const actions: string[] = [];
 
   if (errorInfo?.settingKey) {
@@ -58,45 +87,26 @@ async function showLinterError(message: string, errorInfo?: LinterResult['errorI
   actions.push('Show Output');
 
   const fullMessage = errorInfo?.suggestion ? `${message}\n\n💡 ${errorInfo.suggestion}` : message;
+  session.output().appendLine(fullMessage);
 
   const selection = await vscode.window.showErrorMessage(fullMessage, ...actions);
 
   if (selection === 'Open Settings' && errorInfo?.settingKey) {
     vscode.commands.executeCommand('workbench.action.openSettings', errorInfo.settingKey);
   } else if (selection === 'Show Output') {
-    vscode.commands.executeCommand('workbench.action.output.toggleOutput');
+    session.output().show(true);
   }
-}
-
-let linterDiagnostics: vscode.DiagnosticCollection | undefined;
-let linterOutputChannel: vscode.OutputChannel | undefined;
-
-function getLinterDiagnostics(): vscode.DiagnosticCollection {
-  if (!linterDiagnostics) {
-    linterDiagnostics = vscode.languages.createDiagnosticCollection('protobuf-linter');
-  }
-  return linterDiagnostics;
-}
-
-function getLinterOutputChannel(): vscode.OutputChannel {
-  if (!linterOutputChannel) {
-    linterOutputChannel = vscode.window.createOutputChannel('Protobuf Linter');
-  }
-  return linterOutputChannel;
 }
 
 function mapSeverity(severity?: number): vscode.DiagnosticSeverity {
+  // The server sends LSP severities (1–4). VS Code's enum starts at zero.
   switch (severity) {
-    case vscode.DiagnosticSeverity.Error:
     case 1:
       return vscode.DiagnosticSeverity.Error;
-    case vscode.DiagnosticSeverity.Information:
     case 3:
       return vscode.DiagnosticSeverity.Information;
-    case vscode.DiagnosticSeverity.Hint:
     case 4:
       return vscode.DiagnosticSeverity.Hint;
-    case vscode.DiagnosticSeverity.Warning:
     case 2:
     default:
       return vscode.DiagnosticSeverity.Warning;
@@ -135,8 +145,11 @@ function convertDiagnostics(diagnostics: unknown[] | undefined): vscode.Diagnost
     .filter((d): d is vscode.Diagnostic => d !== null);
 }
 
-function logLintDiagnostics(fileUri: vscode.Uri, diagnostics: vscode.Diagnostic[]): void {
-  const channel = getLinterOutputChannel();
+function logLintDiagnostics(
+  channel: vscode.OutputChannel,
+  fileUri: vscode.Uri,
+  diagnostics: vscode.Diagnostic[]
+): void {
   const timestamp = new Date().toISOString();
 
   channel.appendLine(`\n[${timestamp}] Lint results for ${fileUri.fsPath}`);
@@ -160,14 +173,16 @@ async function revealFirstDiagnostic(fileUri: vscode.Uri, diagnostic: vscode.Dia
   editor.revealRange(diagnostic.range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
 }
 
-function registerRunExternalLinterOnSave(client: LanguageClient): vscode.Disposable {
+function registerRunExternalLinterOnSave(client: LanguageClient, session: LintSession): vscode.Disposable {
   return vscode.workspace.onDidSaveTextDocument(async document => {
     if (document.languageId !== 'proto') {
       return;
     }
 
+    const current = session.begin(document);
     const config = vscode.workspace.getConfiguration('protobuf.externalLinter', document.uri);
     if (!config.get<boolean>('enabled', false) || !config.get<boolean>('runOnSave', true)) {
+      session.collection.delete(document.uri);
       return;
     }
 
@@ -176,25 +191,34 @@ function registerRunExternalLinterOnSave(client: LanguageClient): vscode.Disposa
         uri: document.uri.toString(),
       })) as LinterResult;
 
+      if (!current()) {
+        return;
+      }
       if (!result.success) {
-        getLinterOutputChannel().appendLine(
-          `External linter failed for ${document.uri.fsPath}: ${result.errorInfo?.message || result.error || ERROR_MESSAGES.UNKNOWN_ERROR}`
-        );
+        session
+          .output()
+          .appendLine(
+            `External linter failed for ${document.uri.fsPath}: ${result.errorInfo?.message || result.error || ERROR_MESSAGES.UNKNOWN_ERROR}`
+          );
         return;
       }
 
       const diagnostics = convertDiagnostics(result.diagnostics);
-      const collection = getLinterDiagnostics();
       if (diagnostics.length === 0) {
-        collection.delete(document.uri);
+        session.collection.delete(document.uri);
       } else {
-        collection.set(document.uri, diagnostics);
-        logLintDiagnostics(document.uri, diagnostics);
+        session.collection.set(document.uri, diagnostics);
+        logLintDiagnostics(session.output(), document.uri, diagnostics);
       }
     } catch (error) {
-      getLinterOutputChannel().appendLine(
-        `External linter failed for ${document.uri.fsPath}: ${error instanceof Error ? error.message : String(error)}`
-      );
+      if (!current()) {
+        return;
+      }
+      session
+        .output()
+        .appendLine(
+          `External linter failed for ${document.uri.fsPath}: ${error instanceof Error ? error.message : String(error)}`
+        );
     }
   });
 }
@@ -202,20 +226,22 @@ function registerRunExternalLinterOnSave(client: LanguageClient): vscode.Disposa
 /**
  * Registers the run external linter command
  * Runs buf, protolint, or api-linter on the current proto file
- * @param context - The VS Code extension context
  * @param client - The language client instance
+ * @param session - Shared results and request state for manual and automatic linting
  * @returns A disposable for the registered command
  */
-function registerRunExternalLinterCommand(
-  _context: vscode.ExtensionContext,
-  client: LanguageClient
-): vscode.Disposable {
+function registerRunExternalLinterCommand(client: LanguageClient, session: LintSession): vscode.Disposable {
   return vscode.commands.registerCommand('protobuf.runExternalLinter', async () => {
     const editor = vscode.window.activeTextEditor;
     if (!editor || editor.document.languageId !== 'proto') {
       vscode.window.showWarningMessage(VALIDATION_MESSAGES.NO_PROTO_FILE);
       return;
     }
+    if (editor.document.isDirty || editor.document.isUntitled) {
+      vscode.window.showWarningMessage('Save this file before running the external linter.');
+      return;
+    }
+    const current = session.begin(editor.document);
 
     try {
       // First check if linter is available
@@ -224,6 +250,9 @@ function registerRunExternalLinterCommand(
         {}
       )) as LinterAvailabilityResult;
 
+      if (!current()) {
+        return;
+      }
       if (!availability.available) {
         const configureAction = 'Configure Linter';
         const selection = await vscode.window.showWarningMessage(
@@ -244,17 +273,19 @@ function registerRunExternalLinterCommand(
         uri: editor.document.uri.toString(),
       })) as LinterResult;
 
+      if (!current()) {
+        return;
+      }
       if (result.success) {
         const diagnostics = convertDiagnostics(result.diagnostics);
         const count = Math.max(result.issueCount ?? 0, diagnostics.length);
-        const diagnosticsCollection = getLinterDiagnostics();
 
         if (count === 0) {
-          diagnosticsCollection.delete(editor.document.uri);
+          session.collection.delete(editor.document.uri);
           vscode.window.showInformationMessage(SUCCESS_MESSAGES.LINTER_PASSED);
         } else {
-          diagnosticsCollection.set(editor.document.uri, diagnostics);
-          logLintDiagnostics(editor.document.uri, diagnostics);
+          session.collection.set(editor.document.uri, diagnostics);
+          logLintDiagnostics(session.output(), editor.document.uri, diagnostics);
 
           const selection = await vscode.window.showInformationMessage(
             SUCCESS_MESSAGES.LINTER_FOUND_ISSUES(count),
@@ -265,20 +296,23 @@ function registerRunExternalLinterCommand(
 
           if (selection === 'Show Problems') {
             vscode.commands.executeCommand('workbench.action.problems.focus');
-          } else if (selection === 'Go to first issue' && diagnostics.length > 0) {
+          } else if (selection === 'Go to first issue' && diagnostics.length > 0 && current()) {
             await revealFirstDiagnostic(editor.document.uri, diagnostics[0]!);
           } else if (selection === 'View Lint Output') {
-            getLinterOutputChannel().show(true);
+            session.output().show(true);
           }
         }
       } else {
         // Build detailed error message
         const errorMessage = result.errorInfo?.message || result.error || ERROR_MESSAGES.UNKNOWN_ERROR;
-        await showLinterError(`${ERROR_MESSAGES.LINTER_ERROR}: ${errorMessage}`, result.errorInfo);
+        await showLinterError(session, `${ERROR_MESSAGES.LINTER_ERROR}: ${errorMessage}`, result.errorInfo);
       }
     } catch (error) {
+      if (!current()) {
+        return;
+      }
       const errorMessage = error instanceof Error ? error.message : String(error);
-      await showLinterError(`${ERROR_MESSAGES.LINTER_ERROR}: ${errorMessage}`, {
+      await showLinterError(session, `${ERROR_MESSAGES.LINTER_ERROR}: ${errorMessage}`, {
         message: errorMessage,
         suggestion: 'Make sure the language server is running and the linter is properly configured.',
         settingKey: 'protobuf.externalLinter',

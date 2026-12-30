@@ -3,17 +3,19 @@ import { sourceTokens } from './sourceTokens';
 
 /** Folding ranges for blocks and block comments, ignoring braces in strings and comments. */
 export function getFoldingRanges(text: string): FoldingRange[] {
-  const ranges: FoldingRange[] = [];
+  const ranges = new Map<number, FoldingRange>();
   const blocks: number[] = [];
   let line = 0;
   let offset = 0;
 
   const add = (startLine: number, endLine: number, kind: FoldingRangeKind) => {
-    if (endLine > startLine) {
-      ranges.push({ startLine, endLine, kind });
+    // VS Code has one fold control per line. A nested inline declaration
+    // should not hide the enclosing block's full range.
+    if (endLine > (ranges.get(startLine)?.endLine ?? startLine)) {
+      ranges.set(startLine, { startLine, endLine, kind });
     }
   };
-  const countLines = (value: string) => value.split('\n').length - 1;
+  const countLines = (value: string) => value.match(/\r\n|[\r\n]/g)?.length ?? 0;
 
   for (const token of sourceTokens(text)) {
     line += countLines(text.slice(offset, token.start));
@@ -30,5 +32,5 @@ export function getFoldingRanges(text: string): FoldingRange[] {
     }
   }
 
-  return ranges;
+  return [...ranges.values()];
 }

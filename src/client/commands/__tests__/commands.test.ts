@@ -43,6 +43,7 @@ const mockVscode = vscode as unknown as {
     showInformationMessage: jest.Mock;
     showErrorMessage: jest.Mock;
     showQuickPick: jest.Mock;
+    showWorkspaceFolderPick: jest.Mock;
     showTextDocument: jest.Mock;
     createOutputChannel: jest.Mock;
   };
@@ -168,6 +169,56 @@ describe('Client Commands', () => {
   });
 
   describe('Compile Commands', () => {
+    beforeEach(() => {
+      mockVscode.window.showWorkspaceFolderPick = jest.fn();
+    });
+
+    it.each(['unsaved', 'edited before compilation', 'closed during compilation'])(
+      'avoids reporting an obsolete compilation as successful when the file is %s',
+      async state => {
+        const editor = createMockTextEditor();
+        editor.document.isDirty = state === 'unsaved';
+        mockVscode.window.activeTextEditor = editor;
+        mockClient.sendRequest
+          .mockImplementationOnce(async () => {
+            if (state === 'edited before compilation') {
+              editor.document.version++;
+              editor.document.isDirty = true;
+            }
+            return true;
+          })
+          .mockImplementationOnce(async () => {
+            editor.document.isClosed = true;
+            return { success: true };
+          });
+        registerCompileCommands(mockContext, mockClient);
+        const handler = mockVscode.commands.registerCommand.mock.calls.find(
+          ([name]) => name === 'protobuf.compileFile'
+        )![1];
+        await handler();
+        expect(mockClient.sendRequest).toHaveBeenCalledTimes(
+          state === 'unsaved' ? 0 : state === 'edited before compilation' ? 1 : 2
+        );
+        expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
+        expect(mockVscode.window.showWarningMessage).toHaveBeenCalled();
+      }
+    );
+
+    it('shows the compiler failure even when only warnings have parsed locations', async () => {
+      mockVscode.window.activeTextEditor = createMockTextEditor();
+      mockClient.sendRequest.mockResolvedValueOnce(true).mockResolvedValueOnce({
+        success: false,
+        stderr: 'api.proto:3:7: warning: unused import\nplugin failed with status 1',
+        errors: [{ file: 'api.proto', line: 3, column: 7, message: 'unused import', severity: 'warning' }],
+      });
+      registerCompileCommands(mockContext, mockClient);
+      const handler = mockVscode.commands.registerCommand.mock.calls.find(
+        ([name]) => name === 'protobuf.compileFile'
+      )![1];
+      await handler();
+      expect(mockVscode.window.showErrorMessage.mock.calls[0][0]).toContain('plugin failed with status 1');
+    });
+
     it('should register compile file and all commands', () => {
       const disposables = registerCompileCommands(mockContext, mockClient);
 
@@ -195,7 +246,9 @@ describe('Client Commands', () => {
 
       await compileFileHandler();
 
-      expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.IS_PROTOC_AVAILABLE, {});
+      expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.IS_PROTOC_AVAILABLE, {
+        uri: 'file://test.proto',
+      });
       expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.COMPILE_FILE, {
         uri: 'file://test.proto',
       });
@@ -265,11 +318,50 @@ describe('Client Commands', () => {
 
       await compileAllHandler();
 
-      expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.IS_PROTOC_AVAILABLE, {});
+      expect(mockVscode.window.showWorkspaceFolderPick).not.toHaveBeenCalled();
+      expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.IS_PROTOC_AVAILABLE, {
+        workspaceRoot: '/test/workspace',
+      });
       expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.COMPILE_ALL, {
         workspaceRoot: '/test/workspace',
       });
       expect(mockVscode.window.showInformationMessage).toHaveBeenCalledWith(SUCCESS_MESSAGES.COMPILED_ALL(5));
+    });
+
+    it('checks protoc and compiles only the selected workspace folder', async () => {
+      const selected = { uri: { fsPath: '/test/second project' } };
+      mockVscode.workspace.workspaceFolders = [{ uri: { fsPath: '/test/first' } }, selected];
+      mockVscode.window.showWorkspaceFolderPick.mockResolvedValueOnce(selected);
+      mockClient.sendRequest.mockResolvedValueOnce(true).mockResolvedValueOnce({ success: true, fileCount: 2 });
+      registerCompileCommands(mockContext, mockClient);
+      const handler = mockVscode.commands.registerCommand.mock.calls.find(
+        ([name]) => name === 'protobuf.compileAll'
+      )![1];
+
+      await handler();
+
+      expect(mockVscode.window.showWorkspaceFolderPick).toHaveBeenCalledTimes(1);
+      expect(mockClient.sendRequest.mock.calls).toEqual([
+        [REQUEST_METHODS.IS_PROTOC_AVAILABLE, { workspaceRoot: selected.uri.fsPath }],
+        [REQUEST_METHODS.COMPILE_ALL, { workspaceRoot: selected.uri.fsPath }],
+      ]);
+      expect(mockVscode.window.showInformationMessage).toHaveBeenCalledWith(SUCCESS_MESSAGES.COMPILED_ALL(2));
+    });
+
+    it('stops without contacting protoc when workspace selection is cancelled', async () => {
+      mockVscode.workspace.workspaceFolders = [{ uri: { fsPath: '/test/first' } }, { uri: { fsPath: '/test/second' } }];
+      mockVscode.window.showWorkspaceFolderPick.mockResolvedValueOnce(undefined);
+      registerCompileCommands(mockContext, mockClient);
+      const handler = mockVscode.commands.registerCommand.mock.calls.find(
+        ([name]) => name === 'protobuf.compileAll'
+      )![1];
+
+      await handler();
+
+      expect(mockVscode.window.showWorkspaceFolderPick).toHaveBeenCalledTimes(1);
+      expect(mockClient.sendRequest).not.toHaveBeenCalled();
+      expect(mockVscode.window.showErrorMessage).not.toHaveBeenCalled();
+      expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
     });
 
     it('should handle no workspace folders for compile all', async () => {
@@ -324,6 +416,19 @@ describe('Client Commands', () => {
   });
 
   describe('Breaking Changes Commands', () => {
+    it('does not send a Git diff snapshot to a language server that only tracks files', async () => {
+      mockVscode.window.activeTextEditor = {
+        document: {
+          languageId: 'proto',
+          uri: { scheme: 'protobuf-diff', toString: () => 'protobuf-diff:/old/test.proto' },
+        },
+      };
+      registerBreakingCommands(mockContext, mockClient);
+      await mockVscode.commands.registerCommand.mock.calls[0][1]();
+      expect(mockClient.sendRequest).not.toHaveBeenCalled();
+      expect(mockVscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('current file'));
+    });
+
     it('should register breaking changes command', () => {
       const disposables = registerBreakingCommands(mockContext, mockClient);
 
@@ -351,7 +456,7 @@ describe('Client Commands', () => {
       mockVscode.window.activeTextEditor = {
         document: {
           languageId: 'proto',
-          uri: { toString: () => 'file://test.proto' },
+          uri: { scheme: 'file', toString: () => 'file://test.proto' },
         },
       };
       mockClient.sendRequest.mockResolvedValue({
@@ -374,7 +479,7 @@ describe('Client Commands', () => {
       mockVscode.window.activeTextEditor = {
         document: {
           languageId: 'proto',
-          uri: { toString: () => 'file://test.proto' },
+          uri: { scheme: 'file', toString: () => 'file://test.proto' },
         },
       };
       mockClient.sendRequest.mockResolvedValue({
@@ -399,7 +504,7 @@ describe('Client Commands', () => {
 
     it('never reports success for a skipped comparison, and can open the baseline settings', async () => {
       mockVscode.window.activeTextEditor = {
-        document: { languageId: 'proto', uri: { toString: () => 'file:///test.proto' } },
+        document: { languageId: 'proto', uri: { scheme: 'file', toString: () => 'file:///test.proto' } },
       };
       mockClient.sendRequest.mockResolvedValue({ status: 'unavailable', reason: 'Missing main' });
       mockVscode.window.showWarningMessage.mockResolvedValueOnce('Baseline settings');
@@ -418,7 +523,7 @@ describe('Client Commands', () => {
 
     it('refuses a response with no confirmed check', async () => {
       mockVscode.window.activeTextEditor = {
-        document: { languageId: 'proto', uri: { toString: () => 'file:///test.proto' } },
+        document: { languageId: 'proto', uri: { scheme: 'file', toString: () => 'file:///test.proto' } },
       };
       mockClient.sendRequest.mockResolvedValue({ changes: [] });
       registerBreakingCommands(mockContext, mockClient);
@@ -431,7 +536,7 @@ describe('Client Commands', () => {
       const document = {
         version: 1,
         languageId: 'proto',
-        uri: { path: '/test.proto', toString: () => 'file:///test.proto' },
+        uri: { scheme: 'file', path: '/test.proto', toString: () => 'file:///test.proto' },
       };
       mockVscode.window.activeTextEditor = { document };
       mockClient.sendRequest.mockResolvedValue({
@@ -471,7 +576,7 @@ describe('Client Commands', () => {
       mockVscode.window.activeTextEditor = {
         document: {
           languageId: 'proto',
-          uri: { toString: () => 'file://test.proto' },
+          uri: { scheme: 'file', toString: () => 'file://test.proto' },
         },
       };
       mockClient.sendRequest.mockRejectedValue(new Error('Connection failed'));
@@ -584,6 +689,105 @@ describe('Client Commands', () => {
       expect(mockVscode.workspace.getConfiguration).toHaveBeenCalledWith('protobuf.externalLinter', document.uri);
       expect(mockClient.sendRequest).toHaveBeenCalledWith(REQUEST_METHODS.RUN_EXTERNAL_LINTER, {
         uri: 'vscode-remote://ssh-remote+host/workspace/test.proto',
+      });
+    });
+
+    describe('external linter results', () => {
+      const finding = {
+        range: { start: { line: 1, character: 2 }, end: { line: 1, character: 5 } },
+        message: 'Unexpected field name',
+        severity: 2,
+      };
+
+      function setup() {
+        const editor = createMockTextEditor();
+        mockVscode.window.activeTextEditor = editor;
+        mockVscode.workspace.getConfiguration.mockReturnValue({ get: () => true });
+        const [collection] = registerLinterCommands(mockContext, mockClient);
+        const save = mockVscode.workspace.onDidSaveTextDocument.mock.calls.at(-1)![0];
+        const run = mockVscode.commands.registerCommand.mock.calls.find(
+          ([name]) => name === 'protobuf.runExternalLinter'
+        )![1];
+        return { document: editor.document, collection: collection as vscode.DiagnosticCollection, save, run };
+      }
+
+      it('keeps LSP severities when converting findings to VS Code problems', async () => {
+        const { save, document, collection } = setup();
+        mockClient.sendRequest.mockResolvedValue({
+          success: true,
+          diagnostics: [1, 2, 3, 4].map(severity => ({ ...finding, severity })),
+        });
+        await save(document);
+        expect(collection.set).toHaveBeenCalledWith(
+          document.uri,
+          [
+            vscode.DiagnosticSeverity.Error,
+            vscode.DiagnosticSeverity.Warning,
+            vscode.DiagnosticSeverity.Information,
+            vscode.DiagnosticSeverity.Hint,
+          ].map(severity => expect.objectContaining({ severity }))
+        );
+      });
+
+      it('does not replace a newer clean result with a late save response', async () => {
+        const { save, document, collection } = setup();
+        let finish!: (value: unknown) => void;
+        mockClient.sendRequest
+          .mockReturnValueOnce(new Promise(resolve => (finish = resolve)))
+          .mockResolvedValueOnce({ success: true, diagnostics: [] });
+        const pending = save(document);
+        document.version++;
+        await save(document);
+        finish({ success: true, diagnostics: [finding] });
+        await pending;
+        expect(collection.delete).toHaveBeenCalledWith(document.uri);
+        expect(collection.set).not.toHaveBeenCalled();
+      });
+
+      it('keeps new manual findings when a save request finishes last for the same version', async () => {
+        const { save, run, document, collection } = setup();
+        let finish!: (value: unknown) => void;
+        mockClient.sendRequest
+          .mockReturnValueOnce(new Promise(resolve => (finish = resolve)))
+          .mockResolvedValueOnce({ available: true })
+          .mockResolvedValueOnce({ success: true, diagnostics: [finding] });
+        const pending = save(document);
+        await run();
+        finish({ success: true, diagnostics: [] });
+        await pending;
+        expect(collection.set).toHaveBeenCalledTimes(1);
+        expect(collection.delete).not.toHaveBeenCalled();
+      });
+
+      it('opens the actual linter output with the reported failure', async () => {
+        const { run } = setup();
+        mockClient.sendRequest
+          .mockResolvedValueOnce({ available: true })
+          .mockResolvedValueOnce({ success: false, error: 'Invalid buf.yaml' });
+        mockVscode.window.showErrorMessage.mockResolvedValueOnce('Show Output');
+        await run();
+        const channel = mockVscode.window.createOutputChannel.mock.results[0].value;
+        expect(channel.appendLine).toHaveBeenCalledWith(expect.stringContaining('Invalid buf.yaml'));
+        expect(channel.show).toHaveBeenCalledWith(true);
+      });
+
+      it('ignores a stale manual response after editing the schema', async () => {
+        const { run, document, collection } = setup();
+        mockClient.sendRequest.mockResolvedValueOnce({ available: true }).mockImplementationOnce(async () => {
+          document.version++;
+          return { success: true, diagnostics: [finding] };
+        });
+        await run();
+        expect(collection.set).not.toHaveBeenCalled();
+        expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
+      });
+
+      it('does not report a clean saved copy as a clean unsaved document', async () => {
+        const { run, document } = setup();
+        document.isDirty = true;
+        await run();
+        expect(mockClient.sendRequest).not.toHaveBeenCalled();
+        expect(mockVscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('Save'));
       });
     });
 
@@ -749,6 +953,29 @@ describe('Client Commands', () => {
       expect(mockVscode.workspace.applyEdit).not.toHaveBeenCalled();
     });
 
+    it('reviews a split negative enum number only when the edit preserves its comments', async () => {
+      const { handler } = setupPreview();
+      const text = 'enum E { FIRST = - // preserve\r\n 0xA; }';
+      const editor = createMockTextEditor({ text });
+      mockVscode.window.activeTextEditor = editor;
+      const range = { start: { line: 0, character: text.indexOf('-') }, end: { line: 1, character: 4 } };
+      const newText = ' // preserve\r\n 0';
+      mockClient.sendRequest.mockResolvedValueOnce([{ range, newText }]);
+      mockVscode.window.showWarningMessage.mockResolvedValueOnce('Apply changes');
+      await handler();
+      expect(mockVscode.window.showWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining('Renumber'),
+        expect.objectContaining({ detail: expect.stringMatching(/FIRST\s+-0xA → 0/) }),
+        'Apply changes',
+        'Review changes'
+      );
+      expect(mockVscode.workspace.applyEdit).toHaveBeenCalledTimes(1);
+      mockClient.sendRequest.mockResolvedValueOnce([{ range, newText: '0' }]);
+      await handler();
+      expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('Could not match'));
+      expect(mockVscode.workspace.applyEdit).toHaveBeenCalledTimes(1);
+    });
+
     it('reports exhausted tag ranges and does not apply partial edits', async () => {
       const { handler } = setupPreview();
       const reason = 'No available field number remains within the valid protobuf range.';
@@ -910,6 +1137,55 @@ describe('Client Commands', () => {
   });
 
   describe('registerAllCommands', () => {
+    function registerMigration() {
+      mockVscode.window.activeTextEditor = createMockTextEditor();
+      registerAllCommands(mockContext, mockClient);
+      return mockVscode.commands.registerCommand.mock.calls.find(([name]) => name === 'protobuf.migrateToProto3')![1];
+    }
+
+    it('explains an unsupported migration without editing or reporting a no-op', async () => {
+      const migrate = registerMigration();
+      mockClient.sendRequest.mockResolvedValue({ edits: [], blockedReason: 'Enum Status must start with zero.' });
+      await migrate();
+      expect(mockClient.sendRequest).toHaveBeenCalledWith(
+        'protobuf/migrateToProto3',
+        expect.objectContaining({ includeDiagnostics: true })
+      );
+      expect(mockVscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('Enum Status'));
+      expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
+      expect(mockVscode.workspace.applyEdit).not.toHaveBeenCalled();
+    });
+
+    it('reports failed migration requests and rejected edits', async () => {
+      const migrate = registerMigration();
+      mockClient.sendRequest.mockRejectedValueOnce(new Error('service unavailable'));
+      await migrate();
+      expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('service unavailable'));
+      mockClient.sendRequest.mockResolvedValueOnce({
+        edits: [{ range: { start: { line: 0, character: 10 }, end: { line: 0, character: 16 } }, newText: 'proto3' }],
+      });
+      mockVscode.workspace.applyEdit.mockResolvedValueOnce(false);
+      await migrate();
+      expect(mockVscode.workspace.applyEdit).toHaveBeenCalledTimes(1);
+      expect(mockVscode.window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('Could not apply'));
+      expect(mockVscode.window.showInformationMessage).not.toHaveBeenCalled();
+    });
+
+    it('applies edits to the active source and surfaces semantic changes only after success', async () => {
+      const migrate = registerMigration();
+      mockClient.sendRequest.mockResolvedValue({
+        edits: [{ range: { start: { line: 0, character: 10 }, end: { line: 0, character: 16 } }, newText: 'proto3' }],
+        warning: 'Review removed explicit defaults.',
+      });
+      mockVscode.workspace.applyEdit.mockResolvedValueOnce(true);
+      await migrate();
+      const edit = mockVscode.workspace.applyEdit.mock.calls[0]![0];
+      expect(edit.entries()).toEqual([
+        [mockVscode.window.activeTextEditor.document.uri.toString(), [expect.objectContaining({ newText: 'proto3' })]],
+      ]);
+      expect(mockVscode.window.showWarningMessage).toHaveBeenCalledWith(expect.stringContaining('explicit defaults'));
+    });
+
     it('does not apply stale migration edits after the source changes', async () => {
       const editor = createMockTextEditor();
       mockVscode.window.activeTextEditor = editor;
@@ -925,6 +1201,25 @@ describe('Client Commands', () => {
       await handler();
 
       expect(mockVscode.workspace.applyEdit).not.toHaveBeenCalled();
+    });
+
+    it('chooses the sorting edit over missing-import and disabled proposals', async () => {
+      const editor = createMockTextEditor();
+      mockVscode.window.activeTextEditor = editor;
+      const kind = { value: 'source.organizeImports' };
+      const sort = { kind, title: 'Organize imports (sort, dedupe, and group)', edit: new vscode.WorkspaceEdit() };
+      const add = { kind, title: 'Add missing imports', edit: new vscode.WorkspaceEdit() };
+      mockVscode.commands.executeCommand.mockResolvedValueOnce([
+        add,
+        { ...sort, disabled: { reason: 'unavailable' }, edit: new vscode.WorkspaceEdit() },
+        sort,
+      ]);
+      registerAllCommands(mockContext, mockClient);
+      const handler = mockVscode.commands.registerCommand.mock.calls.find(
+        ([name]) => name === 'protobuf.organizeImports'
+      )![1];
+      await handler();
+      expect(mockVscode.workspace.applyEdit.mock.calls[0]![0]).toBe(sort.edit);
     });
 
     it('discards stale organize-import edits and does not report success when applyEdit fails', async () => {

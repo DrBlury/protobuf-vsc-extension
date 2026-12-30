@@ -13,51 +13,66 @@ describe('DiagnosticsProvider Enhanced Features', () => {
   });
 
   describe('Deprecated Usage Detection', () => {
-    it('should detect usage of deprecated fields', async () => {
-      const content = `syntax = "proto3";
-package test.v1;
-
-message User {
-  string old_field = 1 [deprecated = true];
-  string new_field = 2;
-}
-
-message Profile {
-  User user = 1;
+    it('reports imported deprecated option fields and enum defaults at their uses only', async () => {
+      const defs = 'file:///workspace/opts.proto';
+      const text = `syntax="proto2"; package demo; import "google/protobuf/descriptor.proto";
+enum Status { OLD = 0 [deprecated=true]; NEW = 1; }
+message Rule { optional Status state = 1 [deprecated=true]; }
+message Scope { extend google.protobuf.MessageOptions { optional Rule rule = 51004; } }`;
+      providers.analyzer.updateFile(defs, providers.parser.parse(text, defs));
+      const uri = 'file:///workspace/main.proto';
+      const source = `syntax="proto2"; package demo; import "opts.proto";
+message Sample {
+  option (Scope.rule) = { state: NEW };
+  optional Status current=1 [default=OLD];
+  optional string label=2 [default="OLD"];
 }`;
-      const uri = 'file:///test.proto';
-      const file = providers.parser.parse(content, uri);
+      const file = providers.parser.parse(source, uri);
       providers.analyzer.updateFile(uri, file);
-
+      const diagnostics = () => providers.diagnostics.validate(uri, file, providers, source);
+      expect(await diagnostics()).toEqual([]);
       providers.diagnostics.updateSettings({ deprecatedUsage: true });
-      const diags = await providers.diagnostics.validate(uri, file, providers, content);
-
-      // Note: This test checks the diagnostic exists, actual implementation
-      // would need to track field usage more comprehensively
-      expect(diags.length).toBeGreaterThanOrEqual(0);
+      const result = await diagnostics();
+      expect(
+        result.map(d => [
+          d.code,
+          d.range.start.line,
+          source.split('\n')[d.range.start.line]!.slice(d.range.start.character, d.range.end.character),
+        ])
+      ).toEqual([
+        ['deprecated-field', 2, 'state'],
+        ['deprecated-enum-value', 3, 'OLD'],
+      ]);
+      const revised = text.replaceAll('[deprecated=true]', '');
+      providers.analyzer.updateFile(defs, providers.parser.parse(revised, defs));
+      expect(await diagnostics()).toEqual([]);
     });
 
-    it('should detect usage of deprecated enum values', async () => {
-      const content = `syntax = "proto3";
-package test.v1;
+    it('counts nested option extensions for unused imports and enclosing messages', async () => {
+      const defs = 'file:///workspace/tags.proto';
+      const text = `syntax="proto2"; package p; import "google/protobuf/descriptor.proto";
+message Info { extend google.protobuf.MessageOptions { optional string tag = 51003; } }`;
+      const file = providers.parser.parse(text, defs);
+      providers.analyzer.updateFile(defs, file);
+      const uri = 'file:///workspace/main.proto';
+      const source = 'syntax="proto2";package p; import "tags.proto"; message M {option (Info.tag)="tag";}';
+      const client = providers.parser.parse(source, uri);
+      providers.analyzer.updateFile(uri, client);
+      providers.diagnostics.updateSettings({ unusedSymbols: true });
+      const consumerResult = await providers.diagnostics.validate(uri, client, providers, source);
+      expect(consumerResult.filter(d => d.message.startsWith('Unused import'))).toEqual([]);
+      const result = await providers.diagnostics.validate(defs, file, providers, text);
+      expect(result.filter(d => d.code === 'unused-symbol')).toEqual([]);
+    });
 
-enum Status {
-  STATUS_UNSPECIFIED = 0;
-  STATUS_OLD = 1 [deprecated = true];
-  STATUS_NEW = 2;
-}
-
-message User {
-  Status status = 1;
-}`;
-      const uri = 'file:///test.proto';
-      const file = providers.parser.parse(content, uri);
+    it('does not mark an unrelated type reference as a use of a deprecated field', async () => {
+      const text =
+        'syntax="proto3";message Model {} message Container { string Model=1 [deprecated=true]; Model current=2;}';
+      const uri = 'file:///workspace/test.proto';
+      const file = providers.parser.parse(text, uri);
       providers.analyzer.updateFile(uri, file);
-
       providers.diagnostics.updateSettings({ deprecatedUsage: true });
-      const diags = await providers.diagnostics.validate(uri, file, providers, content);
-
-      expect(diags.length).toBeGreaterThanOrEqual(0);
+      expect(await providers.diagnostics.validate(uri, file, providers, text)).toEqual([]);
     });
   });
 

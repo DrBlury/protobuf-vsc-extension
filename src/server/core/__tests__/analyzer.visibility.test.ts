@@ -160,6 +160,61 @@ message Holder { Inner nested = 1; Value foreign = 2; }`
     expect(analyzer.resolveImportToUri(secondUser, 'shared/types.proto')).toBe(second);
   });
 
+  it('keeps the active workspace first when both projects have the same include layout', () => {
+    analyzer.setWorkspaceRoots(['/workspace/a', '/workspace/b']);
+    const paths = ['/workspace/a/vendor', '/workspace/b/vendor'];
+    analyzer.setImportPaths(paths);
+    analyzer.setImportPathMappings(paths.map(actual => ({ virtual: 'schemas', actual })));
+    add('a/vendor/common.proto', 'message One {}');
+    const second = add('b/vendor/common.proto', 'message Two {}');
+    const other = add('a/vendor/other.proto', 'message Other {}');
+    const user = add('b/api/user.proto', 'message Use {}');
+    expect(analyzer.resolveImportToUri(user, 'common.proto')).toBe(second);
+    expect(analyzer.resolveImportToUri(user, 'schemas/common.proto')).toBe(second);
+    expect(analyzer.resolveImportToUri(user, 'schemas/other.proto')).toBe(other);
+  });
+
+  it('distinguishes overlapping short and qualified names across source files during rename', () => {
+    const declaration = 'syntax = "proto3"; package a; message Value { message Entry {} }';
+    const source = add('a.proto', declaration);
+    add('b.proto', declaration.replace('package a;', 'package b;'));
+    const consumerText = `syntax = "proto3";
+package demo;
+import "a.proto";
+import "b.proto";
+message Value {}
+message Holder {
+  Value local = 1;
+  a.Value first = 2;
+  .a. Value /* keep */ .Entry second = 3;
+  b.Value third = 4;
+  .b.Value.Entry fourth = 5;
+}`;
+    const consumer = add('main.proto', consumerText);
+    expect(analyzer.findReferences('Value', 'demo.Value', consumer)).toHaveLength(1);
+    const document = TextDocument.create(consumer, 'proto', 1, consumerText);
+    // Both the direct type and the explicit qualifier in a.Value.Entry are references.
+    const uses = analyzer.findReferences('Value', 'a.Value', source);
+    expect(uses.map(ref => [ref.uri, ref.range.start.line, document.getText(ref.range)])).toEqual([
+      [consumer, 7, 'Value'],
+      [consumer, 8, 'Value'],
+    ]);
+    const position = document.positionAt(consumerText.indexOf('Value /* keep */'));
+    const edits = new RenameProvider(analyzer).rename(
+      consumer,
+      position,
+      consumerText.split('\n')[position.line]!,
+      'Result'
+    );
+    expect([...edits.changes.keys()].sort()).toEqual([source, consumer].sort());
+    expect(TextDocument.applyEdits(document, edits.changes.get(consumer)!)).toBe(
+      consumerText.replace('a.Value first', 'a.Result first').replace('a. Value', 'a. Result')
+    );
+    expect(
+      TextDocument.applyEdits(TextDocument.create(source, 'proto', 1, declaration), edits.changes.get(source)!)
+    ).toBe(declaration.replace('message Value', 'message Result'));
+  });
+
   it('resolves encoded file URIs against real configured include paths', () => {
     add('unrelated/types.proto', 'syntax = "proto3"; package p; message Value {}');
     const typeUri = add('team%20one/proto/types.proto', 'syntax = "proto3"; package p; message Value {}');

@@ -15,13 +15,13 @@ The extension provides completions for:
 
 ## How to Use
 
-Completions appear automatically as you type. Press `Tab` or `Enter` to accept a suggestion.
+Completions appear automatically as you type. Press `Tab` or `Enter` to accept a suggestion. The `|` in the examples marks the cursor. When you edit a type in the middle of a word, accepting the suggestion replaces the whole type name. Code suggestions stay hidden inside comments.
 
 ## Completion Types
 
 ### 1. Type Completions
 
-**When it appears:** When typing a field type
+Type suggestions appear for fields, map keys and values, and RPC requests and responses. Map keys use the allowed scalar types. RPC requests and responses use messages.
 
 **What it suggests:**
 
@@ -33,9 +33,10 @@ Completions appear automatically as you type. Press `Tab` or `Enter` to accept a
 **Example:**
 
 ```proto
-message User {
-  str|  // Type "str" → suggests "string"
-  Tim|  // Type "Tim" → suggests "Timestamp"
+message Outer {
+  message Entry {}
+  str|ing name = 1;                   // Accept string and keep the declaration
+  map<string, Outer.En|try> data = 2; // Complete the nested message type
 }
 ```
 
@@ -43,7 +44,7 @@ message User {
 
 **When it appears:** After typing a type name
 
-**What it suggests:** Common field names based on the type
+Suggestions use the field type and skip names already used or reserved in the same message. If the assignment already exists, accepting a name keeps its number.
 
 **Example:**
 
@@ -63,37 +64,31 @@ message User {
 - `bool` → enabled, active, visible, is_valid, has_value, is_set
 - `bytes` → data, content, payload, body, value
 - `Timestamp` → created_at, updated_at, timestamp, time, date
-- Message types → snake_case conversion (e.g., `UserMessage` → `user_message`)
+- Message types → snake_case conversion (e.g., `billing.BillingAddress` → `billing_address`)
 
 ### 3. Field Number Suggestions
 
 **When it appears:** After typing `=`
 
-**What it suggests:**
-
-- Next available field number
-- Common field numbers (1, 2, 3, 4, 5, 10, 100)
+The extension suggests the next available field or enum number. It checks the entire enclosing declaration, including numbers after the cursor, and skips reserved ranges. Fields in a oneof share the surrounding message's numbering.
 
 **Example:**
 
 ```proto
 message User {
-  string name = |  // Suggests next available number (e.g., 1)
-  string email = | // Suggests next available number (e.g., 2)
+  reserved 4 to 7;
+  string name = |;  // Suggests 8 with default settings
+  string email = 3;
 }
 ```
 
-**Numbering behavior:**
-
-- Considers existing field numbers
-- Skips reserved ranges
-- Suggests sequential numbers
+Use `protobuf.renumber.startNumber` and `protobuf.renumber.increment` to configure field numbering. Set `protobuf.renumber.autoSuggestNext` to `false` to disable number and assignment suggestions.
 
 ### 4. Auto-complete Field Assignment
 
 **When it appears:** After typing a field name
 
-**What it suggests:** Complete field assignment with number and semicolon
+Accepting an assignment adds the number and a semicolon when needed. It preserves any existing field options and terminator.
 
 **Example:**
 
@@ -124,13 +119,14 @@ message User {
 **Example:**
 
 ```proto
-import "|  // Suggests: google/protobuf/timestamp.proto, etc.
+import "google/protobuf/tim|";  // Suggests google/protobuf/timestamp.proto
 ```
 
 **Suggestion behavior:**
 
 - Recommends import paths based on workspace and Buf configuration
-- Suggests both full paths and simple filenames
+- Includes a short filename when it resolves to the same file
+- Preserves the existing single or double quotes around the path
 - Prioritizes recommended paths
 
 ### 6. Keyword Completions
@@ -140,7 +136,7 @@ import "|  // Suggests: google/protobuf/timestamp.proto, etc.
 **What it suggests:**
 
 - Proto keywords (message, enum, service, etc.)
-- Field modifiers (optional, required, repeated)
+- Field modifiers such as `repeated`, `required` for proto2 and `optional` for proto2 or proto3
 - Service keywords (rpc, stream, returns)
 
 **Example:**
@@ -157,14 +153,17 @@ opt|  // Suggests: optional
 
 **What it suggests:**
 
-- Common options (deprecated, json_name, etc.)
+- Field options such as `deprecated` and `json_name`, including in multiline lists
+- `packed` for repeated numeric and boolean fields in proto2 and proto3
+- Edition versions and feature values
 - Language-specific options (go_package, java_package, etc.)
 
 **Example:**
 
 ```proto
 message User {
-  string name = 1 [|  // Suggests: deprecated, json_name, etc.
+  string name = 1 [|];  // Suggests deprecated, json_name and field annotations
+  repeated int32 scores = 2 [packed = f|alse];
 }
 ```
 

@@ -4,6 +4,7 @@
 
 import { RenumberProvider } from '../../renumber';
 import { ProtoParser } from '../../../core/parser';
+import { TextDocument } from 'vscode-languageserver-textdocument';
 import { Position } from 'vscode-languageserver/node';
 
 describe('RenumberProvider Edge Cases', () => {
@@ -33,7 +34,14 @@ message M {
   optional group Foo = 6 { optional int32 i = 2; }
   optional string name = 9;
 }`;
-      expect(provider.renumberDocument(text, 'file:///test.proto').map(edit => edit.newText)).toEqual(['7']);
+      const document = TextDocument.create('file:///test.proto', 'proto', 1, text);
+      const parent = text.replace('name = 9', 'name = 7');
+      // A message-only edit skips the group body. Whole-file numbering also
+      // starts a fresh sequence inside Foo, without changing its parent tag.
+      expect(TextDocument.applyEdits(document, provider.renumberMessage(text, document.uri, 'M'))).toBe(parent);
+      expect(TextDocument.applyEdits(document, provider.renumberDocument(text, document.uri))).toBe(
+        parent.replace('i = 2', 'i = 1')
+      );
       expect(provider.getNextFieldNumber(text.replace('name = 9', 'name = 7'), 'file:///test.proto', 'M')).toBe(8);
     });
 

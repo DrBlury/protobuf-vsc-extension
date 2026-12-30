@@ -199,8 +199,9 @@ describe('GrpcProvider', () => {
 
     it('should prefer service from specified URI when simple name matches multiple', () => {
       const service = grpcProvider.getService('UserService', 'file:///admin.proto');
-      // Note: Current implementation tries URI fallback only if not found
-      expect(service).not.toBeNull();
+      expect(service?.fullName).toBe('api.admin.UserService');
+      expect(service?.rpcs[0]?.name).toBe('GetAdmin');
+      expect(grpcProvider.getService('UserService', 'file:///missing.proto')).toBeNull();
     });
   });
 
@@ -228,6 +229,16 @@ describe('GrpcProvider', () => {
       expect(rpc).not.toBeNull();
       expect(rpc!.name).toBe('GetUser');
       expect(rpc!.fullName).toBe('test.TestService.GetUser');
+    });
+
+    it('understands gRPC method paths and exposes exact service and method navigation ranges', () => {
+      expect(grpcProvider.getRpc('/test.TestService/GetUser')).toMatchObject({
+        name: 'GetUser',
+        nameRange: { start: { line: 4, character: 14 }, end: { line: 4, character: 21 } },
+      });
+      expect(grpcProvider.getService('.test.TestService')).toMatchObject({
+        nameRange: { start: { line: 3, character: 16 }, end: { line: 3, character: 27 } },
+      });
     });
 
     it('should find RPC by simple name', () => {
@@ -282,9 +293,67 @@ describe('GrpcProvider', () => {
       const rpcs = grpcProvider.getRpcsUsingType('NonExistent');
       expect(rpcs).toEqual([]);
     });
+
+    it('matches fully qualified message identities through imports, including dotted and relative spellings', () => {
+      parseAndUpdate(
+        'file:///consumer.proto',
+        `
+        syntax = "proto3";
+        package consumer;
+        import "test.proto";
+        message User {}
+        service Consumer {
+          rpc Local (User) returns (User);
+          rpc Imported (.test.User) returns (test.User);
+        }`
+      );
+      const expected = ['CreateUser', 'GetUser', 'GetUserOrders', 'Imported'];
+      expect(
+        grpcProvider
+          .getRpcsUsingType('test.User')
+          .map(r => r.name)
+          .sort()
+      ).toEqual(expected);
+      expect(
+        grpcProvider
+          .getRpcsUsingType('.test.User')
+          .map(r => r.name)
+          .sort()
+      ).toEqual(expected);
+      expect(grpcProvider.getRpcsUsingType('consumer.User').map(r => r.name)).toEqual(['Local']);
+      expect(grpcProvider.getRpcsUsingType('User')).toHaveLength(5);
+    });
+
+    it('does not count a relative nested name that shadows the requested package', () => {
+      parseAndUpdate(
+        'file:///shadow.proto',
+        `
+        syntax = "proto3";
+        package consumer;
+        import "test.proto";
+        message test { message User {} }
+        service Consumer { rpc Local (test.User) returns (test.User); }
+      `
+      );
+      expect(grpcProvider.getRpcsUsingType('test.User').map(r => r.name)).not.toContain('Local');
+      expect(grpcProvider.getRpcsUsingType('consumer.test.User').map(r => r.name)).toEqual(['Local']);
+    });
   });
 
   describe('streaming type detection', () => {
+    it('uses the canonical stream flags even in an AST without the optional legacy aliases', () => {
+      const uri = 'file:///orders.proto';
+      const file = parser.parse('service Api { rpc Chat (stream Q) returns (stream R); }', uri);
+      const rpc = file.services[0]!.rpcs[0]!;
+      delete rpc.inputStream;
+      delete rpc.outputStream;
+      analyzer.updateFile(uri, file);
+      expect(grpcProvider.getServiceStats(grpcProvider.getAllServices()[0]!)).toMatchObject({
+        streamingRpcs: 1,
+        bidirectionalStreamingRpcs: 1,
+        unaryRpcs: 0,
+      });
+    });
     it('should detect unary RPC', () => {
       parseAndUpdate(
         'file:///test.proto',
@@ -359,6 +428,100 @@ describe('GrpcProvider', () => {
       expect(services[0]!.rpcs[0]!.streamingType).toBe('bidirectional-streaming');
       expect(services[0]!.rpcs[0]!.inputStream).toBe(true);
       expect(services[0]!.rpcs[0]!.outputStream).toBe(true);
+    });
+  });
+
+  describe('streaming code generation', () => {
+    beforeEach(() => {
+      parseAndUpdate(
+        'file:///order-api.proto',
+        `
+        syntax = "proto3"; package shop;
+        message Item {}
+        message Ack {}
+        service Orders {
+          rpc Watch (.shop.Item) returns (stream .shop.Ack);
+          rpc Upload (stream Item) returns (Ack);
+          rpc Chat (stream Item) returns (stream Ack);
+        }`
+      );
+    });
+
+    it('uses distinct Go stream handles with unary request arguments only for server streams', () => {
+      const service = grpcProvider.getAllServices()[0]!;
+      const client = grpcProvider.generateClientStubPreview(service, 'go');
+      const server = grpcProvider.generateServerTemplate(service, 'go');
+      expect(client).toContain('Watch(ctx context.Context, req *Item) (grpc.ServerStreamingClient[Ack], error)');
+      expect(client).toContain('Upload(ctx context.Context) (grpc.ClientStreamingClient[Item, Ack], error)');
+      expect(client).toContain('Chat(ctx context.Context) (grpc.BidiStreamingClient[Item, Ack], error)');
+      expect(server).toContain('Watch(req *Item, stream grpc.ServerStreamingServer[Ack]) error');
+      expect(server).toContain('Upload(stream grpc.ClientStreamingServer[Item, Ack]) error');
+      expect(server).toContain('Chat(stream grpc.BidiStreamingServer[Item, Ack]) error');
+      expect(server).not.toContain('return nil,');
+    });
+
+    it('uses the declared Go import alias and generated nested message name', () => {
+      parseAndUpdate(
+        'file:///models.proto',
+        `
+        syntax = "proto3";
+        package shared.v1;
+        option go_package = "example.com/shared;events";
+        message Group { message Event {} }
+      `
+      );
+      parseAndUpdate(
+        'file:///feed.proto',
+        `
+        syntax = "proto3";
+        package shop;
+        import "models.proto";
+        message Query {}
+        service Feed { rpc List (.shop.Query) returns (stream .shared.v1.Group.Event); }
+      `
+      );
+      const service = grpcProvider.getService('shop.Feed')!;
+      expect(grpcProvider.generateClientStubPreview(service, 'go')).toContain(
+        'List(ctx context.Context, req *Query) (grpc.ServerStreamingClient[events.Group_Event], error)'
+      );
+      expect(grpcProvider.generateServerTemplate(service, 'typescript')).toContain(
+        'ServerWritableStream<Query, shared.v1.Group.Event>'
+      );
+    });
+
+    it('allows Java response iterators and request observers, including overrides', () => {
+      const service = grpcProvider.getAllServices()[0]!;
+      const client = grpcProvider.generateClientStubPreview(service, 'java');
+      const server = grpcProvider.generateServerTemplate(service, 'java');
+      expect(client).toContain('java.util.Iterator<Ack> Watch(Item request)');
+      expect(client).toContain('StreamObserver<Item> Upload(StreamObserver<Ack> responseObserver)');
+      expect(server).toContain('public void watch(');
+      expect(server).toContain('public StreamObserver<Item> chat(StreamObserver<Ack> responseObserver)');
+    });
+
+    it('uses the proto filename, iterators and original Python servicer method names', () => {
+      const service = grpcProvider.getAllServices()[0]!;
+      const client = grpcProvider.generateClientStubPreview(service, 'python');
+      const server = grpcProvider.generateServerTemplate(service, 'python');
+      expect(client).toContain('order_api_pb2_grpc.OrdersStub(channel)');
+      expect(client).toContain('yield from self.stub.Watch(request)');
+      expect(client).toContain('return self.stub.Upload(request_iterator)');
+      expect(client).toContain('yield from self.stub.Chat(request_iterator)');
+      expect(server).toContain('class OrdersServicer(order_api_pb2_grpc.OrdersServicer)');
+      expect(server).toContain('def Chat(self, request_iterator, context):');
+    });
+
+    it('uses asynchronous iterables and the correct TypeScript server call type for each stream direction', () => {
+      const service = grpcProvider.getAllServices()[0]!;
+      const client = grpcProvider.generateClientStubPreview(service, 'typescript');
+      const server = grpcProvider.generateServerTemplate(service, 'typescript');
+      expect(client).toContain('Watch(request: Item): AsyncIterable<Ack>');
+      expect(client).toContain('Upload(request: AsyncIterable<Item>): Promise<Ack>');
+      expect(client).toContain('Chat(request: AsyncIterable<Item>): AsyncIterable<Ack>');
+      expect(server).toContain('Watch(call: ServerWritableStream<Item, Ack>');
+      expect(server).toContain('Upload(call: ServerReadableStream<Item, Ack>');
+      expect(server).toContain('Chat(call: ServerDuplexStream<Item, Ack>');
+      expect(server).not.toContain('ServerUnaryCall');
     });
   });
 
@@ -439,9 +602,11 @@ describe('GrpcProvider', () => {
     it('should generate Go server template', () => {
       const template = grpcProvider.generateServerTemplate(service, 'go');
       expect(template).toContain('// Go server implementation for api.TestService');
-      expect(template).toContain('type TestServiceServer struct');
-      expect(template).toContain('mustEmbedUnimplementedTestServiceServer');
-      expect(template).toContain('func (s *TestServiceServer) DoAction');
+      expect(template).toContain('type TestServiceServerImpl struct {\n  UnimplementedTestServiceServer');
+      expect(template).not.toContain('mustEmbedUnimplementedTestServiceServer');
+      expect(template).toContain(
+        'func (s *TestServiceServerImpl) DoAction(ctx context.Context, req *ActionRequest) (*ActionResponse, error)'
+      );
       expect(template).toContain('// TODO: Implement DoAction');
       expect(template).toContain('codes.Unimplemented');
     });
@@ -451,7 +616,7 @@ describe('GrpcProvider', () => {
       expect(template).toContain('// Java server implementation for api.TestService');
       expect(template).toContain('extends TestServiceGrpc.TestServiceImplBase');
       expect(template).toContain('@Override');
-      expect(template).toContain('public void DoAction');
+      expect(template).toContain('public void doAction(ActionRequest request,');
       expect(template).toContain('StreamObserver<ActionResponse>');
       expect(template).toContain('Status.UNIMPLEMENTED');
     });
@@ -460,16 +625,20 @@ describe('GrpcProvider', () => {
       const template = grpcProvider.generateServerTemplate(service, 'python');
       expect(template).toContain('# Python server implementation for api.TestService');
       expect(template).toContain('class TestServiceServicer');
-      expect(template).toContain('def do_action(self, request, context):');
+      expect(template).toContain('def DoAction(self, request, context):');
       expect(template).toContain('grpc.StatusCode.UNIMPLEMENTED');
     });
 
     it('should generate TypeScript server template', () => {
       const template = grpcProvider.generateServerTemplate(service, 'typescript');
       expect(template).toContain('// TypeScript server implementation for api.TestService');
-      expect(template).toContain('implements TestServiceServiceDefinition');
-      expect(template).toContain('DoAction(call: ServerUnaryCall');
-      expect(template).toContain("throw new Error('method DoAction not implemented')");
+      expect(template).toContain('export class TestServiceService');
+      expect(template).toContain(
+        'DoAction(call: ServerUnaryCall<ActionRequest, ActionResponse>, callback: sendUnaryData<ActionResponse>): void'
+      );
+      expect(template).toContain(
+        "callback({ code: status.UNIMPLEMENTED, details: 'method DoAction not implemented' })"
+      );
     });
   });
 

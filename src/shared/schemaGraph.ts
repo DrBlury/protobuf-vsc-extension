@@ -6,7 +6,7 @@ export interface SchemaGraphRequest {
 }
 
 export type SchemaGraphNodeKind = 'message' | 'enum' | 'service';
-export type SchemaGraphFieldKind = 'field' | 'map' | 'oneof' | 'enumValue' | 'rpc';
+export type SchemaGraphFieldKind = 'field' | 'map' | 'oneof' | 'extend' | 'enumValue' | 'rpc';
 
 export interface SchemaGraphRange {
   start: { line: number; character: number };
@@ -20,7 +20,13 @@ export interface SchemaGraphField {
   number?: number;
   repeated?: boolean;
   optional?: boolean;
+  required?: boolean;
   nameRange?: SchemaGraphRange;
+  /** Source of an extension field declared outside its message. */
+  uri?: string;
+  file?: string;
+  /** A proto2 group declares a lowercase field with a capitalized type name. */
+  sourceName?: string;
   requestType?: string;
   responseType?: string;
   requestStreaming?: boolean;
@@ -48,7 +54,10 @@ export interface SchemaGraphEdge {
   kind: SchemaGraphEdgeKind;
   repeated?: boolean;
   optional?: boolean;
+  required?: boolean;
   streaming?: boolean;
+  /** Source of an extension relationship, if different from the source node. */
+  file?: string;
 }
 
 export interface SchemaGraph {

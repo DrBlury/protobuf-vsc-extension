@@ -67,6 +67,9 @@ export function getEditionFeatureNameCompletions(): CompletionItem[] {
  * Get feature value completions for a specific feature
  */
 export function getEditionFeatureValueCompletions(featureName: string): CompletionItem[] {
+  if (!Object.hasOwn(EDITION_FEATURES, featureName)) {
+    return [];
+  }
   const feature = EDITION_FEATURES[featureName as keyof typeof EDITION_FEATURES];
   if (!feature) {
     return [];

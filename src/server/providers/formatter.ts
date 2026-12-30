@@ -11,7 +11,7 @@ import { logger } from '../utils/logger';
 import { splitLines } from '../../shared/textUtils';
 import type { FormatterSettings, AlignmentData } from './formatter/types';
 import { DEFAULT_SETTINGS } from './formatter/types';
-import { calculateAlignmentInfo } from './formatter/alignment';
+import { calculateAlignmentInfo, fieldAssignment } from './formatter/alignment';
 import { getIndent, formatLine, formatLineWithAlignment, formatOptionLine } from './formatter/lineFormatting';
 import { maskNonCode, sourceTokens } from './sourceTokens';
 import { renumberFields } from './formatter/renumber';
@@ -96,6 +96,11 @@ export class ProtoFormatter {
 
   updateSettings(settings: Partial<FormatterSettings>): void {
     this.settings = { ...this.settings, ...settings };
+    // Hand-edited workspace settings can fall outside the manifest's 1–8 range.
+    const { indentSize } = this.settings;
+    if (!Number.isInteger(indentSize) || indentSize < 1 || indentSize > 8) {
+      this.settings.indentSize = DEFAULT_SETTINGS.indentSize;
+    }
     // Reset warning flags when settings change so users can see warnings again
     this.clangFormatWarningShown = false;
     this.bufFormatWarningShown = false;
@@ -111,12 +116,50 @@ export class ProtoFormatter {
     this.clangFormatWarningShown = false;
   }
 
-  setBufPath(path: string): void {
-    this.bufFormat?.setBufPath(path);
+  setBufPath(path: string, folders?: ReadonlyMap<string, string>): void {
+    this.bufFormat?.setBufPath(path, folders);
   }
 
   private clangFormatWarningShown = false;
   private bufFormatWarningShown = false;
+
+  /** Text-format data has its own grammar. Never run Buf's schema formatter
+   * or declaration alignment and renumbering on message values. */
+  async formatTextProto(text: string, uri: string, range?: Range): Promise<TextEdit[]> {
+    const lines = splitLines(text);
+    if (this.clangFormat && (this.settings.preset === 'google' || this.clangFormatEnabled)) {
+      // clang-format infers C++ for aliases such as .pbtxt and .prototxt.
+      // Keep the real parent directory for local .clang-format discovery.
+      const file = this.getFsPathFromUri(uri) || 'input';
+      const filename = file.endsWith('.textproto') ? file : `${file}.textproto`;
+      const target = range ?? Range.create(0, 0, lines.length - 1, lines[lines.length - 1]!.length);
+      const edits = await this.clangFormat.formatRange(text, target, filename);
+      if (edits !== null) {
+        return edits;
+      }
+    }
+
+    // Restrict the built-in fallback to leading whitespace. TextProto supports
+    // nested messages in angle brackets, lists, and '#' comments.
+    const start = range?.start.line ?? 0;
+    const end = range ? range.end.line - (range.end.character === 0 ? 1 : 0) : lines.length - 1;
+    const indentation = new Indentation();
+    const edits: TextEdit[] = [];
+    for (let i = 0; i <= end && i < lines.length; i++) {
+      const line = lines[i]!;
+      const code = maskNonCode(line).split('#', 1)[0]!.replaceAll('<', '{').replaceAll('>', '}');
+      const level = indentation.consume(code);
+      if (i < start || !line.trim()) {
+        continue;
+      }
+      const whitespace = line.match(/^[ \t]*/)![0];
+      const indent = getIndent(level, this.settings);
+      if (whitespace !== indent) {
+        edits.push({ range: Range.create(i, 0, i, whitespace.length), newText: indent });
+      }
+    }
+    return edits;
+  }
 
   async formatDocument(text: string, uri?: string): Promise<TextEdit[]> {
     // Use clang-format if preset is 'google' OR if clangFormat is explicitly enabled
@@ -245,8 +288,7 @@ export class ProtoFormatter {
     // Which should become:
     //   float value = 1;  // comment
     const preprocessedText = this.settings.preserveMultiLineFields ? text : this.joinMultiLineFieldDeclarations(text);
-    const lines = splitLines(preprocessedText);
-    const codeLines = maskNonCode(preprocessedText).split('\n');
+    const { lines, codeLines, comments } = this.prepareDocument(preprocessedText);
 
     // If alignment is enabled, first pass to collect alignment info
     let alignmentInfo: Map<number, AlignmentData> | undefined;
@@ -256,7 +298,6 @@ export class ProtoFormatter {
 
     const formattedLines: string[] = [];
     const indentation = new Indentation();
-    const comments = commentContinuations(preprocessedText);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const trimmedLine = line.trim();
@@ -291,8 +332,7 @@ export class ProtoFormatter {
       }
     }
 
-    const normalizedLines = this.applyVerticalSpacingRules(formattedLines);
-    let result = normalizedLines.join('\n');
+    let result = formattedLines.join('\n');
 
     // Apply renumbering if enabled
     logger.verbose(
@@ -325,13 +365,15 @@ export class ProtoFormatter {
   }
 
   private formatRangeWithIndent(text: string, indentation: Indentation, startsIn?: CommentContinuation): string {
-    // Preprocess: join multi-line field declarations (unless preserveMultiLineFields is enabled)
-    const preprocessedText = this.settings.preserveMultiLineFields ? text : this.joinMultiLineFieldDeclarations(text);
-    const lines = splitLines(preprocessedText);
-    // Restore the comment opener that precedes the range, so its text isn't read as code.
+    // Restore the comment opener before joining split fields so selections
+    // starting inside documentation never fold examples into a single line.
     const opener = startsIn === 'block' ? '/*\n' : startsIn ? ';/*\n' : '\n';
-    const codeLines = maskNonCode(opener + preprocessedText).split('\n');
-    const comments = commentContinuations(opener + preprocessedText);
+    const source = this.settings.preserveMultiLineFields
+      ? opener + text
+      : this.joinMultiLineFieldDeclarations(opener + text);
+    const lines = splitLines(source).slice(1);
+    const codeLines = maskNonCode(source).split('\n');
+    const comments = commentContinuations(source);
     const formattedLines: string[] = [];
 
     for (let index = 0; index < lines.length; index++) {
@@ -355,134 +397,74 @@ export class ProtoFormatter {
     return formattedLines.join('\n').replace(/\r/g, '');
   }
 
-  private applyVerticalSpacingRules(lines: string[]): string[] {
-    let result = [...lines];
+  /** Apply blank-line rules before alignment so removing a separator merges
+   * adjacent field groups on the first pass. Keep masked code and block
+   * comment locations in sync with the resulting line numbers.
+   */
+  private prepareDocument(text: string) {
+    const original = splitLines(text);
+    const masked = maskNonCode(text).split('\n');
+    const continuations = commentContinuations(text);
+    const limit = Math.max(0, this.settings.maxEmptyLines ?? DEFAULT_SETTINGS.maxEmptyLines ?? 0);
+    const before = new Set<number>();
 
-    if (this.settings.insertEmptyLineBetweenDefinitions !== false) {
-      result = this.ensureBlankLineBetweenTopLevelDefinitions(result);
-    }
-
-    const maxEmptyLines = this.settings.maxEmptyLines ?? DEFAULT_SETTINGS.maxEmptyLines ?? 0;
-    result = this.collapseEmptyLines(result, maxEmptyLines);
-
-    return result;
-  }
-
-  private ensureBlankLineBetweenTopLevelDefinitions(lines: string[]): string[] {
-    const ranges = this.findTopLevelDefinitionRanges(lines);
-    if (ranges.length < 2) {
-      return lines;
-    }
-
-    const insertBefore = new Set<number>();
-
-    for (let i = 0; i < ranges.length - 1; i++) {
-      const current = ranges[i]!;
-      const next = ranges[i + 1]!;
-      const between = lines.slice(current.end + 1, next.start);
-      const hasEmptyLine = between.some(line => line.trim() === '');
-
-      if (!hasEmptyLine) {
-        insertBefore.add(next.start);
-      }
-    }
-
-    if (insertBefore.size === 0) {
-      return lines;
-    }
-
-    const result: string[] = [];
-    for (let i = 0; i < lines.length; i++) {
-      if (insertBefore.has(i)) {
-        result.push('');
-      }
-      result.push(lines[i]!);
-    }
-
-    return result;
-  }
-
-  private findTopLevelDefinitionRanges(lines: string[]): Array<{ start: number; end: number }> {
-    const ranges: Array<{ start: number; end: number }> = [];
-    let depth = 0;
-    let current: { start: number; end: number } | null = null;
-    const codeLines = maskNonCode(lines.join('\n')).split('\n');
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      const trimmed = line.trim();
-      const isComment = this.isCommentLine(trimmed);
-
-      if (!isComment && depth === 0 && /^(?:(?:export|local)\s+)?(message|enum|service)\s+\w+/.test(trimmed)) {
-        const start = this.includeLeadingComments(lines, i);
-        current = { start, end: i };
-      }
-
-      const openBraces = (codeLines[i]!.match(/\{/g) || []).length;
-      const closeBraces = (codeLines[i]!.match(/\}/g) || []).length;
-      depth += openBraces - closeBraces;
-
-      if (current) {
-        current.end = i;
-        if (depth <= 0) {
-          ranges.push(current);
-          current = null;
-          depth = Math.max(0, depth);
+    if (limit > 0 && this.settings.insertEmptyLineBetweenDefinitions !== false) {
+      let depth = 0;
+      let seenDefinition = false;
+      for (let i = 0; i < original.length; i++) {
+        const code = masked[i]!;
+        if (depth === 0 && /^\s*(?:(?:export|local)\s+)?(?:message|enum|service)\s+\w+/.test(code)) {
+          if (seenDefinition && continuations.get(i) !== 'trailing') {
+            let at = i;
+            // Keep the entire leading comment attached, even unstarred
+            // paragraphs and blank lines inside a block. A trailing block
+            // belongs to the preceding definition.
+            while (
+              at > 0 &&
+              !masked[at - 1]!.trim() &&
+              continuations.get(at - 1) !== 'trailing' &&
+              (continuations.has(at - 1) || /^\s*\/[*/]/.test(original[at - 1]!))
+            ) {
+              at--;
+            }
+            if (at > 0 && original[at - 1]!.trim()) {
+              before.add(at);
+            }
+          }
+          seenDefinition = true;
+        }
+        for (const match of code.matchAll(/[{}]/g)) {
+          depth = Math.max(0, depth + (match[0] === '{' ? 1 : -1));
         }
       }
     }
 
-    return ranges;
-  }
-
-  private includeLeadingComments(lines: string[], definitionIndex: number): number {
-    let start = definitionIndex;
-
-    for (let i = definitionIndex - 1; i >= 0; i--) {
-      const trimmed = lines[i]!.trim();
-
-      if (trimmed === '') {
-        break;
-      }
-
-      if (this.isCommentLine(trimmed)) {
-        start = i;
-        continue;
-      }
-
-      break;
-    }
-
-    return start;
-  }
-
-  private isCommentLine(trimmedLine: string): boolean {
-    return (
-      trimmedLine.startsWith('//') ||
-      trimmedLine.startsWith('/*') ||
-      trimmedLine.startsWith('*') ||
-      trimmedLine.startsWith('*/')
-    );
-  }
-
-  private collapseEmptyLines(lines: string[], maxEmptyLines: number): string[] {
-    const limit = Math.max(0, maxEmptyLines);
-    const result: string[] = [];
+    const lines: string[] = [];
+    const codeLines: string[] = [];
+    const comments = new Map<number, CommentContinuation>();
     let emptyCount = 0;
-
-    for (const line of lines) {
-      if (line.trim() === '') {
-        if (emptyCount < limit) {
-          result.push('');
+    for (let i = 0; i < original.length; i++) {
+      if (before.has(i)) {
+        lines.push('');
+        codeLines.push('');
+      }
+      const line = original[i]!;
+      const continuation = continuations.get(i);
+      // The final split element represents the file's line terminator.
+      if (!continuation && !line.trim() && i < original.length - 1) {
+        if (++emptyCount > limit) {
+          continue;
         }
-        emptyCount++;
       } else {
         emptyCount = 0;
-        result.push(line);
       }
+      if (continuation) {
+        comments.set(lines.length, continuation);
+      }
+      lines.push(line);
+      codeLines.push(masked[i]!);
     }
-
-    return result;
+    return { lines, codeLines, comments };
   }
 
   private getFsPathFromUri(uri?: string): string | undefined {
@@ -491,7 +473,8 @@ export class ProtoFormatter {
     }
 
     try {
-      return URI.parse(uri).fsPath;
+      const parsed = URI.parse(uri);
+      return parsed.scheme === 'file' ? parsed.fsPath : undefined;
     } catch {
       return undefined;
     }
@@ -506,66 +489,32 @@ export class ProtoFormatter {
    *   float value = 1;  // comment
    */
   private joinMultiLineFieldDeclarations(text: string): string {
+    if (!/=[ \t]*\r?\n/.test(text)) {
+      return text;
+    }
     const lines = splitLines(text);
+    const masked = maskNonCode(text).split('\n');
     const result: string[] = [];
-    let i = 0;
-
-    while (i < lines.length) {
+    for (let i = 0; i < lines.length; i++) {
       const line = lines[i]!;
       const trimmed = line.trim();
-
-      // Check if this line looks like the start of a multi-line field declaration
-      // Pattern: ends with '=' (possibly followed by comment), no semicolon
-      const lineWithoutComment = trimmed
-        .replace(/\/\/.*$/, '')
-        .replace(/\/\*.*?\*\/$/, '')
-        .trim();
-
-      // Check for field-like pattern ending with '='
-      // e.g., "float value =", "optional string name =", "repeated int32 ids ="
-      const isMultiLineFieldStart =
-        /^(?:(?:optional|required|repeated)\s+)?[A-Za-z_][\w<>.,\s]*\s+[A-Za-z_]\w*\s*=$/.test(lineWithoutComment);
-
-      if (isMultiLineFieldStart && !trimmed.includes('//') && !trimmed.includes('/*')) {
-        // Collect continuation lines until we find the semicolon
-        let joinedLine = line;
-        let j = i + 1;
-
-        while (j < lines.length) {
-          const nextLine = lines[j]!;
-          const nextTrimmed = nextLine.trim();
-
-          // Skip empty lines
-          if (nextTrimmed === '') {
-            j++;
-            continue;
-          }
-
-          // Check if this continuation line has the field number and possibly semicolon
-          // Pattern: starts with a number, may have options [...], ends with semicolon
-          const continuationMatch = nextTrimmed.match(/^(0[xX][\da-fA-F]+|\d+)\b\s*(.*?)(;.*)$/);
-          if (continuationMatch) {
-            // Join the lines: take the first line's content and append the number + rest
-            const firstLineTrimmed = line.trimEnd();
-            const [, number, options, semicolonAndAfter] = continuationMatch;
-            // Preserve any comment from the continuation line
-            joinedLine = `${firstLineTrimmed} ${number}${options ? ' ' + options.trim() : ''}${semicolonAndAfter}`;
-            i = j; // Skip to after the continuation line
-            break;
-          }
-
-          // If it's not a valid continuation, stop trying to join
-          break;
+      // Require a real field prefix, with no trailing comment that could
+      // swallow the next line, and a real semicolon outside option literals.
+      if (trimmed.endsWith('=') && trimmed === masked[i]!.trim() && fieldAssignment(trimmed)?.tail === '') {
+        let next = i + 1;
+        while (next < lines.length && !lines[next]!.trim()) {
+          next++;
         }
-
-        result.push(joinedLine);
-      } else {
-        result.push(line);
+        if (/^\s*(?:0[xX][\da-fA-F]+|\d+)\s*(?:\[.*\]\s*)?;/.test(masked[next] ?? '')) {
+          // Join only the whitespace between the lines. A semicolon within
+          // a string is data, and the whitespace before it may be meaningful.
+          result.push(line.trimEnd() + ' ' + lines[next]!.trimStart());
+          i = next;
+          continue;
+        }
       }
-
-      i++;
+      result.push(line);
     }
-
     return result.join('\n');
   }
 }

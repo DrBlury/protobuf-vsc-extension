@@ -394,6 +394,25 @@ lint:
     expect(bufConfigProvider.findBufConfig(protoPath)?.version).toBe('v2');
   });
 
+  it('shares ancestor lookups and rechecks nearer configuration files after invalidation', () => {
+    const dir = path.join(tempDir, 'nested');
+    const filename = path.join(dir, 'service.proto');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(tempDir, 'buf.yaml'), 'version: v2\n');
+    expect(bufConfigProvider.getProtoRoots(filename)).toEqual([tempDir]);
+    const exists = jest.spyOn(require('fs') as typeof fs, 'existsSync');
+    try {
+      expect(bufConfigProvider.getProtoRoots(path.join(dir, 'second.proto'))).toEqual([tempDir]);
+      expect(exists).not.toHaveBeenCalled();
+    } finally {
+      exists.mockRestore();
+    }
+    fs.writeFileSync(path.join(dir, 'buf.yml'), 'version: v1\n');
+    bufConfigProvider.clearCache();
+    expect(bufConfigProvider.getProtoRoots(filename)).toEqual([dir]);
+    expect(bufConfigProvider.findBufConfig(filename)?.version).toBe('v1');
+  });
+
   it('should report the directory that owns a buf config', () => {
     const protoDir = path.join(tempDir, 'proto');
     fs.mkdirSync(protoDir);

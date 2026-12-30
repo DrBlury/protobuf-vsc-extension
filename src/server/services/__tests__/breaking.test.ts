@@ -58,14 +58,26 @@ describe('BreakingChangeDetector', () => {
       expect(result).toEqual([]);
     });
 
+    it('does not report deletions from partially parsed schemas', () => {
+      const current = parser.parse('syntax = "proto3"; message Test { string id = 1; }', 'file:///test.proto');
+      const partial = parser.parse('syntax = "proto3"; message Test { string id = ; }', 'file:///test.proto');
+      expect(partial.syntaxErrors?.length).toBeGreaterThan(0);
+      expect(detector.detectBreakingChanges(partial, current)).toEqual([]);
+      expect(
+        detector.detectBreakingChanges(parser.parse('syntax = "proto3";', 'file:///test.proto'), {
+          ...current,
+          syntaxErrors: partial.syntaxErrors,
+        })
+      ).toEqual([]);
+    });
+
     it('should detect deleted fields', () => {
       detector.updateSettings({ enabled: true });
       const currentFile = parser.parse('syntax = "proto3"; message Test {}', 'file:///test.proto');
       const baselineFile = parser.parse('syntax = "proto3"; message Test { string name = 1; }', 'file:///test.proto');
 
       const result = detector.detectBreakingChanges(currentFile, baselineFile);
-      // Should detect field deletion if FIELD_NO_DELETE rule is enabled
-      expect(result.length).toBeGreaterThanOrEqual(0);
+      expect(result).toMatchObject([{ code: 'FIELD_NO_DELETE' }]);
     });
 
     it('should detect deleted messages', () => {
@@ -74,7 +86,7 @@ describe('BreakingChangeDetector', () => {
       const baselineFile = parser.parse('syntax = "proto3"; message Test {}', 'file:///test.proto');
 
       const result = detector.detectBreakingChanges(currentFile, baselineFile);
-      expect(result.length).toBeGreaterThanOrEqual(0);
+      expect(result).toMatchObject([{ code: 'MESSAGE_NO_DELETE' }]);
     });
 
     it('should detect type changes', () => {
@@ -83,7 +95,7 @@ describe('BreakingChangeDetector', () => {
       const baselineFile = parser.parse('syntax = "proto3"; message Test { string id = 1; }', 'file:///test.proto');
 
       const result = detector.detectBreakingChanges(currentFile, baselineFile);
-      expect(result.length).toBeGreaterThanOrEqual(0);
+      expect(result).toMatchObject([{ code: 'FIELD_SAME_TYPE' }]);
     });
   });
 

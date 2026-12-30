@@ -11,6 +11,80 @@ describe('semantic cache invalidation', () => {
     parser = new ProtoParser();
   });
 
+  it('builds roots once per indexing batch and keeps import caches for content-only edits', () => {
+    const uri = 'file:///workspace/main.proto';
+    const roots = jest.spyOn(analyzer, 'detectProtoRoots');
+    const clear = jest.spyOn(analyzer, 'clearImportResolutionCache');
+    add(uri, 'import "shared/types.proto";');
+    for (let i = 0; i < 80; i++) {
+      add('file:///workspace/group' + i + '/types.proto', 'message Item' + i + ' {}');
+    }
+    const model = 'file:///workspace/shared/types.proto';
+    add(model, 'message Record {}');
+    expect(analyzer.getProtoRoots()).toContain('/workspace/shared');
+    expect(analyzer.resolveType('Record', uri)?.location.uri).toBe(model);
+    expect(roots.mock.calls.length).toBeLessThanOrEqual(1);
+    roots.mockClear();
+    clear.mockClear();
+
+    add(model, 'message Updated {}');
+    expect(analyzer.resolveType('Record', uri)).toBeUndefined();
+    expect(analyzer.resolveType('Updated', uri)?.location.uri).toBe(model);
+    expect(clear).not.toHaveBeenCalled();
+    expect(roots).not.toHaveBeenCalled();
+    for (let i = 0; i < 80; i++) {
+      analyzer.removeFile('file:///workspace/group' + i + '/types.proto');
+    }
+    expect(analyzer.getProtoRoots()).not.toContain('/workspace/group20');
+    expect(roots.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it('does not duplicate message suggestions via aliases and restores shadowed names after edits', () => {
+    const older = 'file:///workspace/a.proto';
+    const newer = 'file:///workspace/b.proto';
+    const newest = 'file:///workspace/c.proto';
+    for (const uri of [older, newer, newest]) {
+      add(uri, 'package app; message Record { string key = 1; }');
+    }
+    expect(analyzer.getMessageCompletions().map(item => item.fullName)).toEqual(['app.Record']);
+    expect(analyzer.getSymbol('app.Record')?.location.uri).toBe(newest);
+    add(newest, 'package app; message Newer {}');
+    expect(analyzer.getSymbol('app.Record')?.location.uri).toBe(newer);
+    expect(analyzer.getSymbol('app.Record.key')?.location.uri).toBe(newer);
+    analyzer.removeFile(newer);
+    expect(analyzer.getSymbol('Record')?.location.uri).toBe(older);
+    expect(analyzer.getSymbol('app.Record')?.location.uri).toBe(older);
+    analyzer.removeFile(older);
+    expect(analyzer.getSymbol('Record')).toBeUndefined();
+    expect(analyzer.getSymbol('app.Record.key')).toBeUndefined();
+  });
+
+  it('does not leave an invalid duplicate declaration in the workspace when the file is corrected', () => {
+    const uri = 'file:///workspace/bad.proto';
+    add(uri, 'package app; message Item {} message Item {}');
+    add(uri, 'package app; message Corrected {}');
+    expect(analyzer.getSymbol('app.Item')).toBeUndefined();
+    expect(analyzer.getSymbol('Item')).toBeUndefined();
+    expect(analyzer.getAllSymbols().map(symbol => symbol.name)).toEqual(['Corrected']);
+  });
+
+  it('updates reference locations when consumers change, without rescanning all symbols for each field', () => {
+    const source = 'file:///workspace/types.proto';
+    const consumer = 'file:///workspace/main.proto';
+    add(source, 'syntax = "proto3"; package p; message Value {}');
+    const header = 'syntax = "proto3"; import "types.proto"; message Holder {';
+    const fields = Array.from({ length: 60 }, (_, i) => `p.Value field${i} = ${i + 1};`);
+    add(consumer, `${header}\n${fields.join('\n')}\n}`);
+    const scan = jest.spyOn(analyzer, 'getSymbolsInFile');
+    const references = () => analyzer.findReferences('Value', 'p.Value', source);
+    expect(references()).toHaveLength(60);
+    expect(scan).not.toHaveBeenCalled();
+    add(consumer, `${header}\n\np.Value last = 1;\n}`);
+    expect(references()).toMatchObject([{ uri: consumer, range: { start: { line: 2 } } }]);
+    analyzer.removeFile(consumer);
+    expect(references()).toEqual([]);
+  });
+
   it('uses exact normalized paths across many roots, including escaped paths and a removed alias', () => {
     for (let i = 0; i < 80; i++) {
       add(`file:///workspace/p${i}/types.proto`, 'syntax = "proto3";');

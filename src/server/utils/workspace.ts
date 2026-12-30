@@ -10,10 +10,14 @@ import type { IProtoParser } from '../core/parserFactory';
 import type { SemanticAnalyzer } from '../core/analyzer';
 import {
   discoverWorkspaceFilesSync,
+  expandWorkspaceVariables,
+  isInsideRoot,
+  workspaceSourceRoot,
   hasSymlinkedPathComponentSync,
   WorkspacePathFilter,
   type WorkspaceFileDiscoveryOptions,
 } from '../../shared/workspaceFileDiscovery';
+import type { Settings } from './types';
 import { logger } from './logger';
 import { getErrorMessage } from './utils';
 
@@ -25,16 +29,11 @@ function toWorkspaceRelative(filePath: string, workspaceFolder: string): string 
   return relative.split(path.sep).join('/');
 }
 
-function isPathWithin(root: string, candidate: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(candidate));
-  return relative === '' || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`));
-}
+type FolderScopes = ReadonlyMap<string, Pick<Settings['protobuf'], 'protoSrcsDir' | 'workspace'>>;
 
-function expandDiscoveryPath(value: string, folder: string): string {
-  return value
-    .replace(/\$\{workspace(?:Folder|Root)\}/g, folder)
-    .replace(/\$\{workspaceFolderBasename\}/g, path.basename(folder))
-    .replace(/\$\{env(?::|\.)([^}]+)\}/g, (_match, name: string) => process.env[name] ?? '');
+// A parent workspace must not reintroduce files excluded by a nested one.
+function nestedFolders(folder: string, folders: readonly string[]): string[] {
+  return folders.filter(candidate => candidate !== folder && isInsideRoot(folder, candidate));
 }
 
 export function isFileInWorkspaceScope(
@@ -42,26 +41,32 @@ export function isFileInWorkspaceScope(
   workspaceFolders: readonly string[],
   importPaths: readonly string[],
   protoSrcsDir = '',
-  ignorePatterns: readonly string[] = []
+  ignorePatterns: readonly string[] = [],
+  scopes: FolderScopes = new Map()
 ): boolean {
   const parsed = URI.parse(uri);
   if (parsed.scheme !== 'file' || !parsed.path.endsWith('.proto')) {
     return false;
   }
   const filename = parsed.fsPath;
-  if (importPaths.some(root => isPathWithin(root, filename))) {
+  if (importPaths.some(root => isInsideRoot(root, filename))) {
     return true;
   }
   return workspaceFolders.some(folder => {
-    if (!isPathWithin(folder, filename) || hasSymlinkedPathComponentSync(folder, filename)) {
+    if (!isInsideRoot(folder, filename) || hasSymlinkedPathComponentSync(folder, filename)) {
       return false;
     }
-    const sourceRoot = path.resolve(folder, expandDiscoveryPath(protoSrcsDir, folder));
-    if (protoSrcsDir && isPathWithin(folder, sourceRoot) && !isPathWithin(sourceRoot, filename)) {
+    const scope = scopes.get(folder);
+    if (
+      !isInsideRoot(workspaceSourceRoot(folder, scope?.protoSrcsDir ?? protoSrcsDir), filename) ||
+      nestedFolders(folder, workspaceFolders).some(root => isInsideRoot(root, filename))
+    ) {
       return false;
     }
     return !new WorkspacePathFilter(folder, {
-      ignorePatterns: ignorePatterns.map(pattern => expandDiscoveryPath(pattern, folder)),
+      ignorePatterns: (scope?.workspace.ignorePatterns ?? ignorePatterns).map(pattern =>
+        expandWorkspaceVariables(pattern, folder)
+      ),
     }).isIgnored(filename, false);
   });
 }
@@ -86,8 +91,8 @@ export function reconcileWorkspaceFiles(
       continue;
     }
 
-    const belongsToWorkspace = workspaceFolders.some(folder => isPathWithin(folder, filePath));
-    const belongsToPreservedRoot = preservedRoots.some(root => isPathWithin(root, filePath));
+    const belongsToWorkspace = workspaceFolders.some(folder => isInsideRoot(folder, filePath));
+    const belongsToPreservedRoot = preservedRoots.some(root => isInsideRoot(root, filePath));
     if (belongsToWorkspace && !belongsToPreservedRoot && !discoveredUris.has(uri)) {
       analyzer.removeFile(uri);
       removedUris.push(uri);
@@ -143,7 +148,8 @@ export function scanWorkspaceForProtoFiles(
   analyzer: SemanticAnalyzer,
   protoSrcsDir?: string,
   ignorePatterns: string[] = [],
-  openContents: ReadonlyMap<string, string> = new Map()
+  openContents: ReadonlyMap<string, string> = new Map(),
+  scopes: FolderScopes = new Map()
 ): Set<string> {
   logger.info(`Scanning ${workspaceFolders.length} workspace folder(s) for proto files`);
   if (ignorePatterns.length > 0) {
@@ -155,39 +161,28 @@ export function scanWorkspaceForProtoFiles(
   const discoveredUris = new Set<string>();
 
   for (const folder of workspaceFolders) {
-    let scanRoot = folder;
-    let scanRootExists = true;
-
-    if (protoSrcsDir) {
-      const expandedSourceDir = expandDiscoveryPath(protoSrcsDir, folder);
-      const candidatePath = path.isAbsolute(expandedSourceDir)
-        ? expandedSourceDir
-        : path.join(folder, expandedSourceDir);
-      const resolvedCandidatePath = path.resolve(candidatePath);
-      const resolvedFolder = path.resolve(folder);
-      const relativePath = path.relative(resolvedFolder, resolvedCandidatePath);
-      const isInsideWorkspace =
-        relativePath === '' ||
-        (!path.isAbsolute(relativePath) && relativePath !== '..' && !relativePath.startsWith(`..${path.sep}`));
-
-      if (isInsideWorkspace) {
-        scanRoot = resolvedCandidatePath;
-        analyzer.addProtoRoot(resolvedCandidatePath);
-        scanRootExists = fs.existsSync(resolvedCandidatePath);
-        if (scanRootExists) {
-          logger.info(`Scoped workspace discovery to protoSrcsDir: ${resolvedCandidatePath}`);
-        } else {
-          logger.verbose(`Proto sources directory does not exist: ${candidatePath}`);
-        }
+    const scope = scopes.get(folder);
+    const nested = nestedFolders(folder, workspaceFolders);
+    const scanRoot = workspaceSourceRoot(folder, scope?.protoSrcsDir ?? protoSrcsDir ?? '', candidate => {
+      logger.verbose('Proto sources directory is outside workspace: ' + candidate);
+    });
+    const scoped = scanRoot !== path.resolve(folder);
+    const scanRootExists = !scoped || fs.existsSync(scanRoot);
+    if (scoped) {
+      analyzer.addProtoRoot(scanRoot);
+      if (scanRootExists) {
+        logger.info('Scoped workspace discovery to protoSrcsDir: ' + scanRoot);
       } else {
-        logger.verbose(`Proto sources directory is outside workspace: ${candidatePath}`);
+        logger.verbose('Proto sources directory does not exist: ' + scanRoot);
       }
     }
 
     const protoFiles = scanRootExists
       ? findProtoFiles(scanRoot, [], false, {
           rootDir: folder,
-          ignorePatterns: ignorePatterns.map(pattern => expandDiscoveryPath(pattern, folder)),
+          ignorePatterns: (scope?.workspace.ignorePatterns ?? ignorePatterns).map(pattern =>
+            expandWorkspaceVariables(pattern, folder)
+          ),
           useIgnoreFiles: true,
         })
       : [];
@@ -209,12 +204,15 @@ export function scanWorkspaceForProtoFiles(
     }
 
     for (const filePath of protoFiles) {
+      if (nested.some(child => isInsideRoot(child, filePath))) {
+        continue;
+      }
       const uri = URI.file(filePath).toString();
-      discoveredUris.add(uri);
       try {
         const content = openContents.get(uri) ?? fs.readFileSync(filePath, 'utf-8');
         const file = parser.parse(content, uri);
         analyzer.updateFile(uri, file);
+        discoveredUris.add(uri);
         parsedFiles++;
       } catch (error) {
         // Ignore parse errors during initial scan, but log in verbose mode
@@ -240,7 +238,8 @@ export function scanImportPaths(
   importPaths: string[],
   parser: IProtoParser,
   analyzer: SemanticAnalyzer,
-  openContents: ReadonlyMap<string, string> = new Map()
+  openContents: ReadonlyMap<string, string> = new Map(),
+  discoveredUris: Set<string> = new Set()
 ): void {
   if (importPaths.length === 0) {
     return;
@@ -267,9 +266,13 @@ export function scanImportPaths(
       for (const filePath of protoFiles) {
         try {
           const uri = URI.file(filePath).toString();
+          if (discoveredUris.has(uri)) {
+            continue;
+          }
           const content = openContents.get(uri) ?? fs.readFileSync(filePath, 'utf-8');
           const file = parser.parse(content, uri);
           analyzer.updateFile(uri, file);
+          discoveredUris.add(uri);
           parsedFiles++;
         } catch (error) {
           // Ignore parse errors during scan, but log in verbose mode

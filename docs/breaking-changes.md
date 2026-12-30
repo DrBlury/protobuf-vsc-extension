@@ -16,7 +16,7 @@ Open a saved `.proto` file and run **Protobuf: Check for Breaking Changes**. The
 ```jsonc
 {
   "protobuf.breaking.againstStrategy": "git",
-  "protobuf.breaking.againstGitRef": "origin/main"
+  "protobuf.breaking.againstGitRef": "origin/main",
 }
 ```
 
@@ -27,7 +27,7 @@ Choose a locally available branch, tag or commit. `HEAD` compares edits with the
 ```jsonc
 {
   "protobuf.breaking.againstStrategy": "file",
-  "protobuf.breaking.againstFilePath": "baselines/fulfillment.proto"
+  "protobuf.breaking.againstFilePath": "baselines/fulfillment.proto",
 }
 ```
 
@@ -41,7 +41,7 @@ An explicit comparison works independently of automatic diagnostics. Enable both
 {
   "protobuf.breaking.enabled": true,
   "protobuf.diagnostics.breakingChanges": true,
-  "protobuf.diagnostics.severity.breakingChanges": "error"
+  "protobuf.diagnostics.severity.breakingChanges": "error",
 }
 ```
 
@@ -49,18 +49,19 @@ An empty Problems panel can also mean the baseline was unavailable. Run the comm
 
 ## What the comparison covers
 
-| Scope | Examples |
-| --- | --- |
-| Package and declarations | Package name changes, removed messages, enums or services, including nested message and enum definitions |
-| Fields | Tag changes, type and map changes, oneof membership, labels, required fields and names |
-| Reservations | Removed reserved numbers, ranges and names. A retired ordinary field with its old number reserved is exempt from the deletion rule. |
-| Enums | Removed numbers or names, renumbered values and missing aliases |
-| RPCs | Removed methods, request or response type changes and changes to either streaming direction |
+| Scope                    | Examples                                                                                                                                 |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Package and declarations | Package name changes, removed messages, enums or services, including nested message and enum definitions                                 |
+| Fields                   | Tag changes, type and map changes, oneof membership, labels, required fields and effective JSON names                                    |
+| Extensions               | Removed extension ranges, deleted extension fields, target changes, tag moves and type changes, including nested declarations and groups |
+| Reservations             | Removed reserved numbers, ranges and names. A retired ordinary field with its old number reserved is exempt from the deletion rule.      |
+| Enums                    | Removed numbers or names, renumbered values, missing aliases, preferred alias changes and changes to the implicit numeric default        |
+| RPCs                     | Removed methods, request or response type changes and changes to either streaming direction                                              |
 
-A warning can matter to code generators, JSON users or application callers even when the binary layout stays compatible. Keep published tag numbers stable and reserve retired numbers and names. [Interactive renumbering](code-actions.md) is intended for drafts.
+A warning can matter to code generators, JSON users or application callers even when the binary layout stays compatible. For example, swapping `READY = 1;` and `OK = 1;` in an enum with aliases can change the name printed for a stored value of `1`. Keep published tag numbers stable and reserve retired numbers and names. [Interactive renumbering](code-actions.md) is intended for drafts.
 
 ## Limits and team use
 
-This is a per-file structural review. It does not recursively resolve the full dependency graph, compile descriptors, evaluate all options, or prove that deployed clients can read a change. A type spelling change can be reported even if both names resolve to the same declaration. The rules check explicit JSON names but do not evaluate arbitrary custom options, extension fields, default values, Editions feature-derived presence or the preferred alias when aliases are reordered. Compare generated clients, run representative serialization tests and use the repository’s schema checker in CI. The editor command is interactive.
+The comparison resolves declarations within each file. It can flag different spellings of the same imported type or miss changes in a dependency. It checks extension declarations but does not evaluate arbitrary custom option values, explicit field defaults or Editions feature-derived presence. Compare generated clients, run representative serialization tests and use the repository’s schema checker in CI.
 
 [Comparison rules](../src/server/services/breaking.ts) · [Parser fixtures](../src/server/services/__tests__/breaking.contract.test.ts) · [Baseline tests](../src/server/services/__tests__/breaking.review.test.ts)

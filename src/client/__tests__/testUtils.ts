@@ -528,6 +528,7 @@ export function createMockChildProcess(stdout: string = '', stderr: string = '',
     kill: jest.fn(),
     pid: 12345,
     stdin: {
+      on: jest.fn(),
       write: jest.fn(),
       end: jest.fn(),
     },

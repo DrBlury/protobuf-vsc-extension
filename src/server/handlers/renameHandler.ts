@@ -5,6 +5,7 @@
 
 import type { PrepareRenameParams, RenameParams, Range, WorkspaceEdit, TextEdit } from 'vscode-languageserver/node';
 
+import { ResponseError, ErrorCodes } from 'vscode-languageserver/node';
 import type { TextDocuments } from 'vscode-languageserver/node';
 import type { TextDocument } from 'vscode-languageserver-textdocument';
 
@@ -65,6 +66,9 @@ export function handleRename(
 
   const result = renameProvider.rename(params.textDocument.uri, params.position, lineText, params.newName);
 
+  if (result.reason) {
+    throw new ResponseError(ErrorCodes.InvalidParams, result.reason);
+  }
   if (result.changes.size === 0) {
     return null;
   }

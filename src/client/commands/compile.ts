@@ -77,7 +77,11 @@ function logCompilationDetails(action: string, result: CompileFileResult | Compi
 /**
  * Format errors for display to the user
  */
-function formatErrorsForDisplay(result: CompileFileResult | CompileAllResult): string {
+export function formatErrorsForDisplay(result: CompileFileResult | CompileAllResult): string {
+  // Plugin failures often follow warnings and do not have a source location.
+  if (result.stderr?.trim() && !result.errors?.some(error => error.severity === 'error')) {
+    return result.stderr.trim();
+  }
   if (result.errors && result.errors.length > 0) {
     return result.errors.map(e => (e.file ? `${e.file}:${e.line}:${e.column}: ${e.message}` : e.message)).join('\n');
   }
@@ -168,12 +172,25 @@ function registerCompileFileCommand(_context: vscode.ExtensionContext, client: L
       return;
     }
 
-    const filePath = editor.document.uri.fsPath;
+    const document = editor.document;
+    if (document.isDirty || document.isUntitled) {
+      vscode.window.showWarningMessage('Save this file before compiling it with protoc.');
+      return;
+    }
+    const version = document.version;
+    const filePath = document.uri.fsPath;
+    const changed = () => document.isClosed || document.version !== version || document.isDirty;
 
     try {
-      // First check if protoc is available
-      const isAvailable = await client.sendRequest(REQUEST_METHODS.IS_PROTOC_AVAILABLE, {});
+      const params = { uri: document.uri.toString() };
+      const isAvailable = await client.sendRequest(REQUEST_METHODS.IS_PROTOC_AVAILABLE, params);
 
+      if (changed()) {
+        vscode.window.showWarningMessage(
+          'The file changed before compilation. Save the file and run the command again.'
+        );
+        return;
+      }
       if (!isAvailable) {
         const selection = await vscode.window.showErrorMessage(
           'protoc is not available. Please install protoc or configure the path in settings.',
@@ -189,13 +206,17 @@ function registerCompileFileCommand(_context: vscode.ExtensionContext, client: L
         return;
       }
 
-      const result = (await client.sendRequest(REQUEST_METHODS.COMPILE_FILE, {
-        uri: editor.document.uri.toString(),
-      })) as CompileFileResult;
+      const result = (await client.sendRequest(REQUEST_METHODS.COMPILE_FILE, params)) as CompileFileResult;
 
       // Always log details for debugging
       logCompilationDetails('Compile File', result, filePath);
 
+      if (changed()) {
+        vscode.window.showWarningMessage(
+          'The file changed during compilation. Results in Protobuf Compiler refer to the earlier version.'
+        );
+        return;
+      }
       if (result.success) {
         vscode.window.showInformationMessage(SUCCESS_MESSAGES.COMPILED_SUCCESSFULLY);
       } else {
@@ -221,7 +242,7 @@ function registerCompileFileCommand(_context: vscode.ExtensionContext, client: L
 
 /**
  * Registers the compile all command
- * Compiles all proto files in the workspace
+ * Compiles all proto files in the selected workspace folder
  * @param context - The VS Code extension context
  * @param client - The language client instance
  * @returns A disposable for the registered command
@@ -235,8 +256,16 @@ function registerCompileAllCommand(_context: vscode.ExtensionContext, client: La
         return;
       }
 
-      // First check if protoc is available
-      const isAvailable = await client.sendRequest(REQUEST_METHODS.IS_PROTOC_AVAILABLE, {});
+      const folder =
+        workspaceFolders.length === 1
+          ? workspaceFolders[0]
+          : await vscode.window.showWorkspaceFolderPick({ placeHolder: 'Select the workspace folder to compile' });
+      if (!folder) {
+        return;
+      }
+
+      const params = { workspaceRoot: folder.uri.fsPath };
+      const isAvailable = await client.sendRequest(REQUEST_METHODS.IS_PROTOC_AVAILABLE, params);
 
       if (!isAvailable) {
         const selection = await vscode.window.showErrorMessage(
@@ -253,12 +282,10 @@ function registerCompileAllCommand(_context: vscode.ExtensionContext, client: La
         return;
       }
 
-      const result = (await client.sendRequest(REQUEST_METHODS.COMPILE_ALL, {
-        workspaceRoot: workspaceFolders[0]!.uri.fsPath,
-      })) as CompileAllResult;
+      const result = (await client.sendRequest(REQUEST_METHODS.COMPILE_ALL, params)) as CompileAllResult;
 
       // Always log details for debugging
-      logCompilationDetails('Compile All', result, workspaceFolders[0]!.uri.fsPath);
+      logCompilationDetails('Compile All', result, params.workspaceRoot);
 
       if (result.success) {
         vscode.window.showInformationMessage(SUCCESS_MESSAGES.COMPILED_ALL(result.fileCount ?? 0));

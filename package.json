@@ -234,6 +234,7 @@
           "description": "Choose highlighting mode: 'textmate' (default), 'hybrid' (Tree-sitter types with TextMate keywords), or 'semantic' (Tree-sitter only)"
         },
         "protobuf.includes": {
+          "scope": "resource",
           "type": "array",
           "items": {
             "type": "string"
@@ -242,11 +243,13 @@
           "description": "Additional paths to search for imports"
         },
         "protobuf.protoSrcsDir": {
+          "scope": "resource",
           "type": "string",
           "default": "",
           "description": "Optional subdirectory path to limit proto file searches (e.g., 'protos' or 'src/proto'). When set, proto files are searched in {workspaceFolder}/{protoSrcsDir}/** instead of {workspaceFolder}/**. This significantly improves performance in large repositories with many ignored files."
         },
         "protobuf.workspace.ignorePatterns": {
+          "scope": "resource",
           "type": "array",
           "items": {
             "type": "string"
@@ -463,21 +466,25 @@
           "description": "Show documentation comments in hover information"
         },
         "protobuf.protoc.path": {
+          "scope": "resource",
           "type": "string",
           "default": "protoc",
           "description": "Path to the protoc compiler. Defaults to 'protoc' in PATH"
         },
         "protobuf.protoc.compileOnSave": {
+          "scope": "resource",
           "type": "boolean",
           "default": false,
           "description": "Automatically compile proto files on save (legacy, use codegen.generateOnSave instead)"
         },
         "protobuf.codegen.generateOnSave": {
+          "scope": "resource",
           "type": "boolean",
           "default": false,
           "description": "Automatically generate code from proto files on save"
         },
         "protobuf.codegen.tool": {
+          "scope": "resource",
           "type": "string",
           "enum": [
             "protoc",
@@ -491,16 +498,19 @@
           "description": "Code generation tool to use"
         },
         "protobuf.protoc.compileAllPath": {
+          "scope": "resource",
           "type": "string",
           "default": "",
           "description": "Search path for 'Compile All Protos' action. Defaults to workspace root"
         },
         "protobuf.protoc.useAbsolutePath": {
+          "scope": "resource",
           "type": "boolean",
           "default": false,
           "description": "Use absolute paths when compiling"
         },
         "protobuf.protoc.options": {
+          "scope": "resource",
           "type": "array",
           "items": {
             "type": "string"
@@ -516,6 +526,7 @@
           ]
         },
         "protobuf.protoc.excludePatterns": {
+          "scope": "resource",
           "type": "array",
           "items": {
             "type": "string"
@@ -532,6 +543,7 @@
           ]
         },
         "protobuf.buf.path": {
+          "scope": "resource",
           "type": "string",
           "default": "buf",
           "description": "Path to the buf CLI. Defaults to 'buf' in PATH. Ignored when 'protobuf.buf.useManaged' is true."
@@ -542,6 +554,7 @@
           "description": "Use the buf CLI installed by the Protobuf VSC extension instead of the system PATH. When enabled, the extension will use its own managed buf binary."
         },
         "protobuf.grpcurl.path": {
+          "scope": "resource",
           "type": "string",
           "default": "grpcurl",
           "description": "Path to the grpcurl CLI. Used by the Protobuf Playground for gRPC requests. Defaults to 'grpcurl' in PATH."
@@ -665,6 +678,7 @@
           "description": "Set the log level for the language server. Use 'verbose' for maximum detail when debugging issues."
         },
         "protobuf.codegen.profiles": {
+          "scope": "resource",
           "type": "object",
           "default": {},
           "description": "Codegen profiles. Define named profiles with protoc arguments.",

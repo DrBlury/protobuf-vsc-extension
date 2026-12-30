@@ -41,6 +41,8 @@ Shows the total number of references to a symbol:
 - **External references** - References from other files
 - **Internal references** - References within the same file
 
+A qualified use such as `Outer.Inner` counts once for each explicitly named type. An unqualified `Inner` inside `Outer` counts only for `Inner`. The same lookup handles proto2 groups and distinguishes declarations in separate workspace roots.
+
 ### Field/RPC Counts
 
 - **Messages**: Shows the number of fields
